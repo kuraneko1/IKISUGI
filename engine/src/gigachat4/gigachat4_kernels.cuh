@@ -5999,4 +5999,87 @@ __global__ void k_gdn_step_b4_snap_f32(float* __restrict__ state,          // [h
     st4[3 * 32 + lane] = s3;
 }
 
+
+// ==================== Phase 27: Inkling2-Style Online Argmax + Top-1 Softmax Confidence (pmax) ====================
+// Computes exact (argmax_id, pmax = 1 / sum_j exp(x_j - max)) in 1 pass over logits (ZERO extra HBM reads!)
+__global__ void k_argmax_pmax_pass1_f32(const float* __restrict__ x,
+                                        int n,
+                                        float* __restrict__ blk_vals,
+                                        int32_t* __restrict__ blk_ids,
+                                        float* __restrict__ blk_sums) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_id[256];
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    float sum_e = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + tid; i < n; i += stride) {
+        const float v = x[i];
+        if (v > best_v) {
+            sum_e = sum_e * __expf(best_v - v) + 1.0f;
+            best_v = v;
+            best_i = i;
+        } else {
+            sum_e += __expf(v - best_v);
+        }
+    }
+    s_val[tid] = best_v;
+    s_id[tid] = best_i;
+    s_sum[tid] = sum_e;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float va = s_val[tid], vb = s_val[tid + s];
+            if (vb > va) {
+                s_sum[tid] = s_sum[tid] * __expf(va - vb) + s_sum[tid + s];
+                s_val[tid] = vb;
+                s_id[tid] = s_id[tid + s];
+            } else {
+                s_sum[tid] = s_sum[tid] + s_sum[tid + s] * __expf(vb - va);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        blk_vals[blockIdx.x] = s_val[0];
+        blk_ids[blockIdx.x] = s_id[0];
+        blk_sums[blockIdx.x] = s_sum[0];
+    }
+}
+
+__global__ void k_argmax_pmax_pass2_f32(const float* __restrict__ blk_vals,
+                                        const int32_t* __restrict__ blk_ids,
+                                        const float* __restrict__ blk_sums,
+                                        int n_blks,
+                                        int32_t* __restrict__ out_id,
+                                        float* __restrict__ out_pmax) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_id[256];
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    s_val[tid] = (tid < n_blks) ? blk_vals[tid] : -1e30f;
+    s_id[tid] = (tid < n_blks) ? blk_ids[tid] : 0;
+    s_sum[tid] = (tid < n_blks) ? blk_sums[tid] : 0.0f;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float va = s_val[tid], vb = s_val[tid + s];
+            if (vb > va) {
+                s_sum[tid] = s_sum[tid] * __expf(va - vb) + s_sum[tid + s];
+                s_val[tid] = vb;
+                s_id[tid] = s_id[tid + s];
+            } else {
+                s_sum[tid] = s_sum[tid] + s_sum[tid + s] * __expf(vb - va);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_id[0] = s_id[0];
+        out_pmax[0] = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+    }
+}
+
 }  // namespace strata::gigachat4

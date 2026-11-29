@@ -94,3 +94,15 @@
 - **Short Decode `MTP-3` (`--mtp-spec 3`)**: `210.9 tok/s`（`verify 16.1 ms/step`）
 - **Short Decode `B=1` (CUDA Graph)**: `143.6 tok/s` (`6.96 ms/tok`)
 - **10K / 64K / 128K / 256K Decode `B=1`**: `120.8 / 114.3 / 109.7 / 102.4 tok/s`（256Kまで全域 100 tok/s超、10K→256K遅延増 `+1.49 ms/tok`）
+
+### Phase 27: Inkling2 方式 確信度ゲート付き投機デコード (`Confidence-Gated Speculative MTP`)
+- **参考元**: `engine/src/inkling2/inkling2_engine.cu` (`draft_confident` + `D7` Unbiased Truncated-Geometric MLE `alpha` + Consecutive-Abort Cooldown)
+- **実装**:
+  - 1パス Online Softmax Argmax カーネル (`k_argmax_pmax_pass1_f32` / `pass2`) により、追加HBM読込ゼロで MTP ドラフトの Top-1 確率 `pmax` を取得。
+  - `k==0` で `pmax < 0.50` なら即座にドラフトを打ち切って `B=1` へフォールバック、`k>=1` で `pmax < 0.55` または累積確率 `< 0.30` なら早期打ち切りして確信度の高い先頭 `k` トークンのみ Verify。
+  - 3連続アボートまたは `alpha < 0.55` で指数バックオフ・クールダウン（8→16→32トークン）に入り、空振りコストを完全遮断。
+- **実測改善**:
+  - **Short `MTP-4`**: `222.4 → 224.0 tok/s`（実用目標比 **100.5%**、256/256完全一致、受理率 `96.6% → 98.5%`）
+  - **1K `MTP-4`**: **`221.5 tok/s`**（受理率 `100.0%`）
+  - **10K `MTP-4`**: `58.5 → 117.1 tok/s`（**2.00倍**、`B=1` 120.8 の 97%を維持）
+  - **32K `MTP-4`**: `49.6 → 113.5 tok/s`（**2.29倍**、`B=1` 116.5 の 97%を維持）

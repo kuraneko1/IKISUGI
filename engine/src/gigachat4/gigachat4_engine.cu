@@ -479,6 +479,8 @@ struct Runtime {
     // Output logits + GPU Argmax scratch
     float* logits = nullptr;
     float* argmax_vals = nullptr;
+    float* argmax_sums = nullptr;
+    float* d_mtp_pmax = nullptr;
     int32_t* argmax_ids = nullptr;
     int32_t* d_next_tok = nullptr;
     int32_t* d_dec_tok = nullptr;
@@ -716,6 +718,8 @@ struct Runtime {
 
         logits = alloc<float>(hp.vocab_size);
         argmax_vals = alloc<float>(256);
+        argmax_sums = alloc<float>(256);
+        d_mtp_pmax = alloc<float>(1);
         argmax_ids = alloc<int32_t>(256);
         d_next_tok = alloc<int32_t>(1);
         d_dec_tok = alloc<int32_t>(1);
@@ -2329,7 +2333,7 @@ struct Runtime {
         return pred;
     }
 
-    int32_t forward_mtp_step_graphed(int32_t tok, const float* h_in, int pos, float* h_out) {
+    int32_t forward_mtp_step_graphed(int32_t tok, const float* h_in, int pos, float* h_out, float* out_pmax = nullptr) {
         if (!m->mtp.present) return -1;
         const auto& hp = m->hp;
         const auto& M = m->mtp;
@@ -2375,8 +2379,8 @@ struct Runtime {
                 k_softcap_f32<<<((int) hp.vocab_size + 255) / 256, 256, 0, st>>>(
                     logits, (int) hp.vocab_size, hp.final_logit_softcap);
             }
-            k_argmax_pass1_f32<<<256, 256, 0, st>>>(logits, (int) hp.vocab_size, argmax_vals, argmax_ids);
-            k_argmax_pass2_f32<<<1, 256, 0, st>>>(argmax_vals, argmax_ids, 256, d_next_tok);
+            k_argmax_pmax_pass1_f32<<<256, 256, 0, st>>>(logits, (int) hp.vocab_size, argmax_vals, argmax_ids, argmax_sums);
+            k_argmax_pmax_pass2_f32<<<1, 256, 0, st>>>(argmax_vals, argmax_ids, argmax_sums, 256, d_next_tok, d_mtp_pmax);
             CK(cudaStreamEndCapture(st, &graph));
             CK(cudaGraphInstantiate(&mtp_graph_exec, graph, nullptr, nullptr, 0));
             cudaGraphDestroy(graph);
@@ -2386,8 +2390,11 @@ struct Runtime {
 
         CK(cudaGraphLaunch(mtp_graph_exec, st));
         int32_t pred = 0;
+        float pmax = 1.0f;
         CK(cudaMemcpyAsync(&pred, d_next_tok, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        if (out_pmax) CK(cudaMemcpyAsync(&pmax, d_mtp_pmax, sizeof(float), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
+        if (out_pmax) *out_pmax = pmax;
         if (h_out != mtp_h) {
             CK(cudaMemcpyAsync(h_out, mtp_h, (size_t) hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
         }
@@ -2733,25 +2740,72 @@ int run(int argc, char** argv) {
     const int spec_k = (model.mtp.present && mtp_spec_k > 0) ? std::min(mtp_spec_k, Runtime::MAX_SPEC_K) : 0;
     int spec_steps = 0;
     double s_draft_ms = 0.0, s_ver_ms = 0.0;
+    int s_b1_fallbacks = 0;
     if (spec_k > 0) {
+        // Phase 27: Inkling2-style Confidence-Gated Speculative MTP + Unbiased Alpha Cooldown!
+        auto env_f = [](const char* k, float def) -> float {
+            const char* v = std::getenv(k);
+            return (v && v[0]) ? (float) std::atof(v) : def;
+        };
+        const bool conf_gate = !(std::getenv("STRATA_MTP_CONF_GATE") && std::getenv("STRATA_MTP_CONF_GATE")[0] == '0');
+        const float tau_min0 = env_f("STRATA_MTP_TAU0", 0.50f);
+        const float tau_step = env_f("STRATA_MTP_TAU_STEP", 0.55f);
+        const float tau_cum  = env_f("STRATA_MTP_TAU_CUM",  0.30f);
+        float alpha_num = 3.25f, alpha_den = 5.0f;
+        int consec_abort = 0, skip_cd = 0, cd_backoff = 8;
+
         while ((int) gen.size() < max_new) {
             const int rem = max_new - (int) gen.size();
-            const int k_use = std::min(spec_k, rem - 1);
-            if (k_use <= 0) {
+            const int k_lim = std::min(spec_k, rem - 1);
+            if (k_lim <= 0) {
                 next_tok = rt.forward_token_graphed(next_tok, pos++);
                 gen.push_back(next_tok);
                 break;
             }
+            if (conf_gate && skip_cd > 0) {
+                next_tok = rt.forward_token_graphed(next_tok, pos++);
+                gen.push_back(next_tok);
+                skip_cd--;
+                s_b1_fallbacks++;
+                continue;
+            }
+
             auto t_dr0 = Clock::now();
-            // Draft k_use tokens recurrently with MTP layer 32
+            // Draft up to k_lim tokens with Inkling2-style confidence early-abort!
             int32_t cand[8];
             cand[0] = next_tok;
             const float* h_cur = rt.h_nextn;
-            for (int k = 0; k < k_use; ++k) {
-                cand[k + 1] = rt.forward_mtp_step_graphed(cand[k], h_cur, pos - 1 + k, rt.mtp_h);
+            int k_use = 0;
+            float cum_p = 1.0f;
+            for (int k = 0; k < k_lim; ++k) {
+                float pmax = 1.0f;
+                int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, pos - 1 + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
                 h_cur = rt.mtp_h;
+                if (conf_gate) {
+                    if (k == 0 && pmax < tau_min0) break;
+                    cum_p *= pmax;
+                    if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
+                }
+                cand[k + 1] = d_tok;
+                k_use = k + 1;
             }
             s_draft_ms += ms_since(t_dr0);
+
+            if (k_use == 0) {
+                // Early abort on low-confidence draft 0 -> run fast B=1 without wasting verify!
+                next_tok = rt.forward_token_graphed(next_tok, pos++);
+                gen.push_back(next_tok);
+                s_b1_fallbacks++;
+                consec_abort++;
+                if (consec_abort >= 3) {
+                    skip_cd = cd_backoff;
+                    cd_backoff = std::min(32, cd_backoff * 2);
+                    consec_abort = 0;
+                }
+                continue;
+            }
+            consec_abort = 0;
+
             auto t_vr0 = Clock::now();
             // Verify B = k_use + 1 tokens in ONE weight-read trunk pass!
             int32_t preds[8] = {};
@@ -2776,6 +2830,19 @@ int run(int argc, char** argv) {
                     break;
                 }
             }
+            // Inkling2 D7: Unbiased truncated-geometric MLE for per-token acceptance alpha
+            if (conf_gate) {
+                const int trials = std::min(k_use, n_acc + 1);
+                alpha_num = 0.85f * alpha_num + (float) n_acc;
+                alpha_den = 0.85f * alpha_den + (float) trials;
+                const float alpha = alpha_num / std::max(1e-6f, alpha_den);
+                if (n_acc == 0 && alpha < 0.55f) {
+                    skip_cd = cd_backoff;
+                    cd_backoff = std::min(32, cd_backoff * 2);
+                } else if (alpha >= 0.70f) {
+                    cd_backoff = 8;
+                }
+            }
             next_tok = preds[n_acc];
             gen.push_back(next_tok);
             if (n_acc < k_use) {
@@ -2784,7 +2851,6 @@ int run(int argc, char** argv) {
             // Update h_nextn to the last accepted/verified token's hidden state
             CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
                                (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
-            // Keep MTP KV/Idx cache synchronized for any accepted draft tokens (if n_acc > 0, pos..pos+n_acc-1 already ran during draft!)
             pos += (n_acc + 1);
         }
     } else {
@@ -2815,7 +2881,7 @@ int run(int argc, char** argv) {
                  prompt_tokens.size(), pp_ms, prompt_tokens.size() * 1000.0 / std::max(0.01, pp_ms),
                  std::max(0, max_new - 1), dec_ms,
                  (max_new > 1) ? ((max_new - 1) * 1000.0 / std::max(0.01, dec_ms)) : 0.0);
-    if (spec_steps > 0) std::fprintf(stderr, "MTP_BREAKDOWN: steps=%d draft=%.1fms (%.2fms/step) verify=%.1fms (%.2fms/step)\n", spec_steps, s_draft_ms, s_draft_ms/spec_steps, s_ver_ms, s_ver_ms/spec_steps);
+    if (spec_steps > 0 || s_b1_fallbacks > 0) std::fprintf(stderr, "MTP_BREAKDOWN: ver_steps=%d b1_fallbacks=%d draft=%.1fms verify=%.1fms\n", spec_steps, s_b1_fallbacks, s_draft_ms, s_ver_ms);
     if (mtp_total > 0) {
         std::fprintf(stderr, "MTP-1 accuracy: %d / %d (%.1f%%)\n",
                      mtp_hits, mtp_total, 100.0 * mtp_hits / mtp_total);
