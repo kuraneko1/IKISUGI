@@ -3161,34 +3161,61 @@ k_flash_indexer_wmma_f16(const __half* __restrict__ idx_q_f16, // [sub_T, 64, 12
         }
 
         const __half* q_ptr = idx_q_f16 + (size_t) t * 64 * 128;
-        // Stream d_head=128 in two 64-wide halves to keep smem <= 45.3 KB (2 blocks/SM!)
-        // Phase 31b: Direct PTX HMMA.884 + LDS.128 (ported from Inkling2 Round 6)
+        // Phase 52b: Register-prefetch kh=1 during kh=0 HMMA + drop redundant trailing __syncthreads()!
         #pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
-            const int col_off = kh * 64;
-            #pragma unroll
-            for (int idx = tid; idx < 512; idx += 128) {
-                const int row = idx >> 3;        // 0..63
-                const int col = (idx & 7) * 8;   // 0, 8, ..., 56
-                *reinterpret_cast<int4*>(sh_q + row * 72 + col) =
-                    *reinterpret_cast<const int4*>(q_ptr + (size_t) row * 128 + col_off + col);
-            }
-            __syncthreads();
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int row = idx >> 3;
+            const int col = (idx & 7) * 8;
+            *reinterpret_cast<int4*>(sh_q + row * 72 + col) =
+                __ldg(reinterpret_cast<const int4*>(q_ptr + (size_t) row * 128 + col));
+        }
+        __syncthreads();
 
+        int4 q_kh1[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int row = idx >> 3;
+            const int col = (idx & 7) * 8;
+            q_kh1[i] = __ldg(reinterpret_cast<const int4*>(q_ptr + (size_t) row * 128 + 64 + col));
+        }
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            const uint4 a0 = *reinterpret_cast<const uint4*>(sq_r0 + kk);
+            const uint4 a1 = *reinterpret_cast<const uint4*>(sq_r1 + kk);
             #pragma unroll
-            for (int kk = 0; kk < 64; kk += 8) {
-                const uint4 a0 = *reinterpret_cast<const uint4*>(sq_r0 + kk);
-                const uint4 a1 = *reinterpret_cast<const uint4*>(sq_r1 + kk);
-                #pragma unroll
-                for (int nk = 0; nk < 4; ++nk) {
-                    const uint4 b = *reinterpret_cast<const uint4*>(sh_k + (k_tile_off + nk * 16 + kb_row) * 136 + col_off + kk);
-                    hmma_m8n8k4_rc(c0[nk], a0.x, a0.y, b.x, b.y);
-                    hmma_m8n8k4_rc(c1[nk], a1.x, a1.y, b.x, b.y);
-                    hmma_m8n8k4_rc(c0[nk], a0.z, a0.w, b.z, b.w);
-                    hmma_m8n8k4_rc(c1[nk], a1.z, a1.w, b.z, b.w);
-                }
+            for (int nk = 0; nk < 4; ++nk) {
+                const uint4 b = *reinterpret_cast<const uint4*>(sh_k + (k_tile_off + nk * 16 + kb_row) * 136 + kk);
+                hmma_m8n8k4_rc(c0[nk], a0.x, a0.y, b.x, b.y);
+                hmma_m8n8k4_rc(c1[nk], a1.x, a1.y, b.x, b.y);
+                hmma_m8n8k4_rc(c0[nk], a0.z, a0.w, b.z, b.w);
+                hmma_m8n8k4_rc(c1[nk], a1.z, a1.w, b.z, b.w);
             }
-            __syncthreads();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int row = idx >> 3;
+            const int col = (idx & 7) * 8;
+            *reinterpret_cast<int4*>(sh_q + row * 72 + col) = q_kh1[i];
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 8) {
+            const uint4 a0 = *reinterpret_cast<const uint4*>(sq_r0 + kk);
+            const uint4 a1 = *reinterpret_cast<const uint4*>(sq_r1 + kk);
+            #pragma unroll
+            for (int nk = 0; nk < 4; ++nk) {
+                const uint4 b = *reinterpret_cast<const uint4*>(sh_k + (k_tile_off + nk * 16 + kb_row) * 136 + 64 + kk);
+                hmma_m8n8k4_rc(c0[nk], a0.x, a0.y, b.x, b.y);
+                hmma_m8n8k4_rc(c1[nk], a1.x, a1.y, b.x, b.y);
+                hmma_m8n8k4_rc(c0[nk], a0.z, a0.w, b.z, b.w);
+                hmma_m8n8k4_rc(c1[nk], a1.z, a1.w, b.z, b.w);
+            }
         }
 
         const float wa0 = sh_w[r0_a], wa1 = sh_w[r0_a + 2];
