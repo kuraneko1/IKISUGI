@@ -5739,6 +5739,83 @@ k_moe_q4k_gate_up_swiglu_9exp_f32(const uint8_t* __restrict__ gate_exps,
     }
 }
 
+// Phase 43a: Lossless Multi-Output 128-bit uint4 Q4_K GEMV sharing one Q8_1 input in SMEM!
+// Fuses 2-way (GDN qkv+gate, -24 launches/tok) and 5-way (MLA gate+q_a+kv_a+idx_k+idx_proj, -32 launches/tok)!
+struct MultiQ4kDesc {
+    int            n_mats;
+    const uint8_t* w[5];
+    float*         out[5];
+    int            rows[5];
+    int            cum_rows[6];
+};
+
+__global__ void __launch_bounds__(128, 4)
+k_gemv_q4k_q81_multi_f32(MultiQ4kDesc desc,
+                         const void* __restrict__ x_q8_1,
+                         int n_in) {
+    __shared__ uint32_t s_xq_u32[80 * 9];
+    const int n_u32 = (n_in / 32) * 9;
+    const uint32_t* xq_u32 = reinterpret_cast<const uint32_t*>(x_q8_1);
+    for (int i = threadIdx.x; i < n_u32; i += 128) s_xq_u32[i] = xq_u32[i];
+    __syncthreads();
+
+    const int row_in_cta = threadIdx.x >> 3; // 0..15
+    const int t8         = threadIdx.x & 7;  // 0..7
+    const int g_row      = blockIdx.x * 16 + row_in_cta;
+    if (g_row >= desc.cum_rows[desc.n_mats]) return;
+
+    int m_idx = 0;
+    #pragma unroll
+    for (int m = 1; m < 5; ++m) {
+        if (m < desc.n_mats && g_row >= desc.cum_rows[m]) m_idx = m;
+    }
+    const int row = g_row - desc.cum_rows[m_idx];
+    const int n_blocks = n_in / 256;
+    const uint8_t* w_row = desc.w[m_idx] + (size_t) row * ((size_t) n_blocks * 144);
+    const Q81BlockDev* sxq = reinterpret_cast<const Q81BlockDev*>(s_xq_u32);
+
+    const int j64    = t8 >> 1;
+    const int h16    = t8 & 1;
+    const int sub_lo = j64 * 2;
+    const int sub_hi = sub_lo + 1;
+
+    float acc = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = w_row + (size_t) b * 144;
+        const float2 dm = __half22float2(__ldg(reinterpret_cast<const __half2*>(blk)));
+        int sc_lo, m_lo, sc_hi, m_hi;
+        get_scale_min_k4_dev(sub_lo, blk + 4, sc_lo, m_lo);
+        get_scale_min_k4_dev(sub_hi, blk + 4, sc_hi, m_hi);
+        const uint4 q = __ldg(reinterpret_cast<const uint4*>(blk + 16 + t8 * 16));
+        {
+            const Q81BlockDev* xb = sxq + b * 8 + sub_lo;
+            const int32_t* xq32 = reinterpret_cast<const int32_t*>(xb->qs + 16 * h16);
+            const float2 dsf = __half22float2(xb->ds);
+            int s = __dp4a((int32_t)(q.x & 0x0F0F0F0Fu), xq32[0], 0);
+            s = __dp4a((int32_t)(q.y & 0x0F0F0F0Fu), xq32[1], s);
+            s = __dp4a((int32_t)(q.z & 0x0F0F0F0Fu), xq32[2], s);
+            s = __dp4a((int32_t)(q.w & 0x0F0F0F0Fu), xq32[3], s);
+            acc += (dm.x * (float) sc_lo) * dsf.x * (float) s;
+            if (h16 == 0) acc -= (dm.y * (float) m_lo) * dsf.y;
+        }
+        {
+            const Q81BlockDev* xb = sxq + b * 8 + sub_hi;
+            const int32_t* xq32 = reinterpret_cast<const int32_t*>(xb->qs + 16 * h16);
+            const float2 dsf = __half22float2(xb->ds);
+            int s = __dp4a((int32_t)((q.x >> 4) & 0x0F0F0F0Fu), xq32[0], 0);
+            s = __dp4a((int32_t)((q.y >> 4) & 0x0F0F0F0Fu), xq32[1], s);
+            s = __dp4a((int32_t)((q.z >> 4) & 0x0F0F0F0Fu), xq32[2], s);
+            s = __dp4a((int32_t)((q.w >> 4) & 0x0F0F0F0Fu), xq32[3], s);
+            acc += (dm.x * (float) sc_hi) * dsf.x * (float) s;
+            if (h16 == 0) acc -= (dm.y * (float) m_hi) * dsf.y;
+        }
+    }
+    acc += __shfl_down_sync(0xffffffffu, acc, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1);
+    if (t8 == 0) desc.out[m_idx][row] = acc;
+}
+
 // Phase 34b: 128-bit uint4 coalesced Q4_K 9-Expert Down+Combine (8 threads/row, 16 rows/CTA, 8x less act_q8_1 traffic!)
 __device__ __forceinline__ float dot_q4k_q81_t8(const uint8_t* __restrict__ row_ptr,
                                                 const Q81BlockDev* __restrict__ x_q8,
@@ -7215,8 +7292,8 @@ k_flash_mla_sparse_wmma_q8(const float* __restrict__ Qcur,      // [sub_T, 32, 5
                     __half2 h0 = __halves2half2(__float2half_rn((float) v.x * sc), __float2half_rn((float) v.y * sc));
                     __half2 h1 = __halves2half2(__float2half_rn((float) v.z * sc), __float2half_rn((float) v.w * sc));
                     uint2 u;
-                    u.x = *reinterpret_cast<uint32_t*>(&h0);
-                    u.y = *reinterpret_cast<uint32_t*>(&h1);
+                    u.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    u.y = *reinterpret_cast<const uint32_t*>(&h1);
                     reinterpret_cast<uint2*>(dst + bb * 32)[sub8] = u;
                 }
                 {

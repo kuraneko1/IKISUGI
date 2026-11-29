@@ -964,6 +964,30 @@ struct Runtime {
         }
     }
 
+    // Phase 43a: Fused multi-output 128-bit uint4 Q4_K GEMV (batches all type==12 mats sharing q8_1_scratch!)
+    void linear_q8_1_multi(int count, const DenseMat* const* mats, float* const* outs, const float* in_f32) {
+        MultiQ4kDesc desc{};
+        desc.n_mats = 0;
+        desc.cum_rows[0] = 0;
+        int n_in = 0;
+        for (int i = 0; i < count; ++i) {
+            if (mats[i]->type == 12 && (mats[i]->n_in & 255) == 0 && mats[i]->n_in <= 2560 && desc.n_mats < 5) {
+                int idx = desc.n_mats++;
+                desc.w[idx]    = (const uint8_t*) mats[i]->d;
+                desc.out[idx]  = outs[i];
+                desc.rows[idx] = (int) mats[i]->n_out;
+                desc.cum_rows[idx + 1] = desc.cum_rows[idx] + desc.rows[idx];
+                n_in = (int) mats[i]->n_in;
+            } else {
+                linear_q8_1(*mats[i], in_f32, outs[i]);
+            }
+        }
+        if (desc.n_mats > 0) {
+            const int tot_rows = desc.cum_rows[desc.n_mats];
+            k_gemv_q4k_q81_multi_f32<<<(tot_rows + 15) / 16, 128, 0, st>>>(desc, q8_1_scratch, n_in);
+        }
+    }
+
     void embed_gpu(const DenseMat& emb_w, int32_t tok, float* dst) {
         if (emb_w.type == 0) {
             CK(cudaMemcpyAsync(dst, (const float*) emb_w.d + (size_t) tok * m->hp.n_embd,
@@ -1037,12 +1061,10 @@ struct Runtime {
 
         if (track_prof) prof.begin();
         if (!in_already_q8_1) quantize_q8_1(in_norm, (int) hp.n_embd);
-        linear_q8_1(L.attn_gate, in_norm, mla_gate);
-        linear_q8_1(L.q_a, in_norm, qr);
-        linear_q8_1(L.kv_a_mqa, in_norm, kv_raw);
-        linear_q8_1(L.idx_k, in_norm, idx_k);
-        if (pos + 1 > hp.idx_top_k) {
-            linear_q8_1(L.idx_proj, in_norm, idx_w);
+        {
+            const DenseMat* ms[5] = { &L.attn_gate, &L.q_a, &L.kv_a_mqa, &L.idx_k, &L.idx_proj };
+            float* os[5] = { mla_gate, qr, kv_raw, idx_k, idx_w };
+            linear_q8_1_multi((pos + 1 > hp.idx_top_k) ? 5 : 4, ms, os, in_norm);
         }
 
         gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q, true);
@@ -2233,8 +2255,11 @@ struct Runtime {
 
             if (L.is_recr) {
                 prof.begin();
-                linear_q8_1(L.attn_qkv, norm_buf, qkv);
-                linear_q8_1(L.attn_gate, norm_buf, z_gate);
+                {
+                    const DenseMat* ms[2] = { &L.attn_qkv, &L.attn_gate };
+                    float* os[2] = { qkv, z_gate };
+                    linear_q8_1_multi(2, ms, os, norm_buf);
+                }
                 if (L.ssm_alpha.type == 12 && L.ssm_beta.type == 12) {
                     k_gdn_alpha_beta_q4k_fused_f32<<<(int) hp.ssm_dt_rank, 64, 0, st>>>(
                         (const uint8_t*) L.ssm_alpha.d, (const uint8_t*) L.ssm_beta.d,
@@ -2274,8 +2299,11 @@ struct Runtime {
 
             if (L.is_dense_ffn) {
                 prof.begin();
-                linear_q8_1(L.ffn_gate, norm_buf, ffn_gate);
-                linear_q8_1(L.ffn_up, norm_buf, ffn_up);
+                {
+                    const DenseMat* ms[2] = { &L.ffn_gate, &L.ffn_up };
+                    float* os[2] = { ffn_gate, ffn_up };
+                    linear_q8_1_multi(2, ms, os, norm_buf);
+                }
                 k_swiglu_clamp_f32<<<((int) hp.n_ff_dense + 255) / 256, 256, 0, st>>>(
                     ffn_gate, ffn_up, ffn_act, (int) hp.n_ff_dense, hp.swiglu_clamp_shexp);
                 linear(L.ffn_down, ffn_act, ffn_out);
@@ -2375,12 +2403,10 @@ struct Runtime {
         const int dk = (int) (hp.n_lora_kv + hp.n_rot);
 
         if (!in_already_q8_1) quantize_q8_1(in_norm, (int) hp.n_embd);
-        linear_q8_1(L.attn_gate, in_norm, mla_gate);
-        linear_q8_1(L.q_a, in_norm, qr);
-        linear_q8_1(L.kv_a_mqa, in_norm, kv_raw);
-        linear_q8_1(L.idx_k, in_norm, idx_k);
-        if (use_sparse) {
-            linear_q8_1(L.idx_proj, in_norm, idx_w);
+        {
+            const DenseMat* ms[5] = { &L.attn_gate, &L.q_a, &L.kv_a_mqa, &L.idx_k, &L.idx_proj };
+            float* os[5] = { mla_gate, qr, kv_raw, idx_k, idx_w };
+            linear_q8_1_multi(use_sparse ? 5 : 4, ms, os, in_norm);
         }
 
         gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q, true);
@@ -2490,8 +2516,11 @@ struct Runtime {
             const auto& L = m->layers[il];
 
             if (L.is_recr) {
-                linear_q8_1(L.attn_qkv, norm_buf, qkv);
-                linear_q8_1(L.attn_gate, norm_buf, z_gate);
+                {
+                    const DenseMat* ms[2] = { &L.attn_qkv, &L.attn_gate };
+                    float* os[2] = { qkv, z_gate };
+                    linear_q8_1_multi(2, ms, os, norm_buf);
+                }
                 if (L.ssm_alpha.type == 12 && L.ssm_beta.type == 12) {
                     k_gdn_alpha_beta_q4k_fused_f32<<<(int) hp.ssm_dt_rank, 64, 0, st>>>(
                         (const uint8_t*) L.ssm_alpha.d, (const uint8_t*) L.ssm_beta.d,
@@ -2521,8 +2550,11 @@ struct Runtime {
             gated_rmsnorm_pair(attn_out, L.post_attn_norm, x, L.ffn_norm, norm_buf, false, true);
 
             if (L.is_dense_ffn) {
-                linear_q8_1(L.ffn_gate, norm_buf, ffn_gate);
-                linear_q8_1(L.ffn_up, norm_buf, ffn_up);
+                {
+                    const DenseMat* ms[2] = { &L.ffn_gate, &L.ffn_up };
+                    float* os[2] = { ffn_gate, ffn_up };
+                    linear_q8_1_multi(2, ms, os, norm_buf);
+                }
                 k_swiglu_clamp_f32<<<((int) hp.n_ff_dense + 255) / 256, 256, 0, st>>>(
                     ffn_gate, ffn_up, ffn_act, (int) hp.n_ff_dense, hp.swiglu_clamp_shexp);
                 linear(L.ffn_down, ffn_act, ffn_out);

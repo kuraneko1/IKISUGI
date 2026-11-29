@@ -269,3 +269,12 @@
   - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `137.83 → 142.10 tok/s` (`464.3 → 450.4 ms`, **+23.31 tok/s (+19.6%)** vs Baseline `118.79 tok/s`)
   - **Short `p2` Decode B=1 (`--no-mtp`)**: `157.01 → 162.20 tok/s` (`808.9 → 783.0 ms`)
   - **Short 16-tok Decode B=1**: `158.72 → 164.48 tok/s` (`94.5 → 91.2 ms`)
+
+## Phase 42 + 43 (2026-11-30) — Double-Buffered MLA Split-K=32, Vectorized Prefill Norm/GDN, & Multi-Output 128-bit Q4_K GEMV (148.6 tok/s @10K, 507 launches/tok)
+- **Phase 42 (ef09e907e)**: Double-buffered `s_kv4[2][4][32]` + `split_k=32` in `k_mla_sparse_attn_splitk_4h_q8` (`0.580 → 0.483 ms/tok`, `72.5 → 60.4 μs/call`); vectorized `float4` Prefill `k_rmsnorm_batch_f32`, `k_gated_norm_apply_batch_f32`, `k_f32_to_f16`, and fused `k_gdn_rmsnorm_gate_batch_f32`.
+- **Phase 43 (Lossless)**: Added `k_gemv_q4k_q81_multi_f32` (128-bit `uint4`, 16 rows/CTA, 8 threads/row, shared `s_xq_u32` in SMEM) fusing 2-way GDN (`attn_qkv + attn_gate`, `-24 launches/tok`), 5-way MLA (`attn_gate + q_a + kv_a_mqa + idx_k + idx_proj`, `-32 launches/tok`), and 2-way Layer-0 FFN (`ffn_gate + ffn_up`, `-1 launch/tok`).
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `142.10 → 148.57 tok/s` (`450.4 → 430.8 ms`, **+29.78 tok/s (+25.1%)** vs Baseline `118.79 tok/s`)
+  - **Decode GPU time / launches**: `6.516 ms/tok`, **`507.0 launches/tok`** (`-534 launches/tok` = **-51.3%** since Baseline `1,041.0`)
+  - **Short `p2` Decode B=1**: `162.20 → 166.94 tok/s` | **Short 16-tok**: `164.48 → 170.00 tok/s`
+  - **Prefill 10K (`--kv-q8` / FP16)**: `2,387.3 ms (4,289.4 tok/s)` / `2,301.2 ms (4,449.8 tok/s)`
