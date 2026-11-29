@@ -805,8 +805,10 @@ struct Runtime {
         const size_t sz_ffn_g    = align256(pc * hp.n_ff_dense * sizeof(float));
         const size_t sz_ffn_u    = align256(pc * hp.n_ff_dense * sizeof(float));
         const size_t sz_ffn_a    = align256(pc * hp.n_ff_dense * sizeof(float));
-        const size_t sz_moe_x    = align256(pc * hp.n_expert_used * hp.n_embd * sizeof(__half));
-        const size_t sz_moe_y    = align256(pc * hp.n_expert_used * hp.n_embd * sizeof(float));
+        const bool need_legacy_moe = (std::getenv("STRATA_NO_HMMA_MOE") && std::getenv("STRATA_NO_HMMA_MOE")[0] == '1');
+        const size_t sz_moe_x    = need_legacy_moe ? align256(pc * hp.n_expert_used * hp.n_embd * sizeof(__half)) : 0;
+        const size_t sz_moe_y    = need_legacy_moe ? align256(pc * hp.n_expert_used * hp.n_embd * sizeof(float)) : 0;
+        // Phase 32a: Indexed HMMA MoE needs only 48 MiB pf_moe_h16 (reuses pf_ffn_gate after shared expert) -> -480 MiB VRAM!
         const size_t ffn_bytes   = sz_ffn_g + sz_ffn_u + sz_ffn_a + sz_moe_x + sz_moe_y;
 
         uint8_t* pf_arena = alloc<uint8_t>(std::max({mla_bytes, gdn_bytes, ffn_bytes}));
@@ -1438,23 +1440,21 @@ struct Runtime {
                 const int n_emb = (int) hp.n_embd;
                 const int n_ff  = (int) hp.n_ff_exp;
                 const int tot_slots = T * (int) hp.n_expert_used;
-                k_gather_rows_f32_to_f16<<<dim3((n_emb + 255) / 256, tot_slots), 256, 0, st>>>(
-                    pf_norm, pf_exp_tok, pf_moe_x_f16, tot_slots, n_emb);
-
                 static const bool no_hmma_moe = (std::getenv("STRATA_NO_HMMA_MOE") && std::getenv("STRATA_NO_HMMA_MOE")[0] == '1');
                 const bool use_hmma_moe = (!no_hmma_moe &&
                                            L.ffn_gate_exps.type == 12 && L.ffn_up_exps.type == 12 &&
                                            (L.ffn_down_exps.type == 12 || L.ffn_down_exps.type == 14) &&
                                            (n_emb % 256) == 0 && (n_ff % 256) == 0);
                 if (use_hmma_moe) {
-                    // Phase 31: Volta HMMA.884 Fused Grouped MoE (0 D2H sync, 0 FP16 weight traffic, 2 launches/layer!)
+                    // Phase 32a: Indexed MoE (1Cat PR #390, zero 8x gather!) + SM70 Software-Pipelined HMMA.884!
+                    k_f32_to_f16<<<(T * n_emb + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * n_emb);
                     k_moe_build_tiles_bm64<<<1, 1, 0, st>>>(
                         pf_exp_off, (int) hp.n_expert, pf_tile_exp, pf_tile_m0, pf_tile_m1, pf_n_tiles);
-                    const int max_tiles = std::min((int) hp.n_expert + (tot_slots / 64) + 1, tot_slots);
-                    __half* pf_moe_h16 = reinterpret_cast<__half*>(pf_moe_y_f32);
+                    const int max_tiles = std::min((int) hp.n_expert + (tot_slots / 128) + 1, tot_slots);
+                    __half* pf_moe_h16 = reinterpret_cast<__half*>(pf_ffn_gate);
                     k_moe_prefill_gu_swiglu_hmma_q4k<<<dim3(n_ff / 64, max_tiles), 256, 0, st>>>(
                         (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
-                        pf_moe_x_f16, pf_tile_exp, pf_tile_m0, pf_tile_m1, pf_n_tiles,
+                        pf_x_f16, pf_exp_tok, pf_tile_exp, pf_tile_m0, pf_tile_m1, pf_n_tiles,
                         pf_moe_h16, n_emb, n_ff, L.gate_exp_bytes, L.up_exp_bytes, hp.swiglu_clamp_exp);
                     if (L.ffn_down_exps.type == 12) {
                         k_moe_prefill_down_hmma<12><<<dim3(n_emb / 128, max_tiles), 256, 0, st>>>(
@@ -1468,6 +1468,8 @@ struct Runtime {
                             pf_exp_tok, pf_exp_w, pf_ffn_out, n_ff, n_emb, L.down_exp_bytes);
                     }
                 } else {
+                    k_gather_rows_f32_to_f16<<<dim3((n_emb + 255) / 256, tot_slots), 256, 0, st>>>(
+                        pf_norm, pf_exp_tok, pf_moe_x_f16, tot_slots, n_emb);
                     int32_t h_exp_off[256];
                     CK(cudaMemcpyAsync(h_exp_off, pf_exp_off, ((size_t) hp.n_expert + 1) * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost, st));
@@ -1583,7 +1585,7 @@ struct Runtime {
             k_quantize_q8_1_batch_f32<<<n_blks, 32, 0, st>>>(X, pf_x_q8_1, n_blks);
         }
         if (W.type == 12) {
-            k_gemv_q4k_q81_vec_f32<B><<<(N_dim + 7) / 8, 256, 0, st>>>((const uint8_t*) W.d, pf_x_q8_1, Y, K_dim, N_dim);
+            k_gemv_q4k_q81_vec_f32<B><<<(N_dim + 15) / 16, 128, 0, st>>>((const uint8_t*) W.d, pf_x_q8_1, Y, K_dim, N_dim);
         } else if (W.type == 14) {
             k_gemv_q6k_q81_vec_f32<B><<<(N_dim + 7) / 8, 256, 0, st>>>((const uint8_t*) W.d, pf_x_q8_1, Y, K_dim, N_dim);
         } else {
@@ -1798,8 +1800,8 @@ struct Runtime {
                 k_moe_dedup_build_b4<B><<<1, 32, 0, st>>>(
                     pf_moe_ids, pf_moe_w, ver_uniq_exp, ver_uniq_mask, ver_uniq_slot, ver_uniq_w);
 
-                dim3 g_gu(((int) hp.n_ff_exp + 7) / 8, 8 * B + 1);
-                k_moe_q4k_gate_up_swiglu_dedup_b4<B><<<g_gu, 256, 0, st>>>(
+                dim3 g_gu(((int) hp.n_ff_exp + 15) / 16, 8 * B + 1);
+                k_moe_q4k_gate_up_swiglu_dedup_b4<B><<<g_gu, 128, 0, st>>>(
                     (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                     (const uint8_t*) L.ffn_gate_shexp.d, (const uint8_t*) L.ffn_up_shexp.d,
                     pf_x_q8_1, ver_uniq_exp, ver_uniq_mask, ver_uniq_slot, pf_moe_act,
@@ -2794,6 +2796,36 @@ bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& e
     return true;
 }
 
+// Phase 32b: Adaptive Prompt Lookup / Suffix-Match Drafter (1Cat PR #366 + Inkling2 PLD)
+// Zero VRAM, ~10 us CPU single-pass scan over recent history (up to 16K tokens) for longest suffix match (3..8).
+struct PromptSuffixDrafter {
+    static int try_draft(const std::vector<int32_t>& hist, int32_t anchor,
+                         int max_k, int32_t* out_cand, int min_match = 3,
+                         int max_window = 16384) {
+        const int n = (int) hist.size();
+        if (max_k <= 0 || n < min_match) return 0;
+        const int start = std::max(0, n - max_window);
+        const int max_L = std::min(8, n);
+        int best_L = 0;
+        int best_i = -1;
+        for (int i = n - 2; i >= start + min_match - 1; --i) {
+            if (hist[i] != anchor) continue;
+            int L = 1;
+            const int lim = std::min(max_L, i + 1);
+            while (L < lim && hist[i - L] == hist[n - L]) L++;
+            if (L >= min_match && L > best_L) {
+                best_L = L;
+                best_i = i;
+                if (best_L == max_L) break;
+            }
+        }
+        if (best_i < 0) return 0;
+        const int k = std::min(max_k, n - (best_i + 1));
+        for (int t = 0; t < k; ++t) out_cand[t] = hist[best_i + 1 + t];
+        return k;
+    }
+};
+
 }  // namespace
 
 int run(int argc, char** argv) {
@@ -3035,53 +3067,67 @@ int run(int argc, char** argv) {
                 return emitted < limit;
             };
 
+            const bool use_pld = !(std::getenv("STRATA_NO_PLD") && std::getenv("STRATA_NO_PLD")[0] == '1');
             if (limit > 0 && emit_tok(next_tok)) {
                 int pos = n_p;
                 int mtp_pos = req_skip_mtp_pp ? 0 : (pos - 1);
                 float alpha_num = 3.25f, alpha_den = 5.0f;
                 int consec_abort = 0, skip_cd = 0, cd_backoff = 8;
+                int pld_min_match = 4, pld_cd = 0;
 
                 while (emitted < limit) {
                     const int rem = limit - emitted;
                     const int k_lim = (spec_k > 0) ? std::min(spec_k, rem - 1) : 0;
-                    if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap || (conf_gate && skip_cd > 0)) {
-                        live_tokens.push_back(next_tok);
-                        next_tok = rt.forward_token_graphed(next_tok, pos++);
-                        if (!emit_tok(next_tok)) break;
-                        if (conf_gate && skip_cd > 0) skip_cd--;
-                        continue;
-                    }
+                    const int pld_max_k = (use_pld && spec_k > 0 && pld_cd == 0)
+                                        ? std::min(Runtime::MAX_SPEC_K, rem - 1) : 0;
+
                     int32_t cand[8];
                     cand[0] = next_tok;
-                    const float* h_cur = rt.h_nextn;
                     int k_use = 0;
-                    float cum_p = 1.0f;
-                    for (int k = 0; k < k_lim; ++k) {
-                        float pmax = 1.0f;
-                        int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
-                        h_cur = rt.mtp_h;
-                        if (conf_gate) {
-                            if (k == 0 && pmax < tau_min0) break;
-                            cum_p *= pmax;
-                            if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
-                        }
-                        cand[k + 1] = d_tok;
-                        k_use = k + 1;
+                    bool used_pld = false;
+                    if (pld_max_k > 0) {
+                        k_use = PromptSuffixDrafter::try_draft(live_tokens, next_tok, pld_max_k, cand + 1, pld_min_match);
+                        if (k_use > 0) used_pld = true;
                     }
-                    if (k_use == 0) {
-                        live_tokens.push_back(next_tok);
-                        next_tok = rt.forward_token_graphed(next_tok, pos++);
-                        mtp_pos++;
-                        if (!emit_tok(next_tok)) break;
-                        consec_abort++;
-                        if (consec_abort >= 3) {
-                            skip_cd = cd_backoff;
-                            cd_backoff = std::min(32, cd_backoff * 2);
-                            consec_abort = 0;
+                    if (!used_pld) {
+                        if (pld_cd > 0) pld_cd--;
+                        if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap || (conf_gate && skip_cd > 0)) {
+                            live_tokens.push_back(next_tok);
+                            next_tok = rt.forward_token_graphed(next_tok, pos++);
+                            if (!emit_tok(next_tok)) break;
+                            if (conf_gate && skip_cd > 0) skip_cd--;
+                            continue;
                         }
-                        continue;
+                        const float* h_cur = rt.h_nextn;
+                        float cum_p = 1.0f;
+                        for (int k = 0; k < k_lim; ++k) {
+                            float pmax = 1.0f;
+                            int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
+                            h_cur = rt.mtp_h;
+                            if (conf_gate) {
+                                if (k == 0 && pmax < tau_min0) break;
+                                cum_p *= pmax;
+                                if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
+                            }
+                            cand[k + 1] = d_tok;
+                            k_use = k + 1;
+                        }
+                        if (k_use == 0) {
+                            live_tokens.push_back(next_tok);
+                            next_tok = rt.forward_token_graphed(next_tok, pos++);
+                            mtp_pos++;
+                            if (!emit_tok(next_tok)) break;
+                            consec_abort++;
+                            if (consec_abort >= 3) {
+                                skip_cd = cd_backoff;
+                                cd_backoff = std::min(32, cd_backoff * 2);
+                                consec_abort = 0;
+                            }
+                            continue;
+                        }
+                        consec_abort = 0;
                     }
-                    consec_abort = 0;
+
                     int32_t preds[8] = {};
                     if (k_use == 1)      rt.forward_verify_graphed<2>(cand, pos, preds);
                     else if (k_use == 2) rt.forward_verify_graphed<3>(cand, pos, preds);
@@ -3109,7 +3155,14 @@ int run(int argc, char** argv) {
                         }
                     }
                     if (stop_now) break;
-                    if (conf_gate) {
+                    if (used_pld) {
+                        if (n_acc == 0) {
+                            pld_min_match = std::min(5, pld_min_match + 1);
+                            pld_cd = 4;
+                        } else {
+                            pld_min_match = 4;
+                        }
+                    } else if (conf_gate) {
                         const int trials = std::min(k_use, n_acc + 1);
                         alpha_num = 0.85f * alpha_num + (float) n_acc;
                         alpha_den = 0.85f * alpha_den + (float) trials;
@@ -3127,7 +3180,7 @@ int run(int argc, char** argv) {
                     CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
                                        (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
                     pos += (n_acc + 1);
-                    mtp_pos += (n_acc + 1);
+                    if (!used_pld) mtp_pos += (n_acc + 1);
                 }
             }
             save_ckpt(live_tokens);
@@ -3225,76 +3278,91 @@ int run(int argc, char** argv) {
     int pos = (int) prompt_tokens.size();
     const int spec_k = (model.mtp.present && mtp_spec_k > 0) ? std::min(mtp_spec_k, Runtime::MAX_SPEC_K) : 0;
     int mtp_pos = skip_mtp_prefill ? 0 : (pos - 1);
-    int spec_steps = 0;
+    int spec_steps = 0, pld_steps = 0, pld_hits = 0, pld_total = 0;
     double s_draft_ms = 0.0, s_ver_ms = 0.0;
     int s_b1_fallbacks = 0;
     if (spec_k > 0) {
-        // Phase 27: Inkling2-style Confidence-Gated Speculative MTP + Unbiased Alpha Cooldown!
+        // Phase 27 + 32b: Adaptive Prompt Lookup (PLD) + Confidence-Gated Speculative MTP!
         auto env_f = [](const char* k, float def) -> float {
             const char* v = std::getenv(k);
             return (v && v[0]) ? (float) std::atof(v) : def;
         };
         const bool conf_gate = !(std::getenv("STRATA_MTP_CONF_GATE") && std::getenv("STRATA_MTP_CONF_GATE")[0] == '0');
+        const bool use_pld   = !(std::getenv("STRATA_NO_PLD") && std::getenv("STRATA_NO_PLD")[0] == '1');
         const float tau_min0 = env_f("STRATA_MTP_TAU0", 0.50f);
         const float tau_step = env_f("STRATA_MTP_TAU_STEP", 0.55f);
         const float tau_cum  = env_f("STRATA_MTP_TAU_CUM",  0.30f);
         float alpha_num = 3.25f, alpha_den = 5.0f;
         int consec_abort = 0, skip_cd = 0, cd_backoff = 8;
+        int pld_min_match = 4, pld_cd = 0;
+        std::vector<int32_t> hist_tokens(prompt_tokens.begin(), prompt_tokens.end());
 
         while ((int) gen.size() < max_new) {
             const int rem = max_new - (int) gen.size();
             const int k_lim = std::min(spec_k, rem - 1);
-            if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap) {
-                next_tok = rt.forward_token_graphed(next_tok, pos++);
-                gen.push_back(next_tok);
-                if (k_lim <= 0) break;
-                s_b1_fallbacks++;
-                continue;
-            }
-            if (conf_gate && skip_cd > 0) {
-                next_tok = rt.forward_token_graphed(next_tok, pos++);
-                gen.push_back(next_tok);
-                skip_cd--;
-                s_b1_fallbacks++;
-                continue;
-            }
+            const int pld_max_k = (use_pld && pld_cd == 0) ? std::min(Runtime::MAX_SPEC_K, rem - 1) : 0;
 
-            auto t_dr0 = Clock::now();
-            // Draft up to k_lim tokens with Inkling2-style confidence early-abort!
             int32_t cand[8];
             cand[0] = next_tok;
-            const float* h_cur = rt.h_nextn;
             int k_use = 0;
-            float cum_p = 1.0f;
-            for (int k = 0; k < k_lim; ++k) {
-                float pmax = 1.0f;
-                int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
-                h_cur = rt.mtp_h;
-                if (conf_gate) {
-                    if (k == 0 && pmax < tau_min0) break;
-                    cum_p *= pmax;
-                    if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
-                }
-                cand[k + 1] = d_tok;
-                k_use = k + 1;
+            bool used_pld = false;
+            if (pld_max_k > 0) {
+                k_use = PromptSuffixDrafter::try_draft(hist_tokens, next_tok, pld_max_k, cand + 1, pld_min_match);
+                if (k_use > 0) used_pld = true;
             }
-            s_draft_ms += ms_since(t_dr0);
+            if (!used_pld) {
+                if (pld_cd > 0) pld_cd--;
+                if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap) {
+                    hist_tokens.push_back(next_tok);
+                    next_tok = rt.forward_token_graphed(next_tok, pos++);
+                    gen.push_back(next_tok);
+                    if (k_lim <= 0) break;
+                    s_b1_fallbacks++;
+                    continue;
+                }
+                if (conf_gate && skip_cd > 0) {
+                    hist_tokens.push_back(next_tok);
+                    next_tok = rt.forward_token_graphed(next_tok, pos++);
+                    gen.push_back(next_tok);
+                    skip_cd--;
+                    s_b1_fallbacks++;
+                    continue;
+                }
 
-            if (k_use == 0) {
-                // Early abort on low-confidence draft 0 -> run fast B=1 without wasting verify!
-                next_tok = rt.forward_token_graphed(next_tok, pos++);
-                gen.push_back(next_tok);
-                mtp_pos++;
-                s_b1_fallbacks++;
-                consec_abort++;
-                if (consec_abort >= 3) {
-                    skip_cd = cd_backoff;
-                    cd_backoff = std::min(32, cd_backoff * 2);
-                    consec_abort = 0;
+                auto t_dr0 = Clock::now();
+                // Draft up to k_lim tokens with Inkling2-style confidence early-abort!
+                const float* h_cur = rt.h_nextn;
+                float cum_p = 1.0f;
+                for (int k = 0; k < k_lim; ++k) {
+                    float pmax = 1.0f;
+                    int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
+                    h_cur = rt.mtp_h;
+                    if (conf_gate) {
+                        if (k == 0 && pmax < tau_min0) break;
+                        cum_p *= pmax;
+                        if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
+                    }
+                    cand[k + 1] = d_tok;
+                    k_use = k + 1;
                 }
-                continue;
+                s_draft_ms += ms_since(t_dr0);
+
+                if (k_use == 0) {
+                    hist_tokens.push_back(next_tok);
+                    next_tok = rt.forward_token_graphed(next_tok, pos++);
+                    gen.push_back(next_tok);
+                    mtp_pos++;
+                    s_b1_fallbacks++;
+                    consec_abort++;
+                    if (consec_abort >= 3) {
+                        skip_cd = cd_backoff;
+                        cd_backoff = std::min(32, cd_backoff * 2);
+                        consec_abort = 0;
+                    }
+                    continue;
+                }
+                consec_abort = 0;
             }
-            consec_abort = 0;
 
             auto t_vr0 = Clock::now();
             // Verify B = k_use + 1 tokens in ONE weight-read trunk pass!
@@ -3308,20 +3376,29 @@ int run(int argc, char** argv) {
             else                 rt.forward_verify_graphed<8>(cand, pos, preds);
             s_ver_ms += ms_since(t_vr0);
             spec_steps++;
+            if (used_pld) pld_steps++;
 
             int n_acc = 0;
+            hist_tokens.push_back(cand[0]);
             for (int k = 0; k < k_use; ++k) {
-                mtp_total++;
+                if (used_pld) pld_total++; else mtp_total++;
                 if (preds[k] == cand[k + 1]) {
-                    mtp_hits++;
+                    if (used_pld) pld_hits++; else mtp_hits++;
                     n_acc++;
                     gen.push_back(cand[k + 1]);
+                    hist_tokens.push_back(cand[k + 1]);
                 } else {
                     break;
                 }
             }
-            // Inkling2 D7: Unbiased truncated-geometric MLE for per-token acceptance alpha
-            if (conf_gate) {
+            if (used_pld) {
+                if (n_acc == 0) {
+                    pld_min_match = std::min(5, pld_min_match + 1);
+                    pld_cd = 4;
+                } else {
+                    pld_min_match = 4;
+                }
+            } else if (conf_gate) {
                 const int trials = std::min(k_use, n_acc + 1);
                 alpha_num = 0.85f * alpha_num + (float) n_acc;
                 alpha_den = 0.85f * alpha_den + (float) trials;
@@ -3342,7 +3419,7 @@ int run(int argc, char** argv) {
             CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
                                (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
             pos += (n_acc + 1);
-            mtp_pos += (n_acc + 1);
+            if (!used_pld) mtp_pos += (n_acc + 1);
         }
     } else {
         for (int step = 1; step < max_new; ++step) {
@@ -3372,7 +3449,7 @@ int run(int argc, char** argv) {
                  prompt_tokens.size(), pp_ms, prompt_tokens.size() * 1000.0 / std::max(0.01, pp_ms),
                  std::max(0, max_new - 1), dec_ms,
                  (max_new > 1) ? ((max_new - 1) * 1000.0 / std::max(0.01, dec_ms)) : 0.0);
-    if (spec_steps > 0 || s_b1_fallbacks > 0) std::fprintf(stderr, "MTP_BREAKDOWN: ver_steps=%d b1_fallbacks=%d draft=%.1fms verify=%.1fms\n", spec_steps, s_b1_fallbacks, s_draft_ms, s_ver_ms);
+    if (spec_steps > 0 || s_b1_fallbacks > 0) std::fprintf(stderr, "MTP_BREAKDOWN: ver_steps=%d pld_steps=%d pld_acc=%d/%d b1_fallbacks=%d draft=%.1fms verify=%.1fms\n", spec_steps, pld_steps, pld_hits, pld_total, s_b1_fallbacks, s_draft_ms, s_ver_ms);
     if (mtp_total > 0) {
         std::fprintf(stderr, "MTP-1 accuracy: %d / %d (%.1f%%)\n",
                      mtp_hits, mtp_total, 100.0 * mtp_hits / mtp_total);

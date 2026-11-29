@@ -160,3 +160,17 @@
   - **1M サーバー Turn 2 Prefix Cache (`18,084 tok`)**: **`cached_tokens = 18,042` (99.8% 再利用)**、差分 42 tok を **`170.5 ms`（0.17 秒）** で処理。
   - **合成 10K (`--bench-ctx 10240`, 無劣化 FP16)**: **`4,120.2 tok/s`**（自己ベスト更新、8/8 完全一致）。
   - **64K `pf_mla_indexer`**: `6,141 → 5,842.9 ms` (`-298 ms`)。
+
+## Phase 32 — 1Cat-vLLM Inspired Volta Optimizations (Indexed MoE + SM70 Pipelining + PLD/MTP Hybrid + 128-bit uint4 Verify)
+- **Date**: 2026-11-30 | **GPU**: Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.9)
+- **Changes**:
+  1. **Indexed MoE Prefill (1Cat PR #390) + Arena Shrink**: `k_moe_prefill_gu_swiglu_hmma_q4k` reads `pf_x_f16` directly via `exp_tok` (eliminating `k_gather_rows_f32_to_f16` and `pf_moe_x_f16`), and `pf_moe_h16` reuses `pf_ffn_gate` after shared expert, cutting `pf_arena` by **-480 MiB VRAM** at 1M context and raising `pf_chunk_cap` to `5120`.
+  2. **SM70 Software Pipelining (1Cat FlashAttention-V100)**: `Q4KSub16Prefetch` in `k_moe_prefill_gu_swiglu_hmma_q4k` and `k_moe_prefill_down_hmma<12|14>` overlaps next K-tile `__ldg` weight fetches with current `HMMA.884` MMA instructions.
+  3. **Adaptive Prompt Lookup / Suffix-Match Drafter (`PromptSuffixDrafter`) + MTP-4 Hybrid (1Cat PR #366 + Inkling2 PLD)**: Zero-VRAM, ~10 us CPU single-pass scan over recent history (up to 16K tokens) for longest suffix match (`4..8` tokens), proposing up to `k=7` tokens into `forward_verify_graphed<B>` before falling back to confidence-gated MTP-4 (`STRATA_NO_PLD=1` opt-out). Keeps `mtp_pos` / `mtp_kv` contiguous without incrementing on PLD steps.
+  4. **Small-Batch Verify (`B=2..8`) 128-bit `uint4` Coalesced Q4_K Loads (1Cat PR #268)**: Upgraded `k_gemv_q4k_q81_vec_f32<B>` and `k_moe_q4k_gate_up_swiglu_dedup_b4<B>` to 8 threads/row (`16 rows/CTA`, `block=128`), issuing a single coalesced `LDG.E.128` (`uint4`) per 32 weights (both low and high nibbles), cutting weight load transactions 4× and doubling SMEM activation reuse.
+- **Verified Results**:
+  - **Synthetic 10K Prefill (`--bench-ctx 10240`, FP16)**: **`4,226.85 tok/s`** (`2,422.6 ms`, up from `4,120.2 tok/s`), **8/8 exact match**.
+  - **Real-Code 10K Prefill (`10,240 tok`, `--kv-q8`)**: **`3,681.6 tok/s`** (`2,781.4 ms`), **4/4 exact match**.
+  - **Code-Edit Decode (`256 new`, `--mtp-spec 4`)**: `B=1` `139.48 tok/s` -> `MTP-4` `146.17 tok/s` (+5.3% from `uint4` Verify) -> **`PLD + MTP-4 + uint4` `181.35 tok/s`** (**+30.0%**, `pld_acc = 107/109 = 98.2%`).
+  - **Short 64-tok Parity (`--tokens 1,2,3,4,5`)**: **64/64 exact match**, `pld_acc = 18/18 (100%)`, `145.88 -> 153.85 tok/s`.
+  - **`compute-sanitizer --tool memcheck` (`--bench-ctx 2200 --kv-q8 --mtp-spec 4`)**: **0 errors**.
