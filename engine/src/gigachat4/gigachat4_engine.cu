@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <fstream>
 #include <memory>
@@ -608,7 +609,7 @@ struct Runtime {
         m = &model;
         max_ctx = max_context;
         kv_q8 = use_kv_q8;
-        pf_chunk_cap = (max_ctx > 262144) ? 1920 : PF_CHUNK;
+        pf_chunk_cap = (max_ctx > 262144) ? 4096 : PF_CHUNK;
         CK(cudaStreamCreate(&st));
         CKB(cublasCreate(&blas));
         CKB(cublasSetStream(blas, st));
@@ -778,48 +779,82 @@ struct Runtime {
         pf_gn_mid = alloc<float>((size_t) pf_chunk_cap * hp.norm_gate_rank);
         pf_gn_raw = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
         pf_attn_out = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
-        pf_qkv = alloc<float>((size_t) pf_chunk_cap * conv_ch);
-        pf_z_gate = alloc<float>((size_t) pf_chunk_cap * hp.ssm_d_inner);
-        pf_alpha = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
-        pf_beta = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
-        pf_gdn_out = alloc<float>((size_t) pf_chunk_cap * hp.ssm_d_inner);
-        pf_mla_gate = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_v_mla);
-        pf_qr = alloc<float>((size_t) pf_chunk_cap * hp.n_lora_q);
-        pf_q_all = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_k_mla);
-        pf_q_nope = alloc<float>((size_t) pf_chunk_cap * hp.n_head * (hp.head_k_mla - hp.n_rot));
-        pf_q_pe = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.n_rot);
-        pf_Qcur = alloc<float>((size_t) pf_chunk_cap * hp.n_head * (hp.n_lora_kv + hp.n_rot));
-        pf_kv_raw = alloc<float>((size_t) pf_chunk_cap * (hp.n_lora_kv + hp.n_rot));
-        pf_kv_cmpr = alloc<float>((size_t) pf_chunk_cap * hp.n_lora_kv);
-        pf_k_pe = alloc<float>((size_t) pf_chunk_cap * hp.n_rot);
-        pf_idx_q = alloc<float>((size_t) pf_chunk_cap * hp.idx_n_head * hp.idx_head_dim);
-        pf_idx_k = alloc<float>((size_t) pf_chunk_cap * hp.idx_head_dim);
-        pf_idx_w = alloc<float>((size_t) pf_chunk_cap * hp.idx_n_head);
-        pf_mla_ctx = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.n_lora_kv);
-        pf_mla_vout = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_v_mla);
-        pf_ffn_gate = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
-        pf_ffn_up = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
-        pf_ffn_act = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
-        pf_ffn_out = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
-        pf_moe_logits = alloc<float>((size_t) pf_chunk_cap * hp.n_expert);
-        pf_moe_ids = alloc<int32_t>((size_t) pf_chunk_cap * hp.n_expert_used);
-        pf_moe_w = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used);
-        pf_moe_act = alloc<float>((size_t) pf_chunk_cap * (hp.n_expert_used + 1) * hp.n_ff_exp);
-        pf_moe_shared = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
-        pf_x_q8_1 = alloc<Q81BlockDev>((size_t) pf_chunk_cap * (hp.n_embd / 32));
-        pf_moe_act_q8_1 = alloc<Q81BlockDev>((size_t) pf_chunk_cap * (hp.n_expert_used + 1) * (hp.n_ff_exp / 32));
-        pf_conv_out = alloc<float>((size_t) pf_chunk_cap * conv_ch);
-        pf_gdn_gate = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
-        pf_gdn_beta = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
+        // Phase 30: Phase-disjoint Prefill Arena (MLA / GDN / FFN+MoE never overlap -> saves ~1.8 GiB VRAM!)
+        auto align256 = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+        const size_t pc = (size_t) pf_chunk_cap;
+        const size_t sz_mla_gate = align256(pc * hp.n_head * hp.head_v_mla * sizeof(float));
+        const size_t sz_q_all    = align256(pc * hp.n_head * hp.head_k_mla * sizeof(float));
+        const size_t sz_q_nope   = align256(pc * hp.n_head * (hp.head_k_mla - hp.n_rot) * sizeof(float));
+        const size_t sz_q_pe     = align256(pc * hp.n_head * hp.n_rot * sizeof(float));
+        const size_t sz_Qcur     = align256(pc * hp.n_head * (hp.n_lora_kv + hp.n_rot) * sizeof(float));
+        const size_t sz_idx_q    = align256(pc * hp.idx_n_head * hp.idx_head_dim * sizeof(float));
+        const size_t sz_mla_ctx  = align256(pc * hp.n_head * hp.n_lora_kv * sizeof(float));
+        const size_t sz_mla_vout = align256(pc * hp.n_head * hp.head_v_mla * sizeof(float));
+        const size_t mla_bytes   = sz_mla_gate + sz_q_all + sz_q_nope + sz_q_pe + sz_Qcur + sz_idx_q + sz_mla_ctx + sz_mla_vout;
+
+        const size_t sz_qkv      = align256(pc * conv_ch * sizeof(float));
+        const size_t sz_conv_out = align256(pc * conv_ch * sizeof(float));
+        const size_t sz_z_gate   = align256(pc * hp.ssm_d_inner * sizeof(float));
+        const size_t sz_gdn_out  = align256(pc * hp.ssm_d_inner * sizeof(float));
+        const size_t gdn_bytes   = sz_qkv + sz_conv_out + sz_z_gate + sz_gdn_out;
+
+        const size_t sz_ffn_g    = align256(pc * hp.n_ff_dense * sizeof(float));
+        const size_t sz_ffn_u    = align256(pc * hp.n_ff_dense * sizeof(float));
+        const size_t sz_ffn_a    = align256(pc * hp.n_ff_dense * sizeof(float));
+        const size_t sz_moe_x    = align256(pc * hp.n_expert_used * hp.n_embd * sizeof(__half));
+        const size_t sz_moe_y    = align256(pc * hp.n_expert_used * hp.n_embd * sizeof(float));
+        const size_t ffn_bytes   = sz_ffn_g + sz_ffn_u + sz_ffn_a + sz_moe_x + sz_moe_y;
+
+        uint8_t* pf_arena = alloc<uint8_t>(std::max({mla_bytes, gdn_bytes, ffn_bytes}));
+        size_t off = 0;
+        pf_mla_gate = reinterpret_cast<float*>(pf_arena + off); off += sz_mla_gate;
+        pf_q_all    = reinterpret_cast<float*>(pf_arena + off); off += sz_q_all;
+        pf_q_nope   = reinterpret_cast<float*>(pf_arena + off); off += sz_q_nope;
+        pf_q_pe     = reinterpret_cast<float*>(pf_arena + off); off += sz_q_pe;
+        pf_Qcur     = reinterpret_cast<float*>(pf_arena + off); off += sz_Qcur;
+        pf_idx_q    = reinterpret_cast<float*>(pf_arena + off); off += sz_idx_q;
+        pf_mla_ctx  = reinterpret_cast<float*>(pf_arena + off); off += sz_mla_ctx;
+        pf_mla_vout = reinterpret_cast<float*>(pf_arena + off);
+
+        off = 0;
+        pf_qkv      = reinterpret_cast<float*>(pf_arena + off); off += sz_qkv;
+        pf_conv_out = reinterpret_cast<float*>(pf_arena + off); off += sz_conv_out;
+        pf_z_gate   = reinterpret_cast<float*>(pf_arena + off); off += sz_z_gate;
+        pf_gdn_out  = reinterpret_cast<float*>(pf_arena + off);
+
+        off = 0;
+        pf_ffn_gate  = reinterpret_cast<float*>(pf_arena + off); off += sz_ffn_g;
+        pf_ffn_up    = reinterpret_cast<float*>(pf_arena + off); off += sz_ffn_u;
+        pf_ffn_act   = reinterpret_cast<float*>(pf_arena + off); off += sz_ffn_a;
+        pf_moe_x_f16 = reinterpret_cast<__half*>(pf_arena + off); off += sz_moe_x;
+        pf_moe_y_f32 = reinterpret_cast<float*>(pf_arena + off);
+
+        pf_alpha = alloc<float>(pc * hp.ssm_dt_rank);
+        pf_beta = alloc<float>(pc * hp.ssm_dt_rank);
+        pf_qr = alloc<float>(pc * hp.n_lora_q);
+        pf_kv_raw = alloc<float>(pc * (hp.n_lora_kv + hp.n_rot));
+        pf_kv_cmpr = alloc<float>(pc * hp.n_lora_kv);
+        pf_k_pe = alloc<float>(pc * hp.n_rot);
+        pf_idx_k = alloc<float>(pc * hp.idx_head_dim);
+        pf_idx_w = alloc<float>(pc * hp.idx_n_head);
+        pf_ffn_out = alloc<float>(pc * hp.n_embd);
+        pf_moe_logits = alloc<float>(pc * hp.n_expert);
+        pf_moe_ids = alloc<int32_t>(pc * hp.n_expert_used);
+        pf_moe_w = alloc<float>(pc * hp.n_expert_used);
+        // Verify-only buffers (B <= 8 -> 0.5 MiB instead of 330 MiB!)
+        pf_moe_act = alloc<float>(8ULL * (hp.n_expert_used + 1) * hp.n_ff_exp);
+        pf_moe_shared = alloc<float>(pc * hp.n_embd);
+        pf_x_q8_1 = alloc<Q81BlockDev>(8ULL * (hp.n_embd / 32));
+        pf_moe_act_q8_1 = alloc<Q81BlockDev>(8ULL * (hp.n_expert_used + 1) * (hp.n_ff_exp / 32));
+        pf_gdn_gate = alloc<float>(pc * hp.ssm_dt_rank);
+        pf_gdn_beta = alloc<float>(pc * hp.ssm_dt_rank);
         pf_idx_q_f16 = alloc<__half>((size_t) PF_SUB_T * hp.idx_n_head * hp.idx_head_dim);
         pf_idx_scores = alloc<float>(PF_IDX_SCORES_CAP);
         pf_sel_idx = alloc<int32_t>((size_t) PF_SUB_T * hp.idx_top_k);
         pf_exp_off = alloc<int32_t>((size_t) hp.n_expert + 1);
-        pf_exp_tok = alloc<int32_t>((size_t) pf_chunk_cap * hp.n_expert_used);
-        pf_exp_w = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used);
+        pf_exp_tok = alloc<int32_t>(pc * hp.n_expert_used);
+        pf_exp_w = alloc<float>(pc * hp.n_expert_used);
         pf_radix2k_st = alloc<Radix2KState>((size_t) PF_SUB_T);
-        pf_moe_x_f16 = alloc<__half>((size_t) pf_chunk_cap * hp.n_expert_used * hp.n_embd);
-        pf_moe_y_f32 = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used * hp.n_embd);
         pf_kv_gather = nullptr; // Freed 150 MB: Phase 20 Flash-MLA-Sparse reads kv_caches directly!
         pf_mla_q_f16 = alloc<__half>((size_t) 64 * hp.n_head * (hp.n_lora_kv + hp.n_rot));
         pf_mla_scores = alloc<float>((size_t) 64 * hp.n_head * hp.idx_top_k);
@@ -837,6 +872,47 @@ struct Runtime {
             if (hp.is_recurrent[il]) {
                 CK(cudaMemsetAsync(conv_states[il], 0, conv_bytes, st));
                 CK(cudaMemsetAsync(ssm_states[il], 0, ssm_bytes, st));
+            }
+        }
+    }
+
+    size_t gdn_blob_bytes() const {
+        const auto& hp = m->hp;
+        const size_t conv_ch = (size_t) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
+        const size_t ssm_bytes = (size_t) hp.ssm_d_state * hp.ssm_dt_rank * hp.ssm_d_state * sizeof(float);
+        const size_t conv_bytes = 3ULL * conv_ch * sizeof(float);
+        size_t total = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recurrent[il]) total += conv_bytes + ssm_bytes;
+        }
+        return total;
+    }
+
+    void save_gdn_blob(uint8_t* dst) const {
+        const auto& hp = m->hp;
+        const size_t conv_ch = (size_t) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
+        const size_t ssm_bytes = (size_t) hp.ssm_d_state * hp.ssm_dt_rank * hp.ssm_d_state * sizeof(float);
+        const size_t conv_bytes = 3ULL * conv_ch * sizeof(float);
+        size_t off = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recurrent[il]) {
+                CK(cudaMemcpyAsync(dst + off, conv_states[il], conv_bytes, cudaMemcpyDeviceToHost, st)); off += conv_bytes;
+                CK(cudaMemcpyAsync(dst + off, ssm_states[il], ssm_bytes, cudaMemcpyDeviceToHost, st));   off += ssm_bytes;
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+    }
+
+    void restore_gdn_blob(const uint8_t* src) {
+        const auto& hp = m->hp;
+        const size_t conv_ch = (size_t) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
+        const size_t ssm_bytes = (size_t) hp.ssm_d_state * hp.ssm_dt_rank * hp.ssm_d_state * sizeof(float);
+        const size_t conv_bytes = 3ULL * conv_ch * sizeof(float);
+        size_t off = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recurrent[il]) {
+                CK(cudaMemcpyAsync(conv_states[il], src + off, conv_bytes, cudaMemcpyHostToDevice, st)); off += conv_bytes;
+                CK(cudaMemcpyAsync(ssm_states[il], src + off, ssm_bytes, cudaMemcpyHostToDevice, st));   off += ssm_bytes;
             }
         }
     }
@@ -1307,10 +1383,10 @@ struct Runtime {
                         pf_w_f16, CUDA_R_16F, Lkv, (long long) Dv * Lkv,
                         pf_x_f16, CUDA_R_16F, Lkv, (long long) T * Lkv,
                         &tc_b,
-                        pf_ffn_gate, CUDA_R_32F, Dv, (long long) T * Dv,
+                        pf_Qcur, CUDA_R_32F, Dv, (long long) T * Dv,
                         H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     dim3 g_vg(H, T);
-                    k_vb_gate_ht_to_th_f32<<<g_vg, 128, 0, st>>>(pf_ffn_gate, pf_mla_gate, pf_mla_vout, T, H);
+                    k_vb_gate_ht_to_th_f32<<<g_vg, 128, 0, st>>>(pf_Qcur, pf_mla_gate, pf_mla_vout, T, H);
                 }
                 linear_batch(L.attn_o, pf_mla_vout, pf_attn_out, T); pf_prof.end(3);
             }
@@ -2794,6 +2870,25 @@ int run(int argc, char** argv) {
             return t == 2 || t == 128001; // </s> or <|message_sep|>\n\n
         };
 
+        // Prefix Cache: VRAM MLA KV/Idx is append-only; Host RAM stores ~50 MiB GDN checkpoints!
+        struct StateCheckpoint {
+            std::vector<int32_t> tokens;
+            std::vector<uint8_t> gdn_blob;
+        };
+        std::vector<int32_t> live_tokens;
+        std::deque<StateCheckpoint> snaps;
+        constexpr size_t kMaxSnaps = 8;
+        const size_t blob_sz = rt.gdn_blob_bytes();
+        auto save_ckpt = [&](const std::vector<int32_t>& toks) {
+            if (toks.empty()) return;
+            if (!snaps.empty() && snaps.back().tokens.size() == toks.size() && snaps.back().tokens == toks) return;
+            if (snaps.size() >= kMaxSnaps) snaps.pop_front();
+            snaps.emplace_back();
+            snaps.back().tokens = toks;
+            snaps.back().gdn_blob.resize(blob_sz);
+            rt.save_gdn_blob(snaps.back().gdn_blob.data());
+        };
+
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
@@ -2830,17 +2925,40 @@ int run(int argc, char** argv) {
             const int room = max_ctx - (int) prompt.size() - 1;
             const int limit = (req_new > 0) ? std::min(req_new, room) : room;
 
-            rt.reset_state();
+            // Prefix Cache lookup: find longest checkpoint that strictly prefixes `prompt` AND matches live VRAM KV!
+            int reuse = 0;
+            const StateCheckpoint* best_cp = nullptr;
+            for (const auto& cp : snaps) {
+                const size_t cl = cp.tokens.size();
+                if (cl == 0 || cl >= prompt.size() || cl > live_tokens.size()) continue;
+                if ((int) cl <= reuse) continue;
+                if (std::memcmp(cp.tokens.data(), prompt.data(), cl * sizeof(int32_t)) == 0 &&
+                    std::memcmp(cp.tokens.data(), live_tokens.data(), cl * sizeof(int32_t)) == 0) {
+                    reuse = (int) cl;
+                    best_cp = &cp;
+                }
+            }
+            if (best_cp) {
+                rt.restore_gdn_blob(best_cp->gdn_blob.data());
+                live_tokens.resize((size_t) reuse);
+            } else {
+                rt.reset_state();
+                live_tokens.clear();
+                snaps.clear();
+            }
+
             rt.prof.enabled = false;
             rt.pf_prof.enabled = false;
+            const int n_p = (int) prompt.size();
+            const int fresh = n_p - reuse;
             const bool req_skip_mtp_pp = force_skip_mtp_pp ? true
                                        : force_full_mtp_pp ? false
-                                       : ((int) prompt.size() > Runtime::MTP_PREFILL_AUTO_THRESH);
+                                       : (reuse > 0 || n_p > Runtime::MTP_PREFILL_AUTO_THRESH);
 
             auto t_pp0 = Clock::now();
-            const int n_p = (int) prompt.size();
-            if (n_p > 1) {
-                for (int pos0 = 0; pos0 < n_p; pos0 += rt.pf_chunk_cap) {
+            if (fresh > 1) {
+                size_t last_mid_cp = live_tokens.size();
+                for (int pos0 = reuse; pos0 < n_p; pos0 += rt.pf_chunk_cap) {
                     const int T = std::min(rt.pf_chunk_cap, n_p - pos0);
                     const bool is_last = (pos0 + T == n_p);
                     rt.forward_prefill_chunk(prompt.data() + pos0, pos0, T, is_last,
@@ -2851,16 +2969,23 @@ int run(int argc, char** argv) {
                             rt.forward_mtp_prefill_chunk(prompt.data() + pos0 + 1, rt.pf_h_nextn, pos0, T_mtp);
                         }
                     }
+                    live_tokens.insert(live_tokens.end(), prompt.begin() + pos0, prompt.begin() + pos0 + T);
                     const double el_ms = ms_since(t_pp0);
-                    const double tps = (double) (pos0 + T) / std::max(1e-6, el_ms / 1000.0);
+                    const double tps = (double) (pos0 + T - reuse) / std::max(1e-6, el_ms / 1000.0);
                     std::printf("PP %d %d %.0f %.1f\n", pos0 + T, n_p, el_ms, tps);
                     std::fflush(stdout);
+                    if (!is_last && live_tokens.size() - last_mid_cp >= 8192) {
+                        save_ckpt(live_tokens);
+                        last_mid_cp = live_tokens.size();
+                    }
                 }
             } else {
-                rt.forward_token(prompt[0], 0);
+                rt.forward_token(prompt[reuse], reuse);
+                live_tokens.push_back(prompt[reuse]);
             }
             int32_t next_tok = rt.argmax_gpu();
             const double pp_ms = ms_since(t_pp0);
+            save_ckpt(live_tokens);
 
             auto t_tg0 = Clock::now();
             int emitted = 0;
@@ -2883,6 +3008,7 @@ int run(int argc, char** argv) {
                     const int rem = limit - emitted;
                     const int k_lim = (spec_k > 0) ? std::min(spec_k, rem - 1) : 0;
                     if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap || (conf_gate && skip_cd > 0)) {
+                        live_tokens.push_back(next_tok);
                         next_tok = rt.forward_token_graphed(next_tok, pos++);
                         if (!emit_tok(next_tok)) break;
                         if (conf_gate && skip_cd > 0) skip_cd--;
@@ -2906,6 +3032,7 @@ int run(int argc, char** argv) {
                         k_use = k + 1;
                     }
                     if (k_use == 0) {
+                        live_tokens.push_back(next_tok);
                         next_tok = rt.forward_token_graphed(next_tok, pos++);
                         mtp_pos++;
                         if (!emit_tok(next_tok)) break;
@@ -2929,10 +3056,17 @@ int run(int argc, char** argv) {
 
                     int n_acc = 0;
                     bool stop_now = false;
+                    live_tokens.push_back(cand[0]);
                     for (int k = 0; k < k_use; ++k) {
                         if (preds[k] == cand[k + 1]) {
                             n_acc++;
-                            if (!emit_tok(cand[k + 1])) { stop_now = true; break; }
+                            if (!emit_tok(cand[k + 1])) {
+                                // Rollback GDN to snapshot before unconsumed tokens
+                                if (n_acc - 1 < k_use) rt.restore_gdn_snapshot(n_acc - 1);
+                                stop_now = true;
+                                break;
+                            }
+                            live_tokens.push_back(cand[k + 1]);
                         } else {
                             break;
                         }
@@ -2950,18 +3084,19 @@ int run(int argc, char** argv) {
                             cd_backoff = 8;
                         }
                     }
+                    if (n_acc < k_use) rt.restore_gdn_snapshot(n_acc);
                     next_tok = preds[n_acc];
                     if (!emit_tok(next_tok)) break;
-                    if (n_acc < k_use) rt.restore_gdn_snapshot(n_acc);
                     CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
                                        (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
                     pos += (n_acc + 1);
                     mtp_pos += (n_acc + 1);
                 }
             }
+            save_ckpt(live_tokens);
             const double tg_ms = ms_since(t_tg0);
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 0 0 0 0 0 0.0 %d\n",
-                        emitted, n_p, pp_ms, tg_ms, finish, n_p);
+            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d 0 0 0 0 0.0 %d\n",
+                        emitted, n_p, pp_ms, tg_ms, finish, reuse, fresh);
             std::fflush(stdout);
         }
         return 0;
