@@ -1072,7 +1072,7 @@ struct Runtime {
             k_radix_init<<<1, 256, 0, st>>>(radix_st, n_sel);
             for (int shift = 24; shift >= 0; shift -= 8) {
                 k_radix_hist<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, shift, radix_st);
-                k_radix_pick_bin<<<1, 1, 0, st>>>(shift, radix_st);
+                k_radix_pick_bin<<<1, 256, 0, st>>>(shift, radix_st);
             }
             k_radix_emit_gt<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
             k_radix_emit_eq<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
@@ -1085,7 +1085,8 @@ struct Runtime {
             const int split_k = (n_sel >= 256) ? 20 : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
             if (kv_q) {
-                k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
+                dim3 g_sk8((int) hp.n_head / 8, split_k);
+                k_mla_sparse_attn_splitk_4h_q8<<<g_sk8, 256, 0, st>>>(
                     Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
             } else {
                 k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
@@ -1754,7 +1755,8 @@ struct Runtime {
                 const int split_k = use_sparse ? 16 : 4;
                 dim3 g_sk((int) hp.n_head / 4, split_k, B);
                 if (kv_q8) {
-                    k_mla_sparse_attn_splitk_4h_batch_dpos_q8<<<g_sk, 256, 0, st>>>(
+                    dim3 g_sk8((int) hp.n_head / 8, split_k, B);
+                    k_mla_sparse_attn_splitk_4h_batch_dpos_q8<<<g_sk8, 256, 0, st>>>(
                         pf_Qcur, kv_caches_q[il], kv_caches_s[il], d_sel, ver_part_out, ver_part_m, ver_part_l,
                         d_pos0, top_k, split_k, kq_scale);
                 } else {
@@ -2039,7 +2041,7 @@ struct Runtime {
                     float* ctx_t = pf_mla_ctx + (size_t) t * hp.n_head * hp.n_lora_kv;
                     if (kv_q8) {
                         const int sk_q8 = (n_sel >= 256) ? 16 : 4;
-                        dim3 g_sk((int) hp.n_head / 4, sk_q8);
+                        dim3 g_sk((int) hp.n_head / 8, sk_q8);
                         k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
                             q_t, kv_caches_q[il], kv_caches_s[il], d_sel,
                             mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, sk_q8, kq_scale);
@@ -2364,7 +2366,8 @@ struct Runtime {
         const int split_k = use_sparse ? 20 : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
         if (kv_q) {
-            k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
+            dim3 g_sk8((int) hp.n_head / 8, split_k);
+            k_mla_sparse_attn_splitk_4h_q8<<<g_sk8, 256, 0, st>>>(
                 Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l,
                 (int) hp.idx_top_k, d_pos, split_k, kq_scale);
         } else {

@@ -174,3 +174,15 @@
   - **Code-Edit Decode (`256 new`, `--mtp-spec 4`)**: `B=1` `139.48 tok/s` -> `MTP-4` `146.17 tok/s` (+5.3% from `uint4` Verify) -> **`PLD + MTP-4 + uint4` `181.35 tok/s`** (**+30.0%**, `pld_acc = 107/109 = 98.2%`).
   - **Short 64-tok Parity (`--tokens 1,2,3,4,5`)**: **64/64 exact match**, `pld_acc = 18/18 (100%)`, `145.88 -> 153.85 tok/s`.
   - **`compute-sanitizer --tool memcheck` (`--bench-ctx 2200 --kv-q8 --mtp-spec 4`)**: **0 errors**.
+
+## Phase 33 — Telemetry-Driven Decode Optimization (8-Head Warp-Per-Head int4 Q8_0 Split-K MLA + Parallel 256-Thread Radix Pick)
+- **Date**: 2026-11-30 | **GPU**: Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.9)
+- **Reproducible Telemetry Tooling**: Added `scripts/gigachat4_kernel_telemetry.sh`, `docs/tips_cuda_kernel_telemetry_workflow.md`, `docs/gigachat4_kernel_telemetry_baseline.md`, and `docs/gigachat4_kernel_telemetry_phase33.md`.
+- **Changes**:
+  1. **8-Head Warp-Per-Head 128-bit `int4` Q8_0 Split-K MLA (`k_mla_sparse_attn_splitk_4h_q8` & `batch_dpos_q8`)**: Replaced 4-head `char2` + 2-barrier/tok SMEM-reduction kernel with 8-head warp-per-head, 4-token SMEM-staged (`LDG.E.128` `int4`), pure-register bit-shift unpacking + warp-shuffle dot reduction (`0.5` barriers/tok, 2× less HBM KV traffic, exact 80 CTAs = 100% V100 SM saturation).
+  2. **Parallel 256-Thread Prefix-Sum `k_radix_pick_bin`**: Replaced 1-thread serial 256-bin scan + clear with 256-thread warp+block inclusive prefix sum (`<<<1, 256>>>`) + coalesced `hist` zeroing.
+- **Verified Before/After (Reproducible `--bench-ctx 10240 --max-new 65 --kv-q8 --no-mtp`, MTP=OFF, temp=0)**:
+  - `k_mla_sparse_attn_splitk_4h_q8`: **`111.8 μs/call (0.894 ms/tok)` → `71.4 μs/call (0.571 ms/tok)`** (**1.57× faster**, `-0.323 ms/tok`).
+  - `k_radix_pick_bin`: **`9.3 μs/call (0.299 ms/tok)` → `1.8 μs/call (0.058 ms/tok)`** (**5.17× faster**, `-0.241 ms/tok`).
+  - **Decode GPU Total (64 tok, `ctx=10240`)**: **`8.076 → 7.516 ms/tok`** (**`-0.560 ms/tok`**, **+7.5% GPU speedup**).
+  - **Production CUDA-Graph Decode (`ctx=10240`)**: **`118.79 → 123.44 tok/s`** (**+3.9% wall-time**); Short 16-tok FP16 vs Q8_0: **16/16 exact match**.
