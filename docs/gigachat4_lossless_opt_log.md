@@ -305,3 +305,12 @@
 - **Measured Results (100% GPU, `compute-sanitizer --tool memcheck` 0 errors)**:
   - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `148.91 → 154.91 tok/s` (`429.8 → 413.2 ms`, **`-16.6 ms` / `+6.00 tok/s`** in one shot; **`+36.12 tok/s (+30.4%)`** vs Baseline `118.79 tok/s`!)
   - **Prefill 10K (`--kv-q8`)**: `2,320.7 ms (4,412.5 tok/s)` maintained
+
+## Phase 48–49 (2026-11-30) — Zero-Reconvert Prefill MoE (4,605 tok/s FP16 PF) + V100 Tensor-Core WMMA Decode Flash-MLA FP16 KV (155.6 tok/s FP16 Decode!)
+- **Phase 48c (Lossless, Zero-Reconvert Prefill MoE)**: Reordered `k_moe_prefill_gu_swiglu_hmma_q4k` before `L.ffn_down_shexp` so routed MoE reuses `pf_x_f16` emitted by `ffn_norm`, eliminating 62 redundant `k_f32_to_f16` conversions (`3.2 GB` HBM2 traffic, `-9 ms`).
+- **Phase 49 (Lossless, V100 FP16 Tensor-Core Decode Flash-MLA for Default FP16 KV)**: Added `k_mla_decode_splitk_wmma_f16` (`<<<64, 256>>>`, 128-bit `uint4` coalesced FP16 KV load, 1 tile/CTA at `top_k=2048`, FP32 accumulator) + `k_mla_decode_merge_wmma_f32`.
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **10K FP16 KV Decode B=1 (Default Lossless)**: `141.68 → 155.59 tok/s` (`451.7 → 411.3 ms`, **`+13.91 tok/s`** in one shot — now faster than Q8_0!)
+  - **10K `--kv-q8` Decode B=1**: **`155.08 tok/s` (`412.7 ms`)** (`+36.29 tok/s (+30.5%)` vs Baseline `118.79 tok/s`)
+  - **Prefill 10K (FP16 KV)**: **`2,223.6 ms` (`4,605.2 tok/s`)** (broke 4,600 tok/s!)
+  - **Prefill 10K (`--kv-q8`)**: **`2,312.5 ms` (`4,428.2 tok/s`)** (`-216.9 ms` vs Baseline `2,529.4 ms`)

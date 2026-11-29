@@ -695,6 +695,8 @@ struct Runtime {
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_mla_decode_splitk_wmma_q8,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+        CK(cudaFuncSetAttribute(k_mla_decode_splitk_wmma_f16,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_flash_indexer_wmma_f16,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CK(cudaFuncSetAttribute(k_gdn_chunk64_wy_prep,
@@ -1175,7 +1177,7 @@ struct Runtime {
 
         if (track_prof) prof.begin();
         {
-            const int split_k = (n_sel >= 256) ? (kv_q ? 64 : 32) : 4;
+            const int split_k = (n_sel >= 256) ? 64 : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
             if (kv_q && n_sel >= 256) {
                 k_mla_decode_splitk_wmma_q8<<<split_k, 256, 87040, st>>>(
@@ -1187,6 +1189,11 @@ struct Runtime {
                 k_mla_sparse_attn_splitk_4h_q8<<<g_sk8, 256, 0, st>>>(
                     Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
                 k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                    mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
+            } else if (n_sel >= 256) {
+                k_mla_decode_splitk_wmma_f16<<<split_k, 256, 87040, st>>>(
+                    Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+                k_mla_decode_merge_wmma_f32<<<(int) hp.n_head, 256, 0, st>>>(
                     mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
             } else {
                 k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
@@ -1556,13 +1563,12 @@ struct Runtime {
                     pf_moe_logits, L.exp_probs_b, pf_moe_ids, pf_moe_w,
                     (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
 
-                // pf_x_f16 already emitted by ffn_norm! Write shared expert directly into pf_ffn_out (zero DtoD copy!)
+                // Phase 48c: Run routed gu_swiglu BEFORE ffn_down_shexp to reuse pf_x_f16 (zero 2nd f32_to_f16!)
                 linear_batch(L.ffn_gate_shexp, pf_norm, pf_ffn_gate, T, true);
                 linear_batch(L.ffn_up_shexp,   pf_norm, pf_ffn_up,   T, true);
                 const int tot_sh = T * (int) hp.n_ff_shexp;
                 k_swiglu_clamp_f32<<<(tot_sh + 255) / 256, 256, 0, st>>>(
                     pf_ffn_gate, pf_ffn_up, pf_ffn_act, tot_sh, hp.swiglu_clamp_shexp);
-                linear_batch(L.ffn_down_shexp, pf_ffn_act, pf_ffn_out, T);
 
                 pf_prof.end(6); pf_prof.begin();
                 k_moe_group_tokens_gpu<<<1, 256, 0, st>>>(
@@ -1577,8 +1583,6 @@ struct Runtime {
                                            (L.ffn_down_exps.type == 12 || L.ffn_down_exps.type == 14) &&
                                            (n_emb % 256) == 0 && (n_ff % 256) == 0);
                 if (use_hmma_moe) {
-                    // Phase 32a: Indexed MoE (1Cat PR #390, zero 8x gather!) + SM70 Software-Pipelined HMMA.884!
-                    k_f32_to_f16<<<(T * n_emb + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * n_emb);
                     k_moe_build_tiles_bm64<<<1, 1, 0, st>>>(
                         pf_exp_off, (int) hp.n_expert, pf_tile_exp, pf_tile_m0, pf_tile_m1, pf_n_tiles);
                     const int max_tiles = std::min((int) hp.n_expert + (tot_slots / 128) + 1, tot_slots);
@@ -1587,6 +1591,7 @@ struct Runtime {
                         (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                         pf_x_f16, pf_exp_tok, pf_tile_exp, pf_tile_m0, pf_tile_m1, pf_n_tiles,
                         pf_moe_h16, n_emb, n_ff, L.gate_exp_bytes, L.up_exp_bytes, hp.swiglu_clamp_exp);
+                    linear_batch(L.ffn_down_shexp, pf_ffn_act, pf_ffn_out, T);
                     if (L.ffn_down_exps.type == 12) {
                         k_moe_prefill_down_hmma<12><<<dim3(n_emb / 128, max_tiles), 256, 0, st>>>(
                             (const uint8_t*) L.ffn_down_exps.d, pf_moe_h16,
@@ -1599,6 +1604,7 @@ struct Runtime {
                             pf_exp_tok, pf_exp_w, pf_ffn_out, n_ff, n_emb, L.down_exp_bytes);
                     }
                 } else {
+                    linear_batch(L.ffn_down_shexp, pf_ffn_act, pf_ffn_out, T);
                     k_gather_rows_f32_to_f16<<<dim3((n_emb + 255) / 256, tot_slots), 256, 0, st>>>(
                         pf_norm, pf_exp_tok, pf_moe_x_f16, tot_slots, n_emb);
                     int32_t h_exp_off[256];
@@ -2515,7 +2521,7 @@ struct Runtime {
             d_sel = sel_idx;
         }
 
-        const int split_k = use_sparse ? (kv_q ? 64 : 32) : 4;
+        const int split_k = use_sparse ? 64 : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
         if (kv_q && use_sparse) {
             k_mla_decode_splitk_wmma_q8<<<split_k, 256, 87040, st>>>(
@@ -2529,6 +2535,12 @@ struct Runtime {
                 Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l,
                 (int) hp.idx_top_k, d_pos, split_k, kq_scale);
             k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
+        } else if (use_sparse) {
+            k_mla_decode_splitk_wmma_f16<<<split_k, 256, 87040, st>>>(
+                Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l,
+                (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+            k_mla_decode_merge_wmma_f32<<<(int) hp.n_head, 256, 0, st>>>(
                 mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
         } else {
             k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
