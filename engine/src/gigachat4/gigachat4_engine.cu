@@ -982,7 +982,7 @@ struct Runtime {
         if (W.type == 0) {
             gemv_f32((const float*) W.d, in_f32_fallback, out, (int) W.n_in, (int) W.n_out);
         } else if (W.type == 14 && (W.n_in & 255) == 0 && W.n_in <= 4096) {
-            k_gemv_q6k_q81_u2_f32<<<((int) W.n_out + 7) / 8, 256, 0, st>>>(
+            k_gemv_q6k_q81_u2_f32<<<((int) W.n_out + 15) / 16, 256, 0, st>>>(
                 (const uint8_t*) W.d, q8_1_scratch, out, (int) W.n_in, (int) W.n_out);
         } else {
             K::native_mmvq(W.type, W.d, q8_1_scratch, out, (int) W.n_in, (int) W.n_out, 1, st);
@@ -2400,15 +2400,15 @@ struct Runtime {
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {
-                    k_moe_down_combine_9exp_f32<12, 14><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<12, 14><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 14 && st_t == 12) {
-                    k_moe_down_combine_9exp_f32<14, 12><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<14, 12><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else {
-                    k_moe_down_combine_9exp_f32<14, 14><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<14, 14><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 }
@@ -2682,15 +2682,15 @@ struct Runtime {
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {
-                    k_moe_down_combine_9exp_f32<12, 14><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<12, 14><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 14 && st_t == 12) {
-                    k_moe_down_combine_9exp_f32<14, 12><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<14, 12><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else {
-                    k_moe_down_combine_9exp_f32<14, 14><<<g_dn, 128, 0, st>>>(
+                    k_moe_down_combine_9exp_f32<14, 14><<<((int) hp.n_embd + 7) / 8, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 }

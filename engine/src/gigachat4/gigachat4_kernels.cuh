@@ -5794,6 +5794,61 @@ k_moe_q4k_gate_up_swiglu_9exp_f32(const uint8_t* __restrict__ gate_exps,
 // Phase 43a: Lossless Multi-Output 128-bit uint4 Q4_K GEMV sharing one Q8_1 input in SMEM!
 // Fuses 2-way (GDN qkv+gate, -24 launches/tok) and 5-way (MLA gate+q_a+kv_a+idx_k+idx_proj, -32 launches/tok)!
 // Phase 44b: Fast 16-bit ldg_u2_align2 SMEM Q6_K GEMV (8 warps = 8 rows/CTA, 8x fewer Q8_1 reads!)
+// Phase 55a: Zero-overfetch 16-thread Q6_K dot product (loads every ql & qh byte ONCE, 2.67x less L1 traffic!)
+__device__ __forceinline__ uint32_t ldg_u32_align2(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    const uint32_t lo = (uint32_t) __ldg(p16);
+    const uint32_t hi = (uint32_t) __ldg(p16 + 1);
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ float dot_q6k_q81_t16_noreduce(const uint8_t* __restrict__ row_ptr,
+                                                          const Q81BlockDev* __restrict__ x_q8,
+                                                          int n_blocks,
+                                                          int t16) {
+    const int n = t16 >> 3;        // 0 or 1
+    const int g = t16 & 7;         // 0..7 (4 elems x 4 qu = 16 elems/thread)
+    const int half16 = g >> 2;     // 0 or 1
+    const int sc_base = 8 * n + half16;
+    const int b_base = 4 * n;
+
+    float acc = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = row_ptr + (size_t) b * 210;
+        const float d = h2f_u8(blk + 208);
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192) + sc_base;
+
+        const uint32_t qlo = ldg_u32_align2(blk + 64 * n + 4 * g);
+        const uint32_t qhi = ldg_u32_align2(blk + 64 * n + 32 + 4 * g);
+        const uint32_t qh  = ldg_u32_align2(blk + 128 + 32 * n + 4 * g);
+
+        const Q81BlockDev* xb = x_q8 + b * 8 + b_base;
+        float b_acc = 0.0f;
+        {
+            const int32_t v = (int32_t) ((qlo & 0x0F0F0F0Fu) | ((qh & 0x03030303u) << 4));
+            const int32_t x = *reinterpret_cast<const int32_t*>(xb[0].qs + 4 * g);
+            b_acc += (float) sc[0] * __low2float(xb[0].ds) * (float) (__dp4a(v, x, 0) - __dp4a(0x20202020, x, 0));
+        }
+        {
+            const int32_t v = (int32_t) ((qhi & 0x0F0F0F0Fu) | (((qh >> 2) & 0x03030303u) << 4));
+            const int32_t x = *reinterpret_cast<const int32_t*>(xb[1].qs + 4 * g);
+            b_acc += (float) sc[2] * __low2float(xb[1].ds) * (float) (__dp4a(v, x, 0) - __dp4a(0x20202020, x, 0));
+        }
+        {
+            const int32_t v = (int32_t) (((qlo >> 4) & 0x0F0F0F0Fu) | (((qh >> 4) & 0x03030303u) << 4));
+            const int32_t x = *reinterpret_cast<const int32_t*>(xb[2].qs + 4 * g);
+            b_acc += (float) sc[4] * __low2float(xb[2].ds) * (float) (__dp4a(v, x, 0) - __dp4a(0x20202020, x, 0));
+        }
+        {
+            const int32_t v = (int32_t) (((qhi >> 4) & 0x0F0F0F0Fu) | (((qh >> 6) & 0x03030303u) << 4));
+            const int32_t x = *reinterpret_cast<const int32_t*>(xb[3].qs + 4 * g);
+            b_acc += (float) sc[6] * __low2float(xb[3].ds) * (float) (__dp4a(v, x, 0) - __dp4a(0x20202020, x, 0));
+        }
+        acc += d * b_acc;
+    }
+    return acc;
+}
+
 __global__ void __launch_bounds__(256, 2)
 k_gemv_q6k_q81_u2_f32(const uint8_t* __restrict__ W,
                       const void* __restrict__ x_q8_1,
@@ -5806,15 +5861,19 @@ k_gemv_q6k_q81_u2_f32(const uint8_t* __restrict__ W,
     for (int i = threadIdx.x; i < n_u32; i += 256) s_xq_u32[i] = xq_u32[i];
     __syncthreads();
 
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 8 + warp;
+    const int r_loc = threadIdx.x >> 4;
+    const int t16   = threadIdx.x & 15;
+    const int row   = blockIdx.x * 16 + r_loc;
     if (row >= n_out) return;
 
     const int n_blocks = n_in / 256;
     const uint8_t* w_row = W + (size_t) row * ((size_t) n_blocks * 210);
-    const float val = dot_q6k_q81_warp(w_row, reinterpret_cast<const Q81BlockDev*>(s_xq_u32), n_blocks, lane);
-    if (lane == 0) out[row] = val;
+    float acc = dot_q6k_q81_t16_noreduce(w_row, reinterpret_cast<const Q81BlockDev*>(s_xq_u32), n_blocks, t16);
+    acc += __shfl_down_sync(0xffffffffu, acc, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1);
+    if (t16 == 0) out[row] = acc;
 }
 
 // Phase 43a: Lossless Multi-Output 128-bit uint4 Q4_K GEMV sharing one Q8_1 input in SMEM!
@@ -6010,9 +6069,9 @@ k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
     }
     __syncthreads();
 
-    const int warp = threadIdx.x >> 5; // 0..3 -> 4 rows/CTA!
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 4 + warp;
+    const int r_loc = threadIdx.x >> 4; // 0..7 -> 8 rows/CTA (320 CTAs, 2x less s_aq_u32 load!)
+    const int t16   = threadIdx.x & 15; // 0..15
+    const int row   = blockIdx.x * 8 + r_loc;
     if (row >= n_embd) return;
 
     const int n_blocks = n_ff_exp / 256;
@@ -6026,16 +6085,20 @@ k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
     for (int k = 0; k < 8; ++k) {
         const uint8_t* rp = down_exps + (size_t) s_ids[k] * exp_bytes + (size_t) row * n_blocks * exp_blk_b;
         const float val = (EXP_TYPE == 12)
-            ? dot_q4k_q81_warp(rp, saq + k * act_stride, n_blocks, lane)
-            : dot_q6k_q81_warp(rp, saq + k * act_stride, n_blocks, lane);
+            ? ((t16 < 8) ? dot_q4k_q81_t8(rp, saq + k * act_stride, n_blocks, t16) : 0.0f)
+            : dot_q6k_q81_t16_noreduce(rp, saq + k * act_stride, n_blocks, t16);
         sum += s_w[k] * val;
     }
     const uint8_t* sp = down_shexp + (size_t) row * n_blocks * sh_blk_b;
     const float sval = (SH_TYPE == 12)
-        ? dot_q4k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane)
-        : dot_q6k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane);
+        ? ((t16 < 8) ? dot_q4k_q81_t8(sp, saq + 8 * act_stride, n_blocks, t16) : 0.0f)
+        : dot_q6k_q81_t16_noreduce(sp, saq + 8 * act_stride, n_blocks, t16);
     sum += sval;
-    if (lane == 0) out[row] = sum;
+    sum += __shfl_down_sync(0xffffffffu, sum, 8);
+    sum += __shfl_down_sync(0xffffffffu, sum, 4);
+    sum += __shfl_down_sync(0xffffffffu, sum, 2);
+    sum += __shfl_down_sync(0xffffffffu, sum, 1);
+    if (t16 == 0) out[row] = sum;
 }
 
 // 3. 2-Tile (128-key) Decode Flash-Indexer WMMA: loads Q[64,128] ONCE per 128 keys!
