@@ -592,6 +592,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   strata_utf8_manifest(strata-gigachat4)
   target_link_libraries(strata-gigachat4 PRIVATE strata_gigachat4 ${_strata_gpu_runtime_target})
 
+  add_library(strata_qsa27b STATIC src/qsa27b/qsa27b_engine.cu)
+  target_include_directories(strata_qsa27b PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_qsa27b PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  add_executable(strata-qsa27b src/qsa27b/qsa27b_main.cpp)
+  strata_utf8_manifest(strata-qsa27b)
+  target_link_libraries(strata-qsa27b PRIVATE strata_qsa27b ${_strata_gpu_runtime_target})
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)

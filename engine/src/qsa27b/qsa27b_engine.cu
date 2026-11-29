@@ -1,0 +1,766 @@
+// src/qsa27b/qsa27b_engine.cu - strata-qsa27b: Qwen3.8-27B QSA v2 + DFly2 native CUDA engine.
+// Built on Strata's sm_70 native MMVQ & prefill GEMM primitives.
+#include "strata/qsa27b/engine.hpp"
+#include "qsa27b_kernels.cuh"
+
+#include "strata/artifact/dequant.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/prefill/gemm.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace strata::qsa27b {
+
+namespace K = strata::kernels;
+using Clock = std::chrono::steady_clock;
+
+static void ck_cuda(cudaError_t e, const char* expr, int line) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata-qsa27b: CUDA error %s at line %d: %s\n", expr, line, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+#define CK(x) ck_cuda((x), #x, __LINE__)
+
+struct Mat {
+    const uint8_t* d = nullptr;
+    int type = 0;
+    int n_in = 0;
+    int n_out = 0;
+};
+
+struct Layer {
+    bool is_qsa = false;
+    int qsa_idx = -1;
+    int gdn_idx = -1;
+
+    const float* attn_norm = nullptr;
+    const float* post_norm = nullptr;
+
+    // GDN weights
+    Mat qkv, zg, ssm_out;
+    const float* alpha = nullptr;   // [HV, N] f32
+    const float* beta = nullptr;    // [HV, N] f32
+    const float* conv = nullptr;    // [C, 4] f32
+    const float* dt = nullptr;      // [HV] f32
+    const float* ssm_a = nullptr;   // [HV] f32
+    const float* ssm_norm = nullptr;// [128] f32
+
+    // QSA weights
+    Mat wq, wk, wv, wo;
+    const float* q_norm = nullptr;  // [256] f32
+    const float* k_norm = nullptr;  // [256] f32
+
+    // QSA v2 Indexer weights (f32)
+    const float* idx_q_proj = nullptr;      // [512, N]
+    const float* idx_k_proj = nullptr;      // [128, N]
+    const float* idx_q_norm = nullptr;      // [128]
+    const float* idx_k_pre_norm = nullptr;  // [128]
+    const float* idx_k_norm = nullptr;      // [128]
+
+    // Dense SwiGLU FFN
+    Mat ffn_gate, ffn_up, ffn_down;
+};
+
+struct Model {
+    std::shared_ptr<strata::GgufModel> file;
+
+    int n_layers = 64;
+    int n_qsa = 16;
+    int n_gdn = 48;
+    int n_embd = 5120;
+    int n_ff = 17408;
+    int n_head = 24;
+    int n_head_kv = 4;
+    int head_dim = 256;
+    int n_rot = 64;
+    int vocab_size = 248320;
+    int full_attn_interval = 4;
+
+    int ssm_k_heads = 16;
+    int ssm_v_heads = 48;
+    int ssm_state_size = 128;
+    int ssm_conv_channels = 10240;
+
+    int idx_heads = 4;
+    int idx_dim = 128;
+    int idx_top_k = 2048;
+
+    float eps = 1e-6f;
+    float rope_base = 1e7f;
+
+    // Host-side mmap pointer for token_embd.weight
+    const uint8_t* embd_host = nullptr;
+    int embd_type = 0;
+    size_t embd_row_bytes = 0;
+
+    const float* out_norm = nullptr;
+    Mat lm_head;
+
+    std::vector<Layer> layers;
+    std::vector<void*> device_allocs;
+
+    ~Model() {
+        for (void* p : device_allocs) cudaFree(p);
+    }
+
+    void dequant_embd(int32_t tok, float* dst) const {
+        if (tok < 0 || tok >= vocab_size) {
+            std::memset(dst, 0, (size_t) n_embd * sizeof(float));
+            return;
+        }
+        const uint8_t* row = embd_host + (size_t) tok * embd_row_bytes;
+        if (embd_type == 0) {
+            std::memcpy(dst, row, (size_t) n_embd * sizeof(float));
+        } else if (embd_type == 1) {
+            for (int i = 0; i < n_embd; ++i) dst[i] = strata::fp16_to_fp32(strata::read_u16(row + 2 * i));
+        } else if (embd_type == 30) {
+            for (int i = 0; i < n_embd; ++i) dst[i] = strata::bf16_to_fp32(strata::read_u16(row + 2 * i));
+        } else if (embd_type == 8) {
+            for (int b = 0; b < n_embd / 32; ++b) strata::dequantize_q8_0(row + b * 34, dst + b * 32);
+        } else if (embd_type == 12) {
+            for (int b = 0; b < n_embd / 256; ++b) strata::dequantize_q4_K(row + b * 144, dst + b * 256);
+        } else if (embd_type == 13) {
+            for (int b = 0; b < n_embd / 256; ++b) strata::dequantize_q5_K(row + b * 176, dst + b * 256);
+        } else if (embd_type == 14) {
+            for (int b = 0; b < n_embd / 256; ++b) strata::dequantize_q6_K(row + b * 210, dst + b * 256);
+        } else {
+            std::fprintf(stderr, "strata-qsa27b: unsupported token_embd type %d\n", embd_type);
+            std::exit(1);
+        }
+    }
+};
+
+static float* upload_f32(Model& m, const strata::TensorInfo& t, const uint8_t* src) {
+    const size_t n = (size_t) t.elements();
+    std::vector<float> h(n);
+    if (t.type == 0) {
+        std::memcpy(h.data(), src, n * 4);
+    } else if (t.type == 1) {
+        for (size_t i = 0; i < n; ++i) h[i] = strata::fp16_to_fp32(strata::read_u16(src + 2 * i));
+    } else if (t.type == 30) {
+        for (size_t i = 0; i < n; ++i) h[i] = strata::bf16_to_fp32(strata::read_u16(src + 2 * i));
+    } else if (t.type == 8 && n % 32 == 0) {
+        for (size_t b = 0; b < n / 32; ++b) strata::dequantize_q8_0(src + b * 34, h.data() + b * 32);
+    } else if (t.type == 11 && n % 256 == 0) {
+        for (size_t b = 0; b < n / 256; ++b) strata::dequantize_q3_K(src + b * 110, h.data() + b * 256);
+    } else if (t.type == 12 && n % 256 == 0) {
+        for (size_t b = 0; b < n / 256; ++b) strata::dequantize_q4_K(src + b * 144, h.data() + b * 256);
+    } else if (t.type == 13 && n % 256 == 0) {
+        for (size_t b = 0; b < n / 256; ++b) strata::dequantize_q5_K(src + b * 176, h.data() + b * 256);
+    } else if (t.type == 14 && n % 256 == 0) {
+        for (size_t b = 0; b < n / 256; ++b) strata::dequantize_q6_K(src + b * 210, h.data() + b * 256);
+    } else if (t.type == 23 && n % 256 == 0) {
+        for (size_t b = 0; b < n / 256; ++b) strata::dequantize_iq4_xs(src + b * 136, h.data() + b * 256);
+    } else {
+        std::fprintf(stderr, "strata-qsa27b: unsupported f32 upload type %u for %s\n", t.type, t.name.c_str());
+        std::exit(1);
+    }
+    float* d = nullptr;
+    CK(cudaMalloc(&d, n * 4));
+    CK(cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice));
+    m.device_allocs.push_back(d);
+    return d;
+}
+
+static bool load_model(const std::string& path, Model& m, std::string& err) {
+    const auto t0 = Clock::now();
+    m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+    const strata::GgufModel& gm = *m.file;
+    const auto& meta = gm.meta();
+
+    const std::string p = "qwen35.";
+    auto get_u = [&](const std::string& k, int def) -> int {
+        if (const auto* v = meta.get(p + k)) return (int) v->u;
+        return def;
+    };
+    auto get_f = [&](const std::string& k, float def) -> float {
+        if (const auto* v = meta.get(p + k)) return (float) v->num();
+        return def;
+    };
+
+    const int block_count = get_u("block_count", 65);
+    const int n_mtp = get_u("nextn_predict_layers", 1);
+    m.n_layers = block_count - n_mtp;
+    m.n_embd = get_u("embedding_length", 5120);
+    m.n_ff = get_u("feed_forward_length", 17408);
+    m.n_head = get_u("attention.head_count", 24);
+    m.n_head_kv = get_u("attention.head_count_kv", 4);
+    m.head_dim = get_u("attention.key_length", 256);
+    m.n_rot = get_u("rope.dimension_count", 64);
+    m.full_attn_interval = get_u("full_attention_interval", 4);
+    m.ssm_k_heads = get_u("ssm.group_count", 16);
+    m.ssm_v_heads = get_u("ssm.time_step_rank", 48);
+    m.ssm_state_size = get_u("ssm.state_size", 128);
+    m.ssm_conv_channels = 2 * m.ssm_k_heads * m.ssm_state_size + m.ssm_v_heads * m.ssm_state_size;
+    m.idx_heads = get_u("attention.indexer.head_count", 4);
+    m.idx_dim = get_u("attention.indexer.key_length", 128);
+    m.idx_top_k = get_u("attention.indexer.top_k", 2048);
+    m.eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
+    m.rope_base = get_f("rope.freq_base", 1e7f);
+
+    uint64_t vram_bytes = 0;
+    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+        const auto* t = gm.find(name, &s);
+        if (!t) {
+            err = "missing tensor: " + name;
+            return nullptr;
+        }
+        return t;
+    };
+    auto f32 = [&](const std::string& name) -> const float* {
+        size_t s = 0;
+        const auto* t = find(name, s);
+        if (!t) { std::fprintf(stderr, "strata-qsa27b: %s\n", err.c_str()); std::exit(1); }
+        vram_bytes += t->elements() * 4;
+        return upload_f32(m, *t, gm.shard(s).tensor_data(*t));
+    };
+    auto mat = [&](const std::string& name) -> Mat {
+        size_t s = 0;
+        const auto* t = find(name, s);
+        if (!t) { std::fprintf(stderr, "strata-qsa27b: %s\n", err.c_str()); std::exit(1); }
+        Mat w;
+        w.type = (int) t->type;
+        w.n_in = (int) t->shape[0];
+        w.n_out = (int) t->shape[1];
+        if (!K::native_mmvq_supported(w.type)) {
+            std::fprintf(stderr, "strata-qsa27b: %s type %u unsupported by native_mmvq\n", name.c_str(), t->type);
+            std::exit(1);
+        }
+        const uint64_t nb = strata::tensor_payload_bytes(*t);
+        uint8_t* d = nullptr;
+        CK(cudaMalloc(&d, nb));
+        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        m.device_allocs.push_back(d);
+        vram_bytes += nb;
+        w.d = d;
+        return w;
+    };
+
+    // Token embeddings (kept in host mmap)
+    {
+        size_t s = 0;
+        const auto* t = find("token_embd.weight", s);
+        if (!t) return false;
+        m.embd_host = gm.shard(s).tensor_data(*t);
+        m.embd_type = (int) t->type;
+        m.vocab_size = (int) t->shape[1];
+        int be = 0, bb = 0;
+        strata::block_geometry((uint32_t) m.embd_type, be, bb);
+        m.embd_row_bytes = (size_t) (m.n_embd / be) * (size_t) bb;
+    }
+
+    m.out_norm = f32("output_norm.weight");
+    m.lm_head = mat("output.weight");
+
+    m.layers.resize((size_t) m.n_layers);
+    int qi = 0, gi = 0;
+    for (int l = 0; l < m.n_layers; ++l) {
+        Layer& y = m.layers[(size_t) l];
+        auto L = [&](const char* suf) { return "blk." + std::to_string(l) + "." + suf; };
+        y.is_qsa = ((l + 1) % m.full_attn_interval == 0);
+        y.attn_norm = f32(L("attn_norm.weight"));
+        y.post_norm = f32(L("post_attention_norm.weight"));
+
+        if (!y.is_qsa) {
+            y.gdn_idx = gi++;
+            y.qkv = mat(L("attn_qkv.weight"));
+            y.zg = mat(L("attn_gate.weight"));
+            y.ssm_out = mat(L("ssm_out.weight"));
+            y.alpha = f32(L("ssm_alpha.weight"));
+            y.beta = f32(L("ssm_beta.weight"));
+            y.conv = f32(L("ssm_conv1d.weight"));
+            y.dt = f32(L("ssm_dt.bias"));
+            y.ssm_a = f32(L("ssm_a"));
+            y.ssm_norm = f32(L("ssm_norm.weight"));
+        } else {
+            y.qsa_idx = qi++;
+            y.wq = mat(L("attn_q.weight"));
+            y.wk = mat(L("attn_k.weight"));
+            y.wv = mat(L("attn_v.weight"));
+            y.wo = mat(L("attn_output.weight"));
+            y.q_norm = f32(L("attn_q_norm.weight"));
+            y.k_norm = f32(L("attn_k_norm.weight"));
+            y.idx_q_proj = f32(L("indexer.q_proj.weight"));
+            y.idx_k_proj = f32(L("indexer.k_proj.weight"));
+            y.idx_q_norm = f32(L("indexer.q_norm.weight"));
+            y.idx_k_pre_norm = f32(L("indexer.k_norm.pre_weight"));
+            y.idx_k_norm = f32(L("indexer.k_norm.weight"));
+        }
+        y.ffn_gate = mat(L("ffn_gate.weight"));
+        y.ffn_up = mat(L("ffn_up.weight"));
+        y.ffn_down = mat(L("ffn_down.weight"));
+    }
+    m.n_qsa = qi;
+    m.n_gdn = gi;
+
+    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    size_t fr = 0, tot = 0;
+    cudaMemGetInfo(&fr, &tot);
+    std::fprintf(stderr,
+                 "strata-qsa27b: loaded %d layers (%d GDN + %d QSA v2), %.2f GiB weights in %.2fs (%.2f GiB VRAM free)\n",
+                 m.n_layers, m.n_gdn, m.n_qsa, (double) vram_bytes / (1 << 30), sec, (double) fr / (1 << 30));
+    return true;
+}
+
+class Engine {
+public:
+    static constexpr int kGemmT = 8;
+    static constexpr int kMaxVerify = 8;
+
+    const Model* m = nullptr;
+    int ctx = 32768;
+    int max_chunk = 64;
+    int max_blks = 0;
+    int pos = 0;
+
+    cudaStream_t st = nullptr;
+    cublasHandle_t blas = nullptr;
+    strata::prefill::Gemm gemm;
+
+    // GDN states (per GDN layer)
+    std::vector<float*> S;      // [128 * HV * 128]
+    std::vector<float*> conv;   // [C * 3]
+
+    // Verify-window deferred GDN inputs (per GDN layer, up to kMaxVerify rows)
+    std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
+
+    // QSA FP16 KV cache + Indexer state (per QSA layer)
+    std::vector<__half*> kc, vc;           // [HKV, ctx, HD]
+    std::vector<__half*> idx_k_pre;        // [ctx, 128]
+    std::vector<__half*> idx_pooled;       // [max_blks, 128]
+
+    // DFly2 Index Share snapshots for paired layers L51 (qi=12), L55 (qi=13), L59 (qi=14)
+    int32_t* snap_top_blocks[3] = {nullptr, nullptr, nullptr};
+    int32_t snap_n_sel[3] = {0, 0, 0};
+
+    // Scratch buffers
+    float *x = nullptr, *h = nullptr, *y = nullptr;
+    float *qkv = nullptr, *hc = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr, *gdn_y = nullptr;
+    float *qg = nullptr, *kx = nullptr, *vx = nullptr, *q = nullptr, *gate = nullptr, *att = nullptr;
+    float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
+    int32_t *top_blocks = nullptr, *n_sel = nullptr;
+    float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
+    float *logits = nullptr;
+    int32_t* d_pick = nullptr;
+    __half* x16 = nullptr;
+    void* q8 = nullptr;
+
+    std::vector<float> h_embd;
+    std::vector<void*> allocs;
+
+    void* dalloc(size_t bytes) {
+        void* p = nullptr;
+        CK(cudaMalloc(&p, bytes));
+        allocs.push_back(p);
+        return p;
+    }
+
+    bool init(const Model& model, int max_ctx, int chunk) {
+        m = &model;
+        ctx = max_ctx;
+        max_chunk = chunk;
+        max_blks = (ctx + kQsaBlock - 1) / kQsaBlock;
+
+        CK(cudaStreamCreate(&st));
+        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
+        cublasSetStream(blas, st);
+        std::string gerr;
+        const int64_t gemm_elems = std::max<int64_t>((int64_t) m->n_ff * m->n_embd, (int64_t) m->n_head * 2 * m->head_dim * m->n_embd);
+        if (!gemm.init(st, gemm_elems, gerr)) {
+            std::fprintf(stderr, "strata-qsa27b: gemm.init failed: %s\n", gerr.c_str());
+            return false;
+        }
+
+        const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
+        const int T = max_chunk;
+
+        S.resize((size_t) m->n_gdn);
+        conv.resize((size_t) m->n_gdn);
+        v_qkv.resize((size_t) m->n_gdn);
+        v_hc.resize((size_t) m->n_gdn);
+        v_alpha.resize((size_t) m->n_gdn);
+        v_beta.resize((size_t) m->n_gdn);
+        for (int i = 0; i < m->n_gdn; ++i) {
+            S[i] = (float*) dalloc((size_t) Sdim * HV * Sdim * 4);
+            conv[i] = (float*) dalloc((size_t) C * 3 * 4);
+            v_qkv[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
+            v_hc[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
+            v_alpha[i] = (float*) dalloc((size_t) kMaxVerify * HV * 4);
+            v_beta[i] = (float*) dalloc((size_t) kMaxVerify * HV * 4);
+        }
+
+        kc.resize((size_t) m->n_qsa);
+        vc.resize((size_t) m->n_qsa);
+        idx_k_pre.resize((size_t) m->n_qsa);
+        idx_pooled.resize((size_t) m->n_qsa);
+        for (int i = 0; i < m->n_qsa; ++i) {
+            kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+            vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+            idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
+            idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+        }
+        for (int k = 0; k < 3; ++k) {
+            snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaTopBlocks * sizeof(int32_t));
+        }
+
+        x = (float*) dalloc((size_t) T * N * 4);
+        h = (float*) dalloc((size_t) T * N * 4);
+        y = (float*) dalloc((size_t) T * N * 4);
+
+        qkv = (float*) dalloc((size_t) T * C * 4);
+        hc = (float*) dalloc((size_t) T * C * 4);
+        z = (float*) dalloc((size_t) T * HV * Sdim * 4);
+        alpha = (float*) dalloc((size_t) T * HV * 4);
+        beta = (float*) dalloc((size_t) T * HV * 4);
+        gdn_y = (float*) dalloc((size_t) T * HV * Sdim * 4);
+
+        qg = (float*) dalloc((size_t) T * H * 2 * HD * 4);
+        kx = (float*) dalloc((size_t) T * HKV * HD * 4);
+        vx = (float*) dalloc((size_t) T * HKV * HD * 4);
+        q = (float*) dalloc((size_t) T * H * HD * 4);
+        gate = (float*) dalloc((size_t) T * H * HD * 4);
+        att = (float*) dalloc((size_t) T * H * HD * 4);
+
+        idx_q_raw = (float*) dalloc((size_t) T * kQsaIdxHeads * kQsaIdxDim * 4);
+        idx_k_raw = (float*) dalloc((size_t) T * kQsaIdxDim * 4);
+        idx_q = (float*) dalloc((size_t) T * kQsaIdxHeads * kQsaIdxDim * 4);
+        idx_scores = (float*) dalloc((size_t) T * max_blks * 4);
+        top_blocks = (int32_t*) dalloc((size_t) T * kQsaTopBlocks * sizeof(int32_t));
+        n_sel = (int32_t*) dalloc((size_t) T * sizeof(int32_t));
+
+        ff_g = (float*) dalloc((size_t) T * FF * 4);
+        ff_u = (float*) dalloc((size_t) T * FF * 4);
+        ff_h = (float*) dalloc((size_t) T * FF * 4);
+
+        logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
+        d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+
+        const int max_in = std::max({N, FF, H * HD});
+        x16 = (__half*) dalloc((size_t) T * max_in * 2);
+        q8 = dalloc(K::native_q8_1_bytes(max_in, kGemmT));
+
+        h_embd.resize((size_t) T * N);
+        reset();
+
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        std::fprintf(stderr, "strata-qsa27b: engine ready (ctx=%d, chunk=%d, %.2f GiB VRAM free)\n",
+                     ctx, max_chunk, (double) fr / (1 << 30));
+        return true;
+    }
+
+    ~Engine() {
+        for (void* p : allocs) cudaFree(p);
+        if (blas) cublasDestroy(blas);
+        if (st) cudaStreamDestroy(st);
+    }
+
+    void reset() {
+        pos = 0;
+        const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
+        for (int i = 0; i < m->n_gdn; ++i) {
+            CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 4, st));
+            CK(cudaMemsetAsync(conv[i], 0, (size_t) C * 3 * 4, st));
+        }
+    }
+
+    void prep(const float* xin, int n_in, int T) {
+        if (T > kGemmT) {
+            k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
+        } else {
+            K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
+        }
+    }
+
+    void apply(const Mat& w, float* out, int T) {
+        if (T > kGemmT) {
+            gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+        } else {
+            K::native_mmvq(w.type, w.d, q8, out, w.n_in, w.n_out, T, st);
+        }
+    }
+
+    void mm(const Mat& w, const float* xin, float* out, int T) {
+        prep(xin, w.n_in, T);
+        apply(w, out, T);
+    }
+
+    void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
+        if (T <= kGemmT) {
+            k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
+            return;
+        }
+        const float one = 1.0f, zero = 0.0f;
+        if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, xin, n_in, &zero, out, n_out) !=
+            CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "strata-qsa27b: cublasSgemm failed\n");
+            std::exit(1);
+        }
+    }
+
+    void run_layer(const Layer& L, int T, int p0, bool verify) {
+        const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
+
+        k_rms<<<T, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
+        prep(h, N, T);
+
+        if (!L.is_qsa) {
+            const int gi = L.gdn_idx;
+            float* qkv_b = verify ? v_qkv[gi] : qkv;
+            float* hc_b = verify ? v_hc[gi] : hc;
+            float* al_b = verify ? v_alpha[gi] : alpha;
+            float* be_b = verify ? v_beta[gi] : beta;
+
+            apply(L.qkv, qkv_b, T);
+            apply(L.zg, z, T);
+            if (T <= kGemmT) {
+                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
+            } else {
+                f32mm(L.alpha, h, al_b, N, HV, T);
+                f32mm(L.beta, h, be_b, N, HV, T);
+                k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
+            }
+            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+            mm(L.ssm_out, gdn_y, y, T);
+        } else {
+            const int qi = L.qsa_idx;
+            apply(L.wq, qg, T);
+            apply(L.wk, kx, T);
+            apply(L.wv, vx, T);
+            k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
+                qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
+                H, HKV, HD, m->n_rot, p0, ctx, m->rope_base, m->eps, true);
+
+            // QSA v2 Indexer
+            f32mm(L.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
+            k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], p0, T, ctx, m->eps);
+
+            const int blk_start = p0 / kQsaBlock;
+            const int blk_end = (p0 + T) / kQsaBlock;  // exclusive: blocks fully completed by p0 + T - 1
+            if (blk_end > blk_start) {
+                k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
+                    m->n_rot, m->rope_base, m->eps);
+            }
+
+            f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
+            k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
+                idx_q_raw, L.idx_q_norm, idx_q, p0, m->n_rot, m->rope_base, m->eps);
+
+            const int max_completed = (p0 + T - 1) / kQsaBlock;
+            if (max_completed > 0) {
+                k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
+                    idx_q, idx_pooled[qi], idx_scores, p0, max_blks);
+            }
+            k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
+                idx_scores, top_blocks, n_sel, p0, max_blks, kQsaTopBlocks);
+
+            // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
+            if (T == 1 && qi >= 12 && qi <= 14) {
+                const int k = qi - 12;
+                CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks, (size_t) kQsaTopBlocks * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(&snap_n_sel[k], n_sel, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            }
+
+            k_qsa_sparse_attn_f16<<<dim3(H, T), HD, 0, st>>>(
+                q, gate, kc[qi], vc[qi], top_blocks, n_sel, att, p0, H, HKV, ctx, kQsaTopBlocks,
+                1.0f / sqrtf((float) HD));
+
+            mm(L.wo, att, y, T);
+        }
+
+        // Residual + Post-Norm + Dense SwiGLU FFN
+        k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.post_norm, h, N, m->eps);
+        prep(h, N, T);
+        apply(L.ffn_gate, ff_g, T);
+        apply(L.ffn_up, ff_u, T);
+        k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
+        mm(L.ffn_down, ff_h, y, T);
+        k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+    }
+
+    void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
+        const int N = m->n_embd;
+        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd.data() + (size_t) t * N);
+        CK(cudaMemcpyAsync(x, h_embd.data(), (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+
+        for (int l = 0; l < m->n_layers; ++l) {
+            run_layer(m->layers[(size_t) l], T, pos, verify);
+        }
+
+        if (compute_logits) {
+            const int n_log = verify ? T : 1;
+            const float* x_last = verify ? x : (x + (size_t) (T - 1) * N);
+            k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
+            mm(m->lm_head, h, logits, n_log);
+            k_argmax<<<n_log, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+        }
+        if (!verify) pos += T;
+    }
+
+    void commit_verify(int n_kept) {
+        const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
+        for (int i = 0; i < m->n_gdn; ++i) {
+            const Layer* lp = nullptr;
+            for (const auto& L : m->layers) {
+                if (!L.is_qsa && L.gdn_idx == i) { lp = &L; break; }
+            }
+            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
+            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
+                                                   nullptr, HK, HV, n_kept, true);
+        }
+        pos += n_kept;
+    }
+
+    int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
+        const int n = (int) prompt.size();
+        for (int i = 0; i < n; i += max_chunk) {
+            const int nt = std::min(max_chunk, n - i);
+            const bool last = (i + nt == n);
+            forward_tokens(prompt.data() + i, nt, last, false);
+        }
+        int32_t pick = 0;
+        CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return pick;
+    }
+
+    int32_t decode_one(int32_t tok) {
+        forward_tokens(&tok, 1, true, false);
+        int32_t pick = 0;
+        CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return pick;
+    }
+};
+
+static std::vector<int32_t> parse_ids(const std::string& s) {
+    std::vector<int32_t> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) out.push_back(std::stoi(item));
+    }
+    return out;
+}
+
+int run(int argc, char** argv) {
+    std::string model_path;
+    std::string tokens_str = "9707";
+    std::string dump_logits;
+    int n_gen = 16;
+    int ctx = 32768;
+    int chunk = 64;
+    int bench_pp = 0;
+    int bench_tg = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "missing arg for %s\n", a.c_str()); std::exit(1); }
+            return argv[++i];
+        };
+        if (a == "-m" || a == "--model") model_path = need();
+        else if (a == "--tokens") tokens_str = need();
+        else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
+        else if (a == "--ctx") ctx = std::stoi(need());
+        else if (a == "--chunk") chunk = std::stoi(need());
+        else if (a == "--bench-pp") bench_pp = std::stoi(need());
+        else if (a == "--bench-tg") bench_tg = std::stoi(need());
+        else if (a == "--dump-logits") dump_logits = need();
+        else if (a == "-h" || a == "--help") {
+            std::printf("Usage: strata-qsa27b -m <model.gguf> [--tokens 1,2,3] [-n 16] [--ctx 32768] [--bench-pp N] [--bench-tg N]\n");
+            return 0;
+        }
+    }
+    if (model_path.empty()) {
+        std::fprintf(stderr, "strata-qsa27b: -m <model.gguf> required\n");
+        return 1;
+    }
+
+    Model model;
+    std::string err;
+    if (!load_model(model_path, model, err)) {
+        std::fprintf(stderr, "strata-qsa27b: load failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    Engine eng;
+    if (!eng.init(model, ctx, chunk)) {
+        std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
+        return 1;
+    }
+
+    if (bench_pp > 0 || bench_tg > 0) {
+        if (bench_pp > 0) {
+            std::vector<int32_t> p((size_t) bench_pp, 9707);
+            const auto t0 = Clock::now();
+            eng.prefill_and_sample(p);
+            const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+            std::printf("PP %d: %.2f ms (%.1f tok/s)\n", bench_pp, sec * 1e3, (double) bench_pp / sec);
+        }
+        if (bench_tg > 0) {
+            int32_t tok = 9707;
+            if (eng.pos == 0) tok = eng.decode_one(tok);
+            const auto t0 = Clock::now();
+            for (int i = 0; i < bench_tg; ++i) tok = eng.decode_one(tok);
+            const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+            std::printf("TG %d (at pos %d): %.2f ms (%.2f tok/s, %.2f ms/tok)\n",
+                        bench_tg, eng.pos, sec * 1e3, (double) bench_tg / sec, sec * 1e3 / bench_tg);
+        }
+        return 0;
+    }
+
+    std::vector<int32_t> prompt = parse_ids(tokens_str);
+    const auto t0 = Clock::now();
+    int32_t next_tok = eng.prefill_and_sample(prompt);
+    const double pp_ms = std::chrono::duration<double>(Clock::now() - t0).count() * 1e3;
+
+    if (!dump_logits.empty()) {
+        std::vector<float> hl((size_t) model.vocab_size);
+        CK(cudaMemcpy(hl.data(), eng.logits, hl.size() * 4, cudaMemcpyDeviceToHost));
+        FILE* fp = std::fopen(dump_logits.c_str(), "wb");
+        if (fp) {
+            std::fwrite(hl.data(), 4, hl.size(), fp);
+            std::fclose(fp);
+        }
+    }
+
+    std::vector<int32_t> gen;
+    gen.push_back(next_tok);
+    const auto t1 = Clock::now();
+    for (int i = 1; i < n_gen; ++i) {
+        next_tok = eng.decode_one(next_tok);
+        gen.push_back(next_tok);
+    }
+    const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
+
+    std::printf("prompt=%zu (%.1f ms) | gen=%d (%.1f ms, %.2f tok/s)\n",
+                prompt.size(), pp_ms, n_gen, tg_ms, n_gen > 1 ? (double) (n_gen - 1) / (tg_ms * 1e-3) : 0.0);
+    std::printf("tokens:");
+    for (int32_t id : gen) std::printf(" %d", id);
+    std::printf("\n");
+    return 0;
+}
+
+}  // namespace strata::qsa27b
