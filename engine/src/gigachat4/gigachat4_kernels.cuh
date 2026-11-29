@@ -6461,7 +6461,8 @@ k_flash_mla_sparse_wmma_q8(const float* __restrict__ Qcur,      // [sub_T, 32, 5
                            const int32_t* __restrict__ sel_idx, // [sub_T, top_k]
                            float* __restrict__ out_ctx,         // [sub_T, 32, 512]
                            int top_k,
-                           float kq_scale) {
+                           float kq_scale,
+                           float skip_thresh = 0.0f) {
     using namespace nvcuda;
     extern __shared__ char smem_raw[];
     __half* sh_q     = reinterpret_cast<__half*>(smem_raw);
@@ -6565,6 +6566,7 @@ k_flash_mla_sparse_wmma_q8(const float* __restrict__ Qcur,      // [sub_T, 32, 5
         }
         float* s_dst = (sk_half == 0) ? sh_s0 : sh_s1;
         wmma::store_matrix_sync(s_dst + (sm_tile * 16) * 36 + sn_tile * 16, s_frag, 36, wmma::mem_row_major);
+        if (tid == 0 && skip_thresh > 0.0f) sh_idx[0] = 0;
         __syncthreads();
 
         {
@@ -6600,9 +6602,19 @@ k_flash_mla_sparse_wmma_q8(const float* __restrict__ Qcur,      // [sub_T, 32, 5
                 sh_m[h] = m_new;
                 sh_l[h] = sh_l[h] * alpha + rl;
                 sh_alpha[h] = alpha;
+                if (skip_thresh > 0.0f && (rmax - m_old) >= -skip_thresh) {
+                    // Mark block active (reuse sh_idx[0] as block-active flag after kv gather!)
+                    sh_idx[0] = 1;
+                }
             }
         }
         __syncthreads();
+
+        // Phase 38c (Opt-In BLASST Skip Softmax): if ALL 32 heads fall below -skip_thresh, skip P @ V WMMA!
+        if (skip_thresh > 0.0f && sh_idx[0] == 0) {
+            __syncthreads();
+            continue;
+        }
 
         const float a0 = sh_alpha[r0];
         const float a1 = sh_alpha[r1];
@@ -7393,6 +7405,137 @@ k_moe_prefill_down_hmma(const uint8_t* __restrict__ down_exps,
                 atomicAdd(dst + c0 + 1, acc[mr][nr][3] * w);
                 atomicAdd(dst + c1,     acc[mr][nr][6] * w);
                 atomicAdd(dst + c1 + 1, acc[mr][nr][7] * w);
+            }
+        }
+    }
+}
+
+
+// ==================== Phase 38b: Single-CTA GVR / 3-Pass SMEM 2048-Bin Exact Top-K ====================
+// Replaces 9-11 global-memory radix launches per MLA layer (-72 to -80 launches/tok!) with ONE launch (<<<1, 512>>>)!
+// 100% bit-exact Top-K, CUDA-Graph safe (supports d_pos pointer), zero global atomics, 8 KB SMEM!
+__global__ void __launch_bounds__(512, 1)
+k_gvr_exact_topk_single_cta(const float* __restrict__ scores,
+                            int seq_len_fixed,
+                            const int32_t* __restrict__ d_pos,
+                            int k,
+                            int32_t* __restrict__ sel_idx) {
+    const int seq_len = d_pos ? ((*d_pos) + 1) : seq_len_fixed;
+    const int tid = threadIdx.x; // 0..511
+    if (seq_len <= k) {
+        for (int i = tid; i < seq_len; i += 512) sel_idx[i] = i;
+        return;
+    }
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_wsum[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_rem;
+    __shared__ uint32_t s_out_cnt;
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = k;
+        s_out_cnt = 0u;
+    }
+    __syncthreads();
+
+    const int shifts[3] = {21, 10, 0};
+    const uint32_t bmasks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+    const int nbins_arr[3] = {2048, 2048, 1024};
+
+    for (int p = 0; p < 3; ++p) {
+        const int shift = shifts[p];
+        const uint32_t bm = bmasks[p];
+        const int nb = nbins_arr[p];
+        const uint32_t pref = s_prefix;
+        const uint32_t mask = s_mask;
+
+        for (int b = tid; b < nb; b += 512) s_hist[b] = 0u;
+        __syncthreads();
+
+        for (int i = tid; i < seq_len; i += 512) {
+            const uint32_t ord = f32_to_ord(__ldg(scores + i));
+            if ((ord & mask) == pref) {
+                atomicAdd(&s_hist[(ord >> shift) & bm], 1u);
+            }
+        }
+        __syncthreads();
+
+        // Parallel reversed prefix sum over nb bins (nb = 2048 or 1024; 4 or 2 bins/thread in descending order!)
+        const int per_t = nb / 512; // 4 or 2
+        const int base_rev = tid * per_t;
+        uint32_t local_sum = 0u;
+        uint32_t c_arr[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < per_t) {
+                const int b = (nb - 1) - (base_rev + j);
+                c_arr[j] = s_hist[b];
+                local_sum += c_arr[j];
+            }
+        }
+        // Warp inclusive scan over 16 warps (512 threads)
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        uint32_t wv = local_sum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t n = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += n;
+        }
+        if (lane == 31) s_wsum[warp] = wv;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t gv = (lane < 16) ? s_wsum[lane] : 0u;
+            #pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xffffffffu, gv, off);
+                if (lane >= off) gv += n;
+            }
+            if (lane < 16) s_wsum[lane] = gv;
+        }
+        __syncthreads();
+
+        const uint32_t wbase = (warp > 0) ? s_wsum[warp - 1] : 0u;
+        const uint32_t t_end = wbase + wv;
+        const uint32_t t_beg = t_end - local_sum;
+        const uint32_t rem = (uint32_t) s_rem;
+        if ((tid == 0 || t_beg < rem) && rem <= t_end) {
+            uint32_t run = t_beg;
+            for (int j = 0; j < per_t; ++j) {
+                const uint32_t prev = run;
+                run += c_arr[j];
+                if ((tid == 0 && j == 0 ? true : prev < rem) && rem <= run) {
+                    const uint32_t chosen = (uint32_t) ((nb - 1) - (base_rev + j));
+                    s_prefix = pref | (chosen << shift);
+                    s_mask   = mask | (bm << shift);
+                    s_rem    = (int) (rem - prev);
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Emit pass 1: strictly > thresh
+    const uint32_t thresh = s_prefix;
+    for (int i = tid; i < seq_len; i += 512) {
+        if (f32_to_ord(__ldg(scores + i)) > thresh) {
+            const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+            if ((int) pos < k) sel_idx[pos] = i;
+        }
+    }
+    __syncthreads();
+
+    // Emit pass 2: == thresh up to k
+    if ((int) s_out_cnt < k) {
+        for (int i = tid; i < seq_len; i += 512) {
+            if (f32_to_ord(__ldg(scores + i)) == thresh) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if ((int) pos < k) sel_idx[pos] = i;
             }
         }
     }

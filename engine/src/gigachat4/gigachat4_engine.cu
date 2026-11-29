@@ -1072,14 +1072,20 @@ struct Runtime {
         if (seq_len > hp.idx_top_k) {
             if (track_prof) prof.begin();
             n_sel = (int) hp.idx_top_k;
-            const int r_blks = std::min(128, (seq_len + 255) / 256);
-            k_radix_init<<<1, 256, 0, st>>>(radix_st, n_sel);
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                k_radix_hist<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, shift, radix_st);
-                k_radix_pick_bin<<<1, 256, 0, st>>>(shift, radix_st);
+            static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
+            if (!no_gvr && seq_len <= 131072) {
+                // Phase 38b: 1-Launch Single-CTA 2048-bin SMEM Exact Top-K (-80 launches/tok!)
+                k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, seq_len, nullptr, n_sel, sel_idx);
+            } else {
+                const int r_blks = std::min(128, (seq_len + 255) / 256);
+                k_radix_init<<<1, 256, 0, st>>>(radix_st, n_sel);
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    k_radix_hist<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, shift, radix_st);
+                    k_radix_pick_bin<<<1, 256, 0, st>>>(shift, radix_st);
+                }
+                k_radix_emit_gt<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
+                k_radix_emit_eq<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
             }
-            k_radix_emit_gt<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
-            k_radix_emit_eq<<<r_blks, 256, 0, st>>>(idx_scores, seq_len, n_sel, radix_st, sel_idx);
             d_sel = sel_idx;
             if (track_prof) prof.end(P_MLA_GPU_TOPK);
         }
@@ -1392,11 +1398,15 @@ struct Runtime {
                         // Phase 20: 1-Launch Fused Flash-MLA-Sparse WMMA
                         pf_prof.begin();
                         if (kv_q8) {
+                            static const float skip_sm = []() -> float {
+                                const char* v = std::getenv("STRATA_SKIP_SOFTMAX");
+                                return (v && v[0]) ? (float) std::atof(v) : 0.0f;
+                            }();
                             k_flash_mla_sparse_wmma_q8<<<sub_T, 256, 87040, st>>>(
                                 pf_Qcur + (size_t) t0 * H * dk,
                                 kv_caches_q[il], kv_caches_s[il], pf_sel_idx,
                                 pf_mla_ctx + (size_t) t0 * H * Lkv,
-                                top_k, kq_scale);
+                                top_k, kq_scale, skip_sm);
                         } else {
                             k_flash_mla_sparse_wmma_f16<<<sub_T, 256, 87040, st>>>(
                                 pf_Qcur + (size_t) t0 * H * dk,
@@ -2371,21 +2381,26 @@ struct Runtime {
             }
 
             const int n_sel = (int) hp.idx_top_k;
-            const int r_blks = std::min(80, (seq_cap + 255) / 256);
-            dim3 g_rb(r_blks, 1);
-            k_radix2k_init_batch<<<1, 256, 0, st>>>(pf_radix2k_st, n_sel);
-            const int r_shifts[3] = {21, 10, 0};
-            const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
-            const int r_bins[3] = {2048, 2048, 1024};
-            for (int p = 0; p < 3; ++p) {
-                k_radix2k_hist_batch_dpos<<<g_rb, 256, 0, st>>>(
-                    idx_scores, seq_cap, d_pos, r_shifts[p], r_masks[p], pf_radix2k_st);
-                k_radix2k_pick_batch<<<1, 256, 0, st>>>(r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
+            static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
+            if (!no_gvr && seq_cap <= 131072) {
+                k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, 0, d_pos, n_sel, sel_idx);
+            } else {
+                const int r_blks = std::min(80, (seq_cap + 255) / 256);
+                dim3 g_rb(r_blks, 1);
+                k_radix2k_init_batch<<<1, 256, 0, st>>>(pf_radix2k_st, n_sel);
+                const int r_shifts[3] = {21, 10, 0};
+                const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+                const int r_bins[3] = {2048, 2048, 1024};
+                for (int p = 0; p < 3; ++p) {
+                    k_radix2k_hist_batch_dpos<<<g_rb, 256, 0, st>>>(
+                        idx_scores, seq_cap, d_pos, r_shifts[p], r_masks[p], pf_radix2k_st);
+                    k_radix2k_pick_batch<<<1, 256, 0, st>>>(r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
+                }
+                k_radix2k_emit_gt_batch_dpos<<<g_rb, 256, 0, st>>>(
+                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
+                k_radix2k_emit_eq_batch_dpos<<<g_rb, 256, 0, st>>>(
+                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
             }
-            k_radix2k_emit_gt_batch_dpos<<<g_rb, 256, 0, st>>>(
-                idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
-            k_radix2k_emit_eq_batch_dpos<<<g_rb, 256, 0, st>>>(
-                idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
             d_sel = sel_idx;
         }
 
@@ -2825,24 +2840,66 @@ bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& e
 
 // Phase 32b: Adaptive Prompt Lookup / Suffix-Match Drafter (1Cat PR #366 + Inkling2 PLD)
 // Zero VRAM, ~10 us CPU single-pass scan over recent history (up to 16K tokens) for longest suffix match (3..8).
+// Phase 38a: Full-1M O(1) 4-gram Rolling-Hash Suffix Index Drafter (0 VRAM, <1 us lookup across all 1,048,576 tokens!)
 struct PromptSuffixDrafter {
+    static inline uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = (uint64_t)(uint32_t) a * 0x9E3779B97F4A7C15ULL;
+        h ^= (uint64_t)(uint32_t) b * 0xBF58476D1CE4E5B9ULL;
+        h ^= (uint64_t)(uint32_t) c * 0x94D049BB133111EBULL;
+        h ^= (uint64_t)(uint32_t) d * 0xD6E8FEB86659FD93ULL;
+        h ^= (h >> 30); h *= 0xBF58476D1CE4E5B9ULL; h ^= (h >> 27);
+        return h;
+    }
+    static constexpr uint32_t HT_BITS = 20;
+    static constexpr uint32_t HT_MASK = (1u << HT_BITS) - 1u;
     static int try_draft(const std::vector<int32_t>& hist, int32_t anchor,
-                         int max_k, int32_t* out_cand, int min_match = 3,
+                         int max_k, int32_t* out_cand, int min_match = 4,
                          int max_window = 16384) {
+        static std::vector<int32_t> ht_pos;
+        static const int32_t* last_data = nullptr;
+        static size_t indexed_n = 0;
         const int n = (int) hist.size();
-        if (max_k <= 0 || n < min_match) return 0;
-        const int start = std::max(0, n - max_window);
+        if (max_k <= 0 || n < 4) return 0;
+
+        if (ht_pos.empty()) ht_pos.assign(1u << HT_BITS, -1);
+        if (hist.data() != last_data || (size_t) n < indexed_n) {
+            std::fill(ht_pos.begin(), ht_pos.end(), -1);
+            indexed_n = 0;
+            last_data = hist.data();
+        }
+        const int i_start = std::max(3, (int) indexed_n);
+        for (int i = i_start; i <= n - 2; ++i) {
+            const uint32_t slot = (uint32_t) (hash4(hist[i - 3], hist[i - 2], hist[i - 1], hist[i]) & HT_MASK);
+            ht_pos[slot] = i;
+        }
+        indexed_n = (size_t) std::max(0, n - 1);
+
+        const uint32_t qslot = (uint32_t) (hash4(hist[n - 3], hist[n - 2], hist[n - 1], anchor) & HT_MASK);
+        const int hit_i = ht_pos[qslot];
+        if (hit_i >= 3 && hit_i <= n - 2 &&
+            hist[hit_i] == anchor &&
+            hist[hit_i - 1] == hist[n - 1] &&
+            hist[hit_i - 2] == hist[n - 2] &&
+            hist[hit_i - 3] == hist[n - 3]) {
+            int L = 4;
+            const int lim = std::min(8, hit_i + 1);
+            while (L < lim && hist[hit_i - L] == hist[n - L]) L++;
+            if (L >= min_match) {
+                const int k = std::min(max_k, n - (hit_i + 1));
+                for (int t = 0; t < k; ++t) out_cand[t] = hist[hit_i + 1 + t];
+                return k;
+            }
+        }
+        const int start = std::max(0, n - std::min(max_window, 2048));
+        int best_L = 0, best_i = -1;
         const int max_L = std::min(8, n);
-        int best_L = 0;
-        int best_i = -1;
         for (int i = n - 2; i >= start + min_match - 1; --i) {
             if (hist[i] != anchor) continue;
             int L = 1;
             const int lim = std::min(max_L, i + 1);
             while (L < lim && hist[i - L] == hist[n - L]) L++;
             if (L >= min_match && L > best_L) {
-                best_L = L;
-                best_i = i;
+                best_L = L; best_i = i;
                 if (best_L == max_L) break;
             }
         }

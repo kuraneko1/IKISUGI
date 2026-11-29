@@ -228,3 +228,13 @@
   - **Prefill 10K (FP16)**: **`2,309.6 ms (4,433.73 tok/s)`**.
   - **Prefill 64K (`--bench-ctx 65536 --kv-q8`)**: `20,931.7 ms (3,130.9 tok/s)` → **`20,004.5 ms (3,276.1 tok/s)`** (**`-927.2 ms`**, `pf_gdn_recurr` `1,780.3 → 1,236.8 ms` = **-30.5%**).
   - **Parity & Safety**: Partial-chunk `p2` (116 tok) **16/16 bit-exact match** vs serial GDN; `compute-sanitizer --tool memcheck` **0 errors**.
+
+## Phase 38 (2026-11-30) — Full-1M 4-gram PLD + Single-CTA Exact Top-K + Opt-In Skip Softmax + Roadmap
+- **Phase 38a (Lossless, 0 VRAM)**: Upgraded `PromptSuffixDrafter` to an $O(1)$ incremental 4-gram rolling-hash suffix index (`HT_BITS=20`, 8 MB host RAM) covering all 1,048,576 tokens in `< 1 μs`.
+- **Phase 38b (Lossless, Bit-Exact)**: Added `k_gvr_exact_topk_single_cta` (512-thread, 2048-bin SMEM 3-pass exact radix Top-K inspired by TensorRT-LLM GVR `arXiv:2604.22312`) replacing 11 global-memory radix launches per MLA layer with 1 launch (`STRATA_NO_GVR=1` opt-out; auto-fallback to multi-CTA radix for `> 131,072`).
+  - Reproducible telemetry (`--bench-ctx 10240 --max-new 65 --kv-q8 --no-mtp`):
+    - Decode launches/tok: **`984.0 → 904.0`** (`-80` launches/tok)
+    - Decode wall speed: **`129.80 → 132.10 tok/s`** (`493.0 → 484.5 ms`)
+    - `k_gvr_exact_topk_single_cta`: `0.1837 ms/tok` (`23.0 μs/call`)
+- **Phase 38c (Opt-In Trade-Off, Default OFF)**: Added `STRATA_SKIP_SOFTMAX` (BLASST Skip Softmax, default `0.0f`) to `k_flash_mla_sparse_wmma_q8`. Empirical A/B at 10K (`TH=0,2,4,6,10,15,20`) showed `0 ms` speedup because GigaChat4's Lightning Indexer already prunes to Top-2048 and 32-head shared tiles rarely have all 32 heads below threshold simultaneously.
+- **Verification**: `compute-sanitizer --tool memcheck` **0 errors**; GVR vs Radix bit-exact parity confirmed; saved `docs/gigachat4_kernel_telemetry_phase38.md` and `docs/gigachat4_lossless_vs_approx_roadmap.md`.
