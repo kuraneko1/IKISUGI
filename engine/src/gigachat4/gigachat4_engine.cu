@@ -402,6 +402,8 @@ struct Runtime {
     std::vector<__half*> idx_caches;
 
     // MTP MLA + Indexer FP16 KV caches
+    static constexpr int MTP_PREFILL_AUTO_THRESH = 512;
+    int mtp_kv_cap = 0;
     __half* mtp_kv_cache = nullptr;
     __half* mtp_idx_cache = nullptr;
 
@@ -597,7 +599,7 @@ struct Runtime {
         if (st) cudaStreamDestroy(st);
     }
 
-    void init(const Model& model, int max_context, bool enable_prof) {
+    void init(const Model& model, int max_context, bool enable_prof, int mtp_cap_hint = 0, bool alloc_full_pf_h_nextn = false) {
         m = &model;
         max_ctx = max_context;
         CK(cudaStreamCreate(&st));
@@ -641,8 +643,9 @@ struct Runtime {
             }
         }
         if (m->mtp.present) {
-            mtp_kv_cache = alloc<__half>((size_t) max_ctx * (hp.n_lora_kv + hp.n_rot));
-            mtp_idx_cache = alloc<__half>((size_t) max_ctx * hp.idx_head_dim);
+            mtp_kv_cap = (mtp_cap_hint > 0) ? std::min(max_ctx, mtp_cap_hint) : max_ctx;
+            mtp_kv_cache = alloc<__half>((size_t) mtp_kv_cap * (hp.n_lora_kv + hp.n_rot));
+            mtp_idx_cache = alloc<__half>((size_t) mtp_kv_cap * hp.idx_head_dim);
         }
 
         x = alloc<float>(hp.n_embd);
@@ -733,7 +736,8 @@ struct Runtime {
             ver_part_out = alloc<float>(8ULL * hp.n_head * 16ULL * hp.n_lora_kv);
             ver_part_m = alloc<float>(8ULL * hp.n_head * 16ULL);
             ver_part_l = alloc<float>(8ULL * hp.n_head * 16ULL);
-            pf_h_nextn = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
+            const int pf_hn_rows = alloc_full_pf_h_nextn ? PF_CHUNK : std::min(PF_CHUNK, MTP_PREFILL_AUTO_THRESH);
+            pf_h_nextn = alloc<float>((size_t) pf_hn_rows * hp.n_embd);
             ssm_snap.resize(MAX_SPEC_K);
             conv_snap.resize(MAX_SPEC_K);
             for (int k = 0; k < MAX_SPEC_K; ++k) {
@@ -2341,7 +2345,7 @@ struct Runtime {
             return forward_mtp_step(tok, h_in, pos, h_out);
         }
         const bool use_sparse = (pos + 1 > (int) hp.idx_top_k);
-        const int need_cap = ((pos + 4096) / 4096) * 4096;
+        const int need_cap = std::min(mtp_kv_cap, ((pos + 4096) / 4096) * 4096);
         if (h_in != mtp_h) {
             CK(cudaMemcpyAsync(mtp_h, h_in, (size_t) hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
         }
@@ -2648,11 +2652,27 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-gigachat4: load failed: %s\n", err.c_str());
         return 1;
     }
+    const char* env_skip_mtp = std::getenv("STRATA_MTP_SKIP_PREFILL");
+    const bool force_full_mtp_pp = (env_skip_mtp && env_skip_mtp[0] == '0');
+    const bool force_skip_mtp_pp = (env_skip_mtp && env_skip_mtp[0] == '1');
+    const bool skip_mtp_prefill = force_skip_mtp_pp ? true
+                                : force_full_mtp_pp ? false
+                                : ((int) prompt_tokens.size() > Runtime::MTP_PREFILL_AUTO_THRESH);
+    const int mtp_cap_hint = force_full_mtp_pp
+                           ? max_ctx
+                           : std::max(8192, max_new + Runtime::MTP_PREFILL_AUTO_THRESH + 512);
     Runtime rt;
-    rt.init(model, max_ctx, enable_prof);
-    std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(%s) in %.2f s (max_ctx=%d, 100%% GPU)\n",
-                 (long long) model.hp.n_layer, model.mtp.present ? "ON" : "OFF",
-                 ms_since(t_load0) / 1000.0, max_ctx);
+    rt.init(model, max_ctx, enable_prof, mtp_cap_hint, force_full_mtp_pp);
+    if (model.mtp.present) {
+        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(ON, kv_cap=%d, prefill=%s) in %.2f s (max_ctx=%d, 100%% GPU)\n",
+                     (long long) model.hp.n_layer, rt.mtp_kv_cap,
+                     skip_mtp_prefill ? "skip" : "full",
+                     ms_since(t_load0) / 1000.0, max_ctx);
+    } else {
+        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(OFF) in %.2f s (max_ctx=%d, 100%% GPU)\n",
+                     (long long) model.hp.n_layer,
+                     ms_since(t_load0) / 1000.0, max_ctx);
+    }
 
     if (bench_sweep > 0) {
         rt.prof.enabled = false;
@@ -2706,7 +2726,6 @@ int run(int argc, char** argv) {
     // Prefill prompt (disable per-op sync profiling during prefill)
     rt.prof.enabled = false;
     rt.pf_prof.enabled = enable_pf_prof;
-    const bool skip_mtp_prefill = !(std::getenv("STRATA_MTP_SKIP_PREFILL") && std::getenv("STRATA_MTP_SKIP_PREFILL")[0] == '0');
     auto t_pp0 = Clock::now();
     if ((int) prompt_tokens.size() > 1) {
         const int n_p = (int) prompt_tokens.size();
@@ -2760,10 +2779,12 @@ int run(int argc, char** argv) {
         while ((int) gen.size() < max_new) {
             const int rem = max_new - (int) gen.size();
             const int k_lim = std::min(spec_k, rem - 1);
-            if (k_lim <= 0) {
+            if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap) {
                 next_tok = rt.forward_token_graphed(next_tok, pos++);
                 gen.push_back(next_tok);
-                break;
+                if (k_lim <= 0) break;
+                s_b1_fallbacks++;
+                continue;
             }
             if (conf_gate && skip_cd > 0) {
                 next_tok = rt.forward_token_graphed(next_tok, pos++);

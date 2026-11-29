@@ -122,3 +122,12 @@
     - `MTP-4 SKIP=0`: Prefill `20,363.1 ms (3,218.4 tok/s)` / Decode `125.33 tok/s` (`draft 25.7 ms`, acc `89.5%`)
     - **`MTP-4 SKIP=1`**: Prefill **`20,305.6 ms (3,227.5 tok/s)`** / Decode **`126.39 tok/s`**（`draft 12.9 ms` へ **2.0× 高速化**、acc `88.2%`、**32/32 トークン完全一致**）
   - **Short (`6 tok`, 256 生成)**: `SKIP=0 224.8 tok/s` (`99.0%` acc) / `SKIP=1 198.0 tok/s` (`91.7%` acc) — 短文プロンプトで先頭から最大受理率を優先したい場合は `STRATA_MTP_SKIP_PREFILL=0` で切替可能。
+
+### Phase 28b: MTP Prefill 自動切替（512 トークン閾値）+ MTP キャッシュ省 VRAM 化
+- **実装**:
+  - `STRATA_MTP_SKIP_PREFILL` 未設定（デフォルト）を **自動切替** に変更：`prompt_len <= 512` では `prefill=full`（短文最高速）、`prompt_len > 512` では `prefill=skip`（Prefill オーバーヘッド完全ゼロ＋長文 Draft 半減）。
+  - `mtp_kv_cache` / `mtp_idx_cache` の確保上限 `mtp_kv_cap` を `max_ctx` 全域から `std::min(max_ctx, std::max(8192, max_new + 1024))`（11.0 MiB）へ、`pf_h_nextn` を `5120 → 512` 行（`50 → 5 MiB`）へ削減し、Decode ループに `mtp_pos + k_lim >= mtp_kv_cap` の安全フォールバックを追加。
+- **実測結果**:
+  - **Short (`6 tok`, 256 生成, デフォルト)**: 自動で `prefill=full` → **`224.56 tok/s`**（受理率 `99.0%`, 256/256 完全一致）
+  - **10K (`10240 tok`, デフォルト)**: 自動で `prefill=skip, kv_cap=8192` → Prefill **`4,066–4,098 tok/s`**
+  - **VRAM 限界テスト (`max_ctx = 458,752` = 448K, MTP ON)**: 従来（全量確保）は **OOM** → 今回（`kv_cap=8192`）は約 **650 MiB** 節約し **100% GPU で起動・推論成功**。
