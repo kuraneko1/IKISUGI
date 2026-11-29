@@ -419,6 +419,7 @@ struct Runtime {
     float* norm_buf = nullptr;
     float* h_nextn = nullptr;
     float* norm_gate_mid = nullptr;
+    uint32_t* gvr_hist_buf = nullptr;
     bool   coop_norm_ok = false;
     int* gn_bar = nullptr;
     int32_t* ver_uniq_exp = nullptr;
@@ -674,6 +675,7 @@ struct Runtime {
         norm_buf = alloc<float>(hp.n_embd);
         h_nextn = alloc<float>(hp.n_embd);
         norm_gate_mid = alloc<float>(std::max<size_t>(hp.norm_gate_rank, 80));
+        gvr_hist_buf = alloc<uint32_t>(16 * 256 + 8);
         {
             int dev = 0; cudaGetDevice(&dev);
             cudaDeviceProp prop{}; cudaGetDeviceProperties(&prop, dev);
@@ -1148,7 +1150,15 @@ struct Runtime {
             static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
             if (!no_gvr && seq_len <= 131072) {
                 // Phase 38b: 1-Launch Single-CTA 2048-bin SMEM Exact Top-K (-80 launches/tok!)
-                k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, seq_len, nullptr, n_sel, sel_idx);
+                if (coop_norm_ok) {
+                    const float* sc_p = idx_scores;
+                    int sl = seq_len, tk = n_sel;
+                    const int32_t* dp = nullptr;
+                    void* g_args[] = { &sc_p, &sl, &dp, &tk, &gvr_hist_buf, &sel_idx };
+                    CK(cudaLaunchCooperativeKernel((void*) k_gvr_exact_topk_coop, dim3(16), dim3(256), g_args, 0, st));
+                } else {
+                    k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, seq_len, nullptr, n_sel, sel_idx);
+                }
             } else {
                 const int r_blks = std::min(128, (seq_len + 255) / 256);
                 k_radix_init<<<1, 256, 0, st>>>(radix_st, n_sel);
@@ -2355,8 +2365,8 @@ struct Runtime {
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {
-                    dim3 g_dn16(((int) hp.n_embd + 15) / 16);
-                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn16, 128, 0, st>>>(
+                    dim3 g_dn8(((int) hp.n_embd + 7) / 8);
+                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn8, 64, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {
@@ -2476,7 +2486,15 @@ struct Runtime {
             const int n_sel = (int) hp.idx_top_k;
             static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
             if (!no_gvr && seq_cap <= 131072) {
-                k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, 0, d_pos, n_sel, sel_idx);
+                if (coop_norm_ok) {
+                    const float* sc_p = idx_scores;
+                    int sl = 0, tk = n_sel;
+                    const int32_t* dp = d_pos;
+                    void* g_args[] = { &sc_p, &sl, &dp, &tk, &gvr_hist_buf, &sel_idx };
+                    CK(cudaLaunchCooperativeKernel((void*) k_gvr_exact_topk_coop, dim3(16), dim3(256), g_args, 0, st));
+                } else {
+                    k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, 0, d_pos, n_sel, sel_idx);
+                }
             } else {
                 const int r_blks = std::min(80, (seq_cap + 255) / 256);
                 dim3 g_rb(r_blks, 1);
@@ -2609,8 +2627,8 @@ struct Runtime {
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {
-                    dim3 g_dn16(((int) hp.n_embd + 15) / 16);
-                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn16, 128, 0, st>>>(
+                    dim3 g_dn8(((int) hp.n_embd + 7) / 8);
+                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn8, 64, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {

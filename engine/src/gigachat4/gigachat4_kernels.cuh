@@ -5934,13 +5934,11 @@ __device__ __forceinline__ float dot_q4k_q81_t8(const uint8_t* __restrict__ row_
             if (h16 == 0) acc -= (dm.y * (float) mn_hi) * dsf.y;
         }
     }
-    acc += __shfl_down_sync(0xffffffffu, acc, 4);
-    acc += __shfl_down_sync(0xffffffffu, acc, 2);
-    acc += __shfl_down_sync(0xffffffffu, acc, 1);
     return acc;
 }
 
-__global__ void __launch_bounds__(128, 4)
+// Phase 47a: 320-CTA (8 rows/CTA, 64 threads = 4 CTAs/SM) + single final reduction (3 shuffles instead of 27!)
+__global__ void __launch_bounds__(64, 4)
 k_moe_down_combine_9exp_q4k_u4_f32(const uint8_t* __restrict__ down_exps,
                                    const uint8_t* __restrict__ down_shexp,
                                    const void* __restrict__ act_q8_1,
@@ -5955,16 +5953,16 @@ k_moe_down_combine_9exp_q4k_u4_f32(const uint8_t* __restrict__ down_exps,
     __shared__ float s_w[8];
     const int n_u32 = 9 * (n_ff_exp / 32) * 9;
     const uint32_t* aq_u32 = reinterpret_cast<const uint32_t*>(act_q8_1);
-    for (int i = threadIdx.x; i < n_u32; i += 128) s_aq_u32[i] = aq_u32[i];
+    for (int i = threadIdx.x; i < n_u32; i += 64) s_aq_u32[i] = aq_u32[i];
     if (threadIdx.x < 8) {
         s_ids[threadIdx.x] = moe_ids[threadIdx.x];
         s_w[threadIdx.x] = moe_w[threadIdx.x];
     }
     __syncthreads();
 
-    const int row_in_cta = threadIdx.x >> 3; // 0..15
+    const int row_in_cta = threadIdx.x >> 3; // 0..7
     const int t8         = threadIdx.x & 7;  // 0..7
-    const int row        = blockIdx.x * 16 + row_in_cta;
+    const int row        = blockIdx.x * 8 + row_in_cta;
     if (row >= n_embd) return;
 
     const int n_blocks = n_ff_exp / 256;
@@ -5979,6 +5977,9 @@ k_moe_down_combine_9exp_q4k_u4_f32(const uint8_t* __restrict__ down_exps,
         sum += s_w[k] * dot_q4k_q81_t8(rp, saq + k * act_stride, n_blocks, t8);
     }
     sum += dot_q4k_q81_t8(down_shexp + (size_t) row * row_bytes, saq + 8 * act_stride, n_blocks, t8);
+    sum += __shfl_down_sync(0xffffffffu, sum, 4);
+    sum += __shfl_down_sync(0xffffffffu, sum, 2);
+    sum += __shfl_down_sync(0xffffffffu, sum, 1);
     if (t8 == 0) out[row] = sum;
 }
 
@@ -8501,6 +8502,112 @@ __global__ void k_mla_decode_merge_wmma_f32(const float* __restrict__ part_out,
     }
     const float inv_l = s_inv_l;
     reinterpret_cast<float2*>(out + (size_t) h * 512)[tid] = make_float2(a0 * inv_l, a1 * inv_l);
+}
+
+// Phase 47c: 16-CTA Hardware-Cooperative Exact Top-K (16 SMs scan scores in parallel, 1 single launch!)
+// 4-pass 256-bin radix in 1 KB SMEM + 16 KB scratch (g_hist[16*256 + 4]), 100% Bit-Exact & CUDA-Graph safe!
+__global__ void __launch_bounds__(256, 2)
+k_gvr_exact_topk_coop(const float* __restrict__ scores,
+                      int seq_len_fixed,
+                      const int32_t* __restrict__ d_pos,
+                      int k,
+                      uint32_t* __restrict__ g_hist, // [16 * 256 + 8] scratch
+                      int32_t* __restrict__ sel_idx) {
+    cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+    const int bid = blockIdx.x;   // 0..15
+    const int tid = threadIdx.x;  // 0..255
+    const int gid = bid * 256 + tid;
+    const int seq_len = d_pos ? ((*d_pos) + 1) : seq_len_fixed;
+
+    if (seq_len <= k) {
+        for (int i = gid; i < seq_len; i += 16 * 256) sel_idx[i] = i;
+        return;
+    }
+
+    uint32_t* g_state = g_hist + 16 * 256; // [0]=prefix, [1]=mask, [2]=rem, [3]=out_cnt
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wsum[8];
+
+    if (bid == 0 && tid < 4) {
+        g_state[tid] = (tid == 2) ? (uint32_t) k : 0u;
+    }
+    grid.sync();
+
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - p * 8;
+        const uint32_t pref = g_state[0];
+        const uint32_t mask = g_state[1];
+
+        s_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int i = gid; i < seq_len; i += 16 * 256) {
+            const uint32_t ord = f32_to_ord(__ldg(scores + i));
+            if ((ord & mask) == pref) {
+                atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        g_hist[bid * 256 + tid] = s_hist[tid];
+        grid.sync();
+
+        if (bid == 0) {
+            const int b = 255 - tid;
+            uint32_t c = 0u;
+            #pragma unroll
+            for (int c_id = 0; c_id < 16; ++c_id) c += g_hist[c_id * 256 + b];
+
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            uint32_t val = c;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t n = __shfl_up_sync(0xffffffffu, val, off);
+                if (lane >= off) val += n;
+            }
+            if (lane == 31) s_wsum[warp] = val;
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t wv = (lane < 8) ? s_wsum[lane] : 0u;
+                #pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    const uint32_t n = __shfl_up_sync(0xffffffffu, wv, off);
+                    if (lane >= off) wv += n;
+                }
+                if (lane < 8) s_wsum[lane] = wv;
+            }
+            __syncthreads();
+            const uint32_t wbase = (warp > 0) ? s_wsum[warp - 1] : 0u;
+            const uint32_t incl = wbase + val;
+            const uint32_t excl = incl - c;
+            const uint32_t rem  = g_state[2];
+            if ((tid == 0 || excl < rem) && rem <= incl) {
+                g_state[0] = pref | ((uint32_t) b << shift);
+                g_state[1] = mask | (0xFFu << shift);
+                g_state[2] = rem - excl;
+            }
+        }
+        grid.sync();
+    }
+
+    const uint32_t thresh = g_state[0];
+    for (int i = gid; i < seq_len; i += 16 * 256) {
+        if (f32_to_ord(__ldg(scores + i)) > thresh) {
+            const uint32_t pos = atomicAdd(&g_state[3], 1u);
+            if ((int) pos < k) sel_idx[pos] = i;
+        }
+    }
+    grid.sync();
+
+    if ((int) g_state[3] < k) {
+        for (int i = gid; i < seq_len; i += 16 * 256) {
+            if (f32_to_ord(__ldg(scores + i)) == thresh) {
+                const uint32_t pos = atomicAdd(&g_state[3], 1u);
+                if ((int) pos < k) sel_idx[pos] = i;
+            }
+        }
+    }
 }
 
 __global__ void __launch_bounds__(512, 1)
