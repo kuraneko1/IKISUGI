@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include <cooperative_groups.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -4101,6 +4102,324 @@ __global__ void k_gated_norm_down_apply_vec4_f32(const float* __restrict__ norm_
             const float d = amax / 127.0f;
             const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
             Q81BlockDev& dst = out_q8_1[blockIdx.x];
+            dst.qs[tid] = (int8_t) __float2int_rn(v * inv_d);
+            if (tid == 0) dst.ds = __floats2half2_rn(d, sum);
+        }
+    }
+}
+
+// Phase 39a: Lossless Single-Launch Hardware-Cooperative 80-CTA Fused Gated RMSNorm (+ Residual + Q8_1)
+// Replaces 2 launches with 1 cooperative launch, zero norm_out HBM traffic, all 80 SMs active!
+__global__ void __launch_bounds__(128, 2)
+k_gated_rmsnorm_fused_coop_f32(const float* __restrict__ x,
+                               const float* __restrict__ weight,
+                               const float* __restrict__ gate_up,      // [16, dim]
+                               const float* __restrict__ gate_down,    // [dim, 16]
+                               float* __restrict__ mid_acc,            // [80] scratch (16 x 5)
+                               float* __restrict__ out,
+                               float* __restrict__ residual_add,
+                               int dim,
+                               float eps,
+                               float post_scale,
+                               Q81BlockDev* __restrict__ out_q8_1) {
+    cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+    const int bid  = blockIdx.x;   // 0..79
+    const int tid  = threadIdx.x;  // 0..127
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n4   = dim >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* w4 = reinterpret_cast<const float4*>(weight);
+
+    __shared__ float sm[16];
+    __shared__ float s_val[32];
+
+    float ss = 0.0f;
+    for (int i = tid; i < n4; i += 128) {
+        const float4 v = __ldg(&x4[i]);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0) sm[0] = rsqrtf(v / (float) dim + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    const int j  = (int) (((uint32_t) bid * 52429u) >> 18); // exact bid / 5 for 0..79
+    const int sk = bid - j * 5;
+    const float4* gu4 = reinterpret_cast<const float4*>(gate_up + (size_t) j * dim);
+    float dot = 0.0f;
+    for (int i = sk * 128 + tid; i < n4; i += 640) {
+        const float4 xv = __ldg(&x4[i]);
+        const float4 wv = __ldg(&w4[i]);
+        const float4 gv = __ldg(&gu4[i]);
+        dot += (xv.x * wv.x * gv.x + xv.y * wv.y * gv.y +
+                xv.z * wv.z * gv.z + xv.w * wv.w * gv.w);
+    }
+    dot *= inv;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+    if (lane == 0) sm[warp] = dot;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0) mid_acc[j * 5 + sk] = v;
+    }
+
+    grid.sync();
+
+    if (tid < 16) {
+        const int base5 = tid * 5;
+        const float v = mid_acc[base5 + 0] + mid_acc[base5 + 1] + mid_acc[base5 + 2] +
+                        mid_acc[base5 + 3] + mid_acc[base5 + 4];
+        sm[tid] = v / (1.0f + __expf(-v));
+    }
+    __syncthreads();
+
+    const int loc  = tid >> 2;
+    const int sub4 = tid & 3;
+    const int m0   = sub4 * 4;
+    const float ma = sm[m0], mb = sm[m0 + 1], mc = sm[m0 + 2], md = sm[m0 + 3];
+
+    for (int base = bid * 32; base < dim; base += 80 * 32) {
+        const int i = base + loc;
+        if (i < dim) {
+            const float4 g4 = __ldg(&reinterpret_cast<const float4*>(gate_down + (size_t) i * 16)[sub4]);
+            float g = g4.x * ma + g4.y * mb + g4.z * mc + g4.w * md;
+            g += __shfl_down_sync(0xffffffffu, g, 2);
+            g += __shfl_down_sync(0xffffffffu, g, 1);
+            if (sub4 == 0) {
+                const float nx = __ldg(x + i) * inv * __ldg(weight + i);
+                const float val = nx * (2.0f / (1.0f + __expf(-g))) * post_scale;
+                if (residual_add) {
+                    const float res = residual_add[i] + val;
+                    residual_add[i] = res;
+                    if (out && out != residual_add) out[i] = res;
+                    if (out_q8_1) s_val[loc] = res;
+                } else {
+                    out[i] = val;
+                    if (out_q8_1) s_val[loc] = val;
+                }
+            }
+        }
+        if (out_q8_1) {
+            __syncthreads();
+            if (tid < 32) {
+                const float v = s_val[tid];
+                float amax = fabsf(v);
+                float sum = v;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                    sum  += __shfl_xor_sync(0xffffffffu, sum, off);
+                }
+                const float d = amax / 127.0f;
+                const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                Q81BlockDev& dst = out_q8_1[base >> 5];
+                dst.qs[tid] = (int8_t) __float2int_rn(v * inv_d);
+                if (tid == 0) dst.ds = __floats2half2_rn(d, sum);
+            }
+            if (base + 80 * 32 < dim) __syncthreads();
+        }
+    }
+}
+
+// Phase 39c: Lossless 4-in-1 Back-to-Back Cooperative Pair Norm (post_norm + residual_add + next_norm + Q8_1)
+// Collapses 4 launches -> 1 launch for all 64 pairs/tok (32 post_attn+ffn, 31 post_ffn+next_attn, 1 post_ffn+output)!
+// Computes norm2 RMS on the fly during norm1's residual update (ZERO re-read of residual_x for RMS!).
+// Requires dim == 2560 (80 CTAs x 32 elems = 2560 exact 1-pass), norm_gate_rank == 16.
+__global__ void __launch_bounds__(128, 2)
+k_gated_rmsnorm_pair_coop_f32(const float* __restrict__ in1,
+                              const float* __restrict__ w1,
+                              const float* __restrict__ gu1,           // [16, 2560]
+                              const float* __restrict__ gd1,           // [2560, 16]
+                              float*       __restrict__ res_x,         // [2560] updated in-place
+                              const float* __restrict__ w2,
+                              const float* __restrict__ gu2,           // [16, 2560]
+                              const float* __restrict__ gd2,           // [2560, 16]
+                              float*       __restrict__ mid_acc,       // [80] scratch
+                              float*       __restrict__ out2,          // [2560]
+                              Q81BlockDev* __restrict__ out2_q8_1,     // [80]
+                              int dim,
+                              float eps) {
+    cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+    const int bid  = blockIdx.x;   // 0..79
+    const int tid  = threadIdx.x;  // 0..127
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n4   = dim >> 2;     // 640
+    const int j    = (int) (((uint32_t) bid * 52429u) >> 18);
+    const int sk   = bid - j * 5;
+    const int loc  = tid >> 2;     // 0..31
+    const int sub4 = tid & 3;      // 0..3
+    const int m0   = sub4 * 4;
+
+    __shared__ float sm[16];
+    __shared__ float s_val[32];
+
+    // === STAGE 1: Norm 1 (in1 -> res_x += val1, accumulate res_x^2 per CTA) ===
+    const float4* x1_4 = reinterpret_cast<const float4*>(in1);
+    const float4* w1_4 = reinterpret_cast<const float4*>(w1);
+    float ss1 = 0.0f;
+    for (int i = tid; i < n4; i += 128) {
+        const float4 v = __ldg(&x1_4[i]);
+        ss1 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss1 += __shfl_down_sync(0xffffffffu, ss1, o);
+    if (lane == 0) sm[warp] = ss1;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0) sm[0] = rsqrtf(v / (float) dim + eps);
+    }
+    __syncthreads();
+    const float inv1 = sm[0];
+
+    const float4* gu1_4 = reinterpret_cast<const float4*>(gu1 + (size_t) j * dim);
+    float dot1 = 0.0f;
+    for (int i = sk * 128 + tid; i < n4; i += 640) {
+        const float4 xv = __ldg(&x1_4[i]);
+        const float4 wv = __ldg(&w1_4[i]);
+        const float4 gv = __ldg(&gu1_4[i]);
+        dot1 += (xv.x * wv.x * gv.x + xv.y * wv.y * gv.y +
+                 xv.z * wv.z * gv.z + xv.w * wv.w * gv.w);
+    }
+    dot1 *= inv1;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot1 += __shfl_down_sync(0xffffffffu, dot1, o);
+    if (lane == 0) sm[warp] = dot1;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0) mid_acc[j * 5 + sk] = v;
+    }
+
+    grid.sync();
+
+    if (tid < 16) {
+        const int b5 = tid * 5;
+        const float v = mid_acc[b5 + 0] + mid_acc[b5 + 1] + mid_acc[b5 + 2] +
+                        mid_acc[b5 + 3] + mid_acc[b5 + 4];
+        sm[tid] = v / (1.0f + __expf(-v));
+    }
+    __syncthreads();
+
+    {
+        const int i = bid * 32 + loc;
+        const float4 g4 = __ldg(&reinterpret_cast<const float4*>(gd1 + (size_t) i * 16)[sub4]);
+        float g = g4.x * sm[m0] + g4.y * sm[m0 + 1] + g4.z * sm[m0 + 2] + g4.w * sm[m0 + 3];
+        g += __shfl_down_sync(0xffffffffu, g, 2);
+        g += __shfl_down_sync(0xffffffffu, g, 1);
+        if (sub4 == 0) {
+            const float nx1 = __ldg(in1 + i) * inv1 * __ldg(w1 + i);
+            const float val1 = nx1 * (2.0f / (1.0f + __expf(-g)));
+            const float res = res_x[i] + val1;
+            res_x[i] = res;
+            s_val[loc] = res;
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const float v = s_val[tid];
+        float s2 = v * v;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s2 += __shfl_down_sync(0xffffffffu, s2, o);
+        if (tid == 0) mid_acc[bid] = s2; // CTA partial sum of res_x^2!
+    }
+
+    grid.sync();
+
+    // === STAGE 2: Norm 2 (res_x -> out2 + out2_q8_1; inv2 from 80 partials, ZERO re-read of res_x!) ===
+    {
+        float s2 = (tid < 80) ? mid_acc[tid] : 0.0f;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s2 += __shfl_down_sync(0xffffffffu, s2, o);
+        if (lane == 0) sm[warp] = s2;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 4) ? sm[lane] : 0.0f;
+            v += __shfl_down_sync(0xffffffffu, v, 2);
+            v += __shfl_down_sync(0xffffffffu, v, 1);
+            if (lane == 0) sm[0] = rsqrtf(v / (float) dim + eps);
+        }
+    }
+    __syncthreads();
+    const float inv2 = sm[0];
+
+    const float4* rx4   = reinterpret_cast<const float4*>(res_x);
+    const float4* w2_4  = reinterpret_cast<const float4*>(w2);
+    const float4* gu2_4 = reinterpret_cast<const float4*>(gu2 + (size_t) j * dim);
+    float dot2 = 0.0f;
+    for (int i = sk * 128 + tid; i < n4; i += 640) {
+        const float4 xv = rx4[i];
+        const float4 wv = __ldg(&w2_4[i]);
+        const float4 gv = __ldg(&gu2_4[i]);
+        dot2 += (xv.x * wv.x * gv.x + xv.y * wv.y * gv.y +
+                 xv.z * wv.z * gv.z + xv.w * wv.w * gv.w);
+    }
+    dot2 *= inv2;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot2 += __shfl_down_sync(0xffffffffu, dot2, o);
+    if (lane == 0) sm[warp] = dot2;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 4) ? sm[lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0) mid_acc[j * 5 + sk] = v;
+    }
+
+    grid.sync();
+
+    if (tid < 16) {
+        const int b5 = tid * 5;
+        const float v = mid_acc[b5 + 0] + mid_acc[b5 + 1] + mid_acc[b5 + 2] +
+                        mid_acc[b5 + 3] + mid_acc[b5 + 4];
+        sm[tid] = v / (1.0f + __expf(-v));
+    }
+    __syncthreads();
+
+    {
+        const int i = bid * 32 + loc;
+        const float4 g4 = __ldg(&reinterpret_cast<const float4*>(gd2 + (size_t) i * 16)[sub4]);
+        float g = g4.x * sm[m0] + g4.y * sm[m0 + 1] + g4.z * sm[m0 + 2] + g4.w * sm[m0 + 3];
+        g += __shfl_down_sync(0xffffffffu, g, 2);
+        g += __shfl_down_sync(0xffffffffu, g, 1);
+        if (sub4 == 0) {
+            const float nx2 = s_val[loc] * inv2 * __ldg(w2 + i); // s_val[loc] ALREADY HOLDS res_x[i] in SMEM!
+            const float val2 = nx2 * (2.0f / (1.0f + __expf(-g)));
+            out2[i] = val2;
+            s_val[loc] = val2;
+        }
+    }
+    if (out2_q8_1) {
+        __syncthreads();
+        if (tid < 32) {
+            const float v = s_val[tid];
+            float amax = fabsf(v);
+            float sum = v;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                sum  += __shfl_xor_sync(0xffffffffu, sum, off);
+            }
+            const float d = amax / 127.0f;
+            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            Q81BlockDev& dst = out2_q8_1[bid];
             dst.qs[tid] = (int8_t) __float2int_rn(v * inv_d);
             if (tid == 0) dst.ds = __floats2half2_rn(d, sum);
         }

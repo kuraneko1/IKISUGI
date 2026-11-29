@@ -419,6 +419,7 @@ struct Runtime {
     float* norm_buf = nullptr;
     float* h_nextn = nullptr;
     float* norm_gate_mid = nullptr;
+    bool   coop_norm_ok = false;
     int* gn_bar = nullptr;
     int32_t* ver_uniq_exp = nullptr;
     uint32_t* ver_uniq_mask = nullptr;
@@ -672,7 +673,14 @@ struct Runtime {
         residual = alloc<float>(hp.n_embd);
         norm_buf = alloc<float>(hp.n_embd);
         h_nextn = alloc<float>(hp.n_embd);
-        norm_gate_mid = alloc<float>(hp.norm_gate_rank);
+        norm_gate_mid = alloc<float>(std::max<size_t>(hp.norm_gate_rank, 80));
+        {
+            int dev = 0; cudaGetDevice(&dev);
+            cudaDeviceProp prop{}; cudaGetDeviceProperties(&prop, dev);
+            const char* no_coop = std::getenv("STRATA_NO_COOP_NORM");
+            coop_norm_ok = (prop.cooperativeLaunch != 0 && prop.multiProcessorCount >= 80 &&
+                            !(no_coop && no_coop[0] == '1'));
+        }
         gn_bar = alloc<int>(2);
         CK(cudaMemsetAsync(gn_bar, 0, 2 * sizeof(int), st));
         ver_uniq_exp  = alloc<int32_t>(64);
@@ -969,19 +977,57 @@ struct Runtime {
                        bool track_prof = true, float* residual_add = nullptr, float post_scale = 1.0f,
                        bool also_q8_1 = false) {
         if (track_prof) prof.begin();
-        const int n = (int) g.dim;
-        k_rmsnorm_gate_up_f32<<<16, 256, 0, st>>>(
-            in, g.weight, g.gate_up, norm_gate_out, norm_gate_mid, n, m->hp.rms_eps);
-        k_gated_norm_down_apply_vec4_f32<<<(n + 31) / 32, 128, 0, st>>>(
-            norm_gate_out, g.gate_down, norm_gate_mid, out, residual_add, n, post_scale,
-            also_q8_1 ? reinterpret_cast<Q81BlockDev*>(q8_1_scratch) : nullptr);
+        int n = (int) g.dim;
+        Q81BlockDev* q8_dst = also_q8_1 ? reinterpret_cast<Q81BlockDev*>(q8_1_scratch) : nullptr;
+        if (coop_norm_ok && (n & 31) == 0 && m->hp.norm_gate_rank == 16) {
+            const float* w_ptr  = g.weight;
+            const float* gu_ptr = g.gate_up;
+            const float* gd_ptr = g.gate_down;
+            float eps = m->hp.rms_eps;
+            void* args[] = { &in, &w_ptr, &gu_ptr, &gd_ptr, &norm_gate_mid,
+                             &out, &residual_add, &n, &eps, &post_scale, &q8_dst };
+            CK(cudaLaunchCooperativeKernel(
+                (void*) k_gated_rmsnorm_fused_coop_f32, dim3(80), dim3(128), args, 0, st));
+        } else {
+            k_rmsnorm_gate_up_f32<<<16, 256, 0, st>>>(
+                in, g.weight, g.gate_up, norm_gate_out, norm_gate_mid, n, m->hp.rms_eps);
+            k_gated_norm_down_apply_vec4_f32<<<(n + 31) / 32, 128, 0, st>>>(
+                norm_gate_out, g.gate_down, norm_gate_mid, out, residual_add, n, post_scale, q8_dst);
+        }
+        if (track_prof) prof.end(P_GATED_NORM);
+    }
+
+    // Phase 39c: 4-in-1 Cooperative Pair Norm (post_norm + residual_add + next_norm + Q8_1 in 1 launch!)
+    void gated_rmsnorm_pair(const float* in1, const GatedNormW& g1, float* res_x,
+                            const GatedNormW& g2, float* out2,
+                            bool track_prof = true, bool also_q8_1 = true) {
+        if (track_prof) prof.begin();
+        int n = (int) g1.dim;
+        Q81BlockDev* q8_dst = also_q8_1 ? reinterpret_cast<Q81BlockDev*>(q8_1_scratch) : nullptr;
+        if (coop_norm_ok && n == 2560 && (int) g2.dim == 2560 && m->hp.norm_gate_rank == 16) {
+            const float* w1_p  = g1.weight;
+            const float* gu1_p = g1.gate_up;
+            const float* gd1_p = g1.gate_down;
+            const float* w2_p  = g2.weight;
+            const float* gu2_p = g2.gate_up;
+            const float* gd2_p = g2.gate_down;
+            float eps = m->hp.rms_eps;
+            void* args[] = { &in1, &w1_p, &gu1_p, &gd1_p, &res_x,
+                             &w2_p, &gu2_p, &gd2_p, &norm_gate_mid,
+                             &out2, &q8_dst, &n, &eps };
+            CK(cudaLaunchCooperativeKernel(
+                (void*) k_gated_rmsnorm_pair_coop_f32, dim3(80), dim3(128), args, 0, st));
+        } else {
+            gated_rmsnorm(in1, g1, res_x, false, res_x, 1.0f, false);
+            gated_rmsnorm(res_x, g2, out2, false, nullptr, 1.0f, also_q8_1);
+        }
         if (track_prof) prof.end(P_GATED_NORM);
     }
 
     // Shared MLA + V100 FP16 Tensor-Core DSA Indexer + Full-GPU Radix Top-2048 + Direct Sparse Gather
     void run_mla_dsa(const LayerWeights& L, __half* kv_cache, __half* idx_cache,
                      const float* in_norm, int pos, float* out, bool track_prof,
-                     int8_t* kv_q = nullptr, __half* kv_s = nullptr) {
+                     int8_t* kv_q = nullptr, __half* kv_s = nullptr, bool in_already_q8_1 = false) {
         const auto& hp = m->hp;
         const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
         const float alpha_kv = std::sqrt((float) hp.n_embd / (float) hp.n_lora_kv);
@@ -990,7 +1036,7 @@ struct Runtime {
         const int dk = (int) (hp.n_lora_kv + hp.n_rot);
 
         if (track_prof) prof.begin();
-        quantize_q8_1(in_norm, (int) hp.n_embd);
+        if (!in_already_q8_1) quantize_q8_1(in_norm, (int) hp.n_embd);
         linear_q8_1(L.attn_gate, in_norm, mla_gate);
         linear_q8_1(L.q_a, in_norm, qr);
         linear_q8_1(L.kv_a_mqa, in_norm, kv_raw);
@@ -999,8 +1045,8 @@ struct Runtime {
             linear_q8_1(L.idx_proj, in_norm, idx_w);
         }
 
-        gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q);
-        linear(L.q_b, qr, q_all);
+        gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q, true);
+        linear_q8_1(L.q_b, qr, q_all);
         k_split_q_mla_f32<<<(int) hp.n_head, 256, 0, st>>>(q_all, q_nope, q_pe, (int) hp.n_head, d_nope, d_rot);
 
         k_rope_yarn_f32<<<(int) hp.n_head, 32, 0, st>>>(
@@ -2181,9 +2227,9 @@ struct Runtime {
         prof.end(P_EMBED);
 
 
+        gated_rmsnorm(x, m->layers[0].attn_norm, norm_buf, true, nullptr, 1.0f, true);
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf, true, nullptr, 1.0f, true);
 
             if (L.is_recr) {
                 prof.begin();
@@ -2222,12 +2268,10 @@ struct Runtime {
                 linear(L.ssm_out, gdn_out, attn_out);
                 prof.end(P_GDN_OUT);
             } else {
-                run_mla_dsa(L, kv_caches[il], idx_caches[il], norm_buf, pos, attn_out, true, kv_caches_q[il], kv_caches_s[il]);
+                run_mla_dsa(L, kv_caches[il], idx_caches[il], norm_buf, pos, attn_out, true, kv_caches_q[il], kv_caches_s[il], true);
             }
 
-            gated_rmsnorm(attn_out, L.post_attn_norm, x, true, x, 1.0f);
-
-            gated_rmsnorm(x, L.ffn_norm, norm_buf, true, nullptr, 1.0f, true);
+            gated_rmsnorm_pair(attn_out, L.post_attn_norm, x, L.ffn_norm, norm_buf, true, true);
 
             if (L.is_dense_ffn) {
                 prof.begin();
@@ -2280,12 +2324,12 @@ struct Runtime {
                 prof.end(P_MOE_ROUTED8);
             }
 
-            gated_rmsnorm(ffn_out, L.post_ffn_norm, x, true, x, 1.0f);
-
+            if (il + 1 < hp.n_layer) {
+                gated_rmsnorm_pair(ffn_out, L.post_ffn_norm, x, m->layers[il + 1].attn_norm, norm_buf, true, true);
+            } else {
+                gated_rmsnorm_pair(ffn_out, L.post_ffn_norm, x, m->output_norm, h_nextn, true, true);
+            }
         }
-
-        // Output gated norm -> saved as h_nextn for MTP + fused Q8_1 for lm_head!
-        gated_rmsnorm(x, m->output_norm, h_nextn, true, nullptr, 1.0f, true);
 
         prof.begin();
         linear_q8_1(m->output_weight, h_nextn, logits);
@@ -2313,7 +2357,7 @@ struct Runtime {
     void run_mla_dsa_dpos(const LayerWeights& L, __half* kv_cache, __half* idx_cache,
                           const float* in_norm, const int32_t* d_pos, float* out,
                           bool use_sparse, int seq_cap,
-                          int8_t* kv_q = nullptr, __half* kv_s = nullptr) {
+                          int8_t* kv_q = nullptr, __half* kv_s = nullptr, bool in_already_q8_1 = false) {
         const auto& hp = m->hp;
         const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
         const float alpha_kv = std::sqrt((float) hp.n_embd / (float) hp.n_lora_kv);
@@ -2321,7 +2365,7 @@ struct Runtime {
         const int d_rot = (int) hp.n_rot;
         const int dk = (int) (hp.n_lora_kv + hp.n_rot);
 
-        quantize_q8_1(in_norm, (int) hp.n_embd);
+        if (!in_already_q8_1) quantize_q8_1(in_norm, (int) hp.n_embd);
         linear_q8_1(L.attn_gate, in_norm, mla_gate);
         linear_q8_1(L.q_a, in_norm, qr);
         linear_q8_1(L.kv_a_mqa, in_norm, kv_raw);
@@ -2330,8 +2374,8 @@ struct Runtime {
             linear_q8_1(L.idx_proj, in_norm, idx_w);
         }
 
-        gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q);
-        linear(L.q_b, qr, q_all);
+        gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q, true);
+        linear_q8_1(L.q_b, qr, q_all);
         k_split_q_mla_f32<<<(int) hp.n_head, 256, 0, st>>>(q_all, q_nope, q_pe, (int) hp.n_head, d_nope, d_rot);
 
         k_rope_yarn_dpos_f32<<<(int) hp.n_head, 32, 0, st>>>(
@@ -2431,9 +2475,9 @@ struct Runtime {
 
         embed_gpu_dpos(m->tok_embd, d_tok, x);
 
+        gated_rmsnorm(x, m->layers[0].attn_norm, norm_buf, false, nullptr, 1.0f, true);
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf, false, nullptr, 1.0f, true);
 
             if (L.is_recr) {
                 linear_q8_1(L.attn_qkv, norm_buf, qkv);
@@ -2462,11 +2506,10 @@ struct Runtime {
                     gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps);
                 linear(L.ssm_out, gdn_out, attn_out);
             } else {
-                run_mla_dsa_dpos(L, kv_caches[il], idx_caches[il], norm_buf, d_pos, attn_out, use_sparse, seq_cap, kv_caches_q[il], kv_caches_s[il]);
+                run_mla_dsa_dpos(L, kv_caches[il], idx_caches[il], norm_buf, d_pos, attn_out, use_sparse, seq_cap, kv_caches_q[il], kv_caches_s[il], true);
             }
 
-            gated_rmsnorm(attn_out, L.post_attn_norm, x, false, x, 1.0f);
-            gated_rmsnorm(x, L.ffn_norm, norm_buf, false, nullptr, 1.0f, true);
+            gated_rmsnorm_pair(attn_out, L.post_attn_norm, x, L.ffn_norm, norm_buf, false, true);
 
             if (L.is_dense_ffn) {
                 linear_q8_1(L.ffn_gate, norm_buf, ffn_gate);
@@ -2512,10 +2555,12 @@ struct Runtime {
                 }
             }
 
-            gated_rmsnorm(ffn_out, L.post_ffn_norm, x, false, x, 1.0f);
+            if (il + 1 < hp.n_layer) {
+                gated_rmsnorm_pair(ffn_out, L.post_ffn_norm, x, m->layers[il + 1].attn_norm, norm_buf, false, true);
+            } else {
+                gated_rmsnorm_pair(ffn_out, L.post_ffn_norm, x, m->output_norm, h_nextn, false, true);
+            }
         }
-
-        gated_rmsnorm(x, m->output_norm, h_nextn, false, nullptr, 1.0f, true);
         linear_q8_1(m->output_weight, h_nextn, logits);
         if (hp.final_logit_softcap > 0.0f) {
             k_softcap_f32<<<((int) hp.vocab_size + 255) / 256, 256, 0, st>>>(

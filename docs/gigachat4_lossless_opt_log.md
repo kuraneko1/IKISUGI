@@ -238,3 +238,13 @@
     - `k_gvr_exact_topk_single_cta`: `0.1837 ms/tok` (`23.0 μs/call`)
 - **Phase 38c (Opt-In Trade-Off, Default OFF)**: Added `STRATA_SKIP_SOFTMAX` (BLASST Skip Softmax, default `0.0f`) to `k_flash_mla_sparse_wmma_q8`. Empirical A/B at 10K (`TH=0,2,4,6,10,15,20`) showed `0 ms` speedup because GigaChat4's Lightning Indexer already prunes to Top-2048 and 32-head shared tiles rarely have all 32 heads below threshold simultaneously.
 - **Verification**: `compute-sanitizer --tool memcheck` **0 errors**; GVR vs Radix bit-exact parity confirmed; saved `docs/gigachat4_kernel_telemetry_phase38.md` and `docs/gigachat4_lossless_vs_approx_roadmap.md`.
+
+## Phase 39 (2026-11-30) — Hardware-Cooperative 4-in-1 Pair Norm + Single-Launch Coop Norm + MLA Q8_1 Dedup (-225 launches/tok)
+- **Phase 39a (Lossless)**: Added `k_gated_rmsnorm_fused_coop_f32` (`cudaLaunchCooperativeKernel`, 80 CTAs × 128 threads, all 80 SMs active, zero `norm_out` HBM traffic, `STRATA_NO_COOP_NORM=1` opt-out).
+- **Phase 39b (Lossless)**: Eliminated 16 redundant `native_quantize_q8_1_kernel` launches/tok in `run_mla_dsa` & `run_mla_dsa_dpos` (reusing `attn_norm` fused Q8_1 + fusing `q_a_norm → Q8_1` for `q_b`, `57 → 41/tok`).
+- **Phase 39c (Lossless)**: Added `k_gated_rmsnorm_pair_coop_f32` collapsing all 64 back-to-back pairs (`32 post_attn+ffn`, `31 post_ffn+next_attn`, `1 post_ffn+output`) from **4 launches → 1 hardware-cooperative launch**, computing norm2 RMS on the fly during norm1's residual update and keeping `res_x` in SMEM (`s_val[32]`) for norm2's apply+Q8_1.
+- **Measured Results (100% GPU, `compute-sanitizer --tool memcheck` 0 errors, 16/16 exact parity)**:
+  - **Decode launches/tok**: `904 → 679 launches/tok` (**`-225 launches/tok`**, `-362` since Phase 32 baseline `1,041`)
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `132.10 → 136.32 tok/s` (`484.5 → 469.5 ms`, **+4.22 tok/s**)
+  - **Short `p2` Decode B=1 (`--no-mtp`)**: `150.34 → 154.40 tok/s` (`844.8 → 822.5 ms`)
+  - **Short 16-tok Decode B=1**: `149.87 → 156.12 tok/s` (`100.1 → 96.1 ms`)
