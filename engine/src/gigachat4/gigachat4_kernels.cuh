@@ -5396,10 +5396,12 @@ __global__ void k_gdn_rmsnorm_gate_f32(float* __restrict__ o,        // [h_v, 12
 __global__ void __launch_bounds__(128, 2)
 k_gdn_step_1tok_direct_f32(float* __restrict__ state,          // [h_v, 128_col, 128_row]
                            const float* __restrict__ conv_out, // [conv_channels] (q | k | v)
-                           const float* __restrict__ gate,     // [h_v]
-                           const float* __restrict__ beta,     // [h_v]
+                           const float* __restrict__ gate,     // [h_v] (or alpha_raw if dt_bias != nullptr)
+                           const float* __restrict__ beta,     // [h_v] (or beta_raw if dt_bias != nullptr)
                            float* __restrict__ output,         // [h_v * 128]
-                           int h_k, int h_v, float scale) {
+                           int h_k, int h_v, float scale,
+                           const float* __restrict__ dt_bias = nullptr,
+                           const float* __restrict__ ssm_a = nullptr) {
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int c0   = blockIdx.z * 16 + threadIdx.y * 4;
@@ -5409,8 +5411,16 @@ k_gdn_step_1tok_direct_f32(float* __restrict__ state,          // [h_v, 128_col,
     const float4 qv = reinterpret_cast<const float4*>(conv_out + qk_head * 128)[lane];
     const float4 kv = reinterpret_cast<const float4*>(conv_out + key_dim + qk_head * 128)[lane];
     const float4 vv = *reinterpret_cast<const float4*>(conv_out + 2 * key_dim + head * 128 + c0);
-    const float g_val = __expf(gate[head]);
-    const float b_val = beta[head];
+    float g_val, b_val;
+    if (dt_bias) {
+        const float a = gate[head] + dt_bias[head];
+        const float sp = (a > 20.0f) ? a : log1pf(expf(a));
+        g_val = expf(ssm_a[head] * sp);
+        b_val = 1.0f / (1.0f + expf(-beta[head]));
+    } else {
+        g_val = __expf(gate[head]);
+        b_val = beta[head];
+    }
 
     float4* st4 = reinterpret_cast<float4*>(state + ((size_t) head * 128 + c0) * 128);
     float4 s0 = st4[0 * 32 + lane];

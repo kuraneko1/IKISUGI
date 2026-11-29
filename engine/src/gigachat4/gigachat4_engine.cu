@@ -2606,28 +2606,19 @@ struct Runtime {
             const auto& L = m->layers[il];
 
             if (L.is_recr) {
+                // Phase 55c: 4-way Q4_K fusion {attn_qkv, attn_gate, ssm_alpha, ssm_beta} + inline alpha/beta in GDN step (-24 launches/tok!)
                 {
-                    const DenseMat* ms[2] = { &L.attn_qkv, &L.attn_gate };
-                    float* os[2] = { qkv, z_gate };
-                    linear_q8_1_multi(2, ms, os, norm_buf);
-                }
-                if (L.ssm_alpha.type == 12 && L.ssm_beta.type == 12) {
-                    k_gdn_alpha_beta_q4k_fused_f32<<<(int) hp.ssm_dt_rank, 64, 0, st>>>(
-                        (const uint8_t*) L.ssm_alpha.d, (const uint8_t*) L.ssm_beta.d,
-                        q8_1_scratch, L.ssm_dt_bias, L.ssm_a, gdn_gate, gdn_beta, (int) hp.n_embd);
-                } else {
-                    linear_q8_1(L.ssm_alpha, norm_buf, alpha_raw);
-                    linear_q8_1(L.ssm_beta, norm_buf, beta_raw);
-                    k_gdn_alpha_beta_f32<<<1, 32, 0, st>>>(alpha_raw, beta_raw, L.ssm_dt_bias, L.ssm_a,
-                                                           gdn_gate, gdn_beta, (int) hp.ssm_dt_rank);
+                    const DenseMat* ms[4] = { &L.attn_qkv, &L.attn_gate, &L.ssm_alpha, &L.ssm_beta };
+                    float* os[4] = { qkv, z_gate, alpha_raw, beta_raw };
+                    linear_q8_1_multi(4, ms, os, norm_buf);
                 }
                 k_ssm_conv1d_silu_qk_l2norm_1tok_f32<<<conv_ch / 128, 128, 0, st>>>(
                     conv_states[il], qkv, L.ssm_conv1d, conv_out, conv_ch, (int) hp.ssm_n_group * 2, 1e-6f);
 
                 const float gdn_sc = 1.0f / std::sqrt((float) hp.ssm_d_state);
                 k_gdn_step_1tok_direct_f32<<<dim3((int) hp.ssm_dt_rank, 1, (int) hp.ssm_d_state / 16), dim3(32, 4), 0, st>>>(
-                    ssm_states[il], conv_out, gdn_gate, gdn_beta, gdn_out,
-                    (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, gdn_sc);
+                    ssm_states[il], conv_out, alpha_raw, beta_raw, gdn_out,
+                    (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, gdn_sc, L.ssm_dt_bias, L.ssm_a);
 
                 k_gdn_rmsnorm_gate_f32<<<(int) hp.ssm_dt_rank, 128, 0, st>>>(
                     gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps,
