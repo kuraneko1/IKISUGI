@@ -1347,7 +1347,7 @@ __global__ void k_mla_sparse_attn_merge_f32(const float* __restrict__ part_out, 
     const int h = blockIdx.x;
     const int tid = threadIdx.x;  // 0..255
 
-    __shared__ float s_w[32];
+    __shared__ float s_w[64];
     __shared__ float s_inv_l;
 
     if (tid == 0) {
@@ -1497,7 +1497,8 @@ k_gated_norm_down_apply_batch_f32(const float* __restrict__ norm_x,    // [T, di
                                   float* __restrict__ residual_add,    // optional [T, dim]
                                   int T,
                                   int dim,
-                                  float post_scale) {
+                                  float post_scale,
+                                  __half* __restrict__ out_f16 = nullptr) {
     __shared__ float s_mid[16][16];
     const int tid = threadIdx.x; // 0..127
     const int d0  = blockIdx.x * 128;
@@ -1536,8 +1537,10 @@ k_gated_norm_down_apply_batch_f32(const float* __restrict__ norm_x,    // [T, di
             const float res = residual_add[off] + val;
             residual_add[off] = res;
             if (out && out != residual_add) out[off] = res;
+            if (out_f16) out_f16[off] = __float2half_rn(res);
         } else {
             out[off] = val;
+            if (out_f16) out_f16[off] = __float2half_rn(val);
         }
     }
 }
@@ -1547,7 +1550,8 @@ k_gated_norm_down_apply_batch_f32(const float* __restrict__ norm_x,    // [T, di
 __global__ void k_gdn_rmsnorm_gate_batch_f32(float* __restrict__ o,       // [T * h_v, 128] in-place
                                              const float* __restrict__ w, // [128]
                                              const float* __restrict__ z, // [T * h_v, 128]
-                                             float eps) {
+                                             float eps,
+                                             __half* __restrict__ out_f16 = nullptr) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x; // 0..127
     float* oh = o + (size_t) row * 128;
@@ -1566,7 +1570,9 @@ __global__ void k_gdn_rmsnorm_gate_batch_f32(float* __restrict__ o,       // [T 
     }
     __syncthreads();
     const float zv = __ldg(z + (size_t) row * 128 + tid);
-    oh[tid] = (x * smem[0] * __ldg(w + tid)) * (2.0f / (1.0f + __expf(-zv)));
+    const float ov = (x * smem[0] * __ldg(w + tid)) * (2.0f / (1.0f + __expf(-zv)));
+    if (out_f16) out_f16[(size_t) row * 128 + tid] = __float2half_rn(ov);
+    else oh[tid] = ov;
 }
 
 __global__ void k_rope_yarn_batch_f32(float* __restrict__ x, // [T, n_heads, head_stride]

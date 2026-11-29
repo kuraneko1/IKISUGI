@@ -731,9 +731,9 @@ struct Runtime {
         sel_idx = alloc<int32_t>(hp.idx_top_k);
         mla_ctx = alloc<float>(hp.n_head * hp.n_lora_kv);
         mla_vout = alloc<float>(hp.n_head * hp.head_v_mla);
-        mla_part_out = alloc<float>(hp.n_head * 32 * hp.n_lora_kv);
-        mla_part_m = alloc<float>(hp.n_head * 32);
-        mla_part_l = alloc<float>(hp.n_head * 32);
+        mla_part_out = alloc<float>(hp.n_head * 64 * hp.n_lora_kv);
+        mla_part_m = alloc<float>(hp.n_head * 64);
+        mla_part_l = alloc<float>(hp.n_head * 64);
 
         ffn_gate = alloc<float>(hp.n_ff_dense);
         ffn_up = alloc<float>(hp.n_ff_dense);
@@ -1163,7 +1163,7 @@ struct Runtime {
 
         if (track_prof) prof.begin();
         {
-            const int split_k = (n_sel >= 256) ? 32 : 4;
+            const int split_k = (n_sel >= 256) ? (kv_q ? 64 : 32) : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
             if (kv_q) {
                 dim3 g_sk8((int) hp.n_head / 8, split_k);
@@ -1200,7 +1200,7 @@ struct Runtime {
         }
         if (!x_already_f16) {
             const int tot = T * K_dim;
-            k_f32_to_f16<<<(tot + 255) / 256, 256, 0, st>>>(X, pf_x_f16, tot);
+            k_f32_to_f16<<<(((tot & 3) == 0 ? (tot >> 2) : tot) + 255) / 256, 256, 0, st>>>(X, pf_x_f16, tot);
         }
         K::dequant_f16(W.type, W.d, 0, N_dim, K_dim, reinterpret_cast<uint16_t*>(pf_w_f16), st);
         const float alpha = 1.0f, beta = 0.0f;
@@ -1214,7 +1214,8 @@ struct Runtime {
     }
 
     void gated_rmsnorm_batch(const float* in, const GatedNormW& g, float* out, int T,
-                             float* residual_add = nullptr, float post_scale = 1.0f) {
+                             float* residual_add = nullptr, float post_scale = 1.0f,
+                             bool also_f16 = false) {
         const int dim = (int) g.dim;
         const int r = (int) m->hp.norm_gate_rank;
         k_rmsnorm_batch_f32<<<T, 256, 0, st>>>(in, g.weight, pf_gn_norm, dim, m->hp.rms_eps);
@@ -1225,7 +1226,8 @@ struct Runtime {
         if (r == 16) {
             dim3 g_dn((dim + 127) / 128, (T + 15) / 16);
             k_gated_norm_down_apply_batch_f32<<<g_dn, 128, 0, st>>>(
-                pf_gn_norm, g.gate_down, pf_gn_mid, out, residual_add, T, dim, post_scale);
+                pf_gn_norm, g.gate_down, pf_gn_mid, out, residual_add, T, dim, post_scale,
+                also_f16 ? pf_x_f16 : nullptr);
         } else {
             CKB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, dim, T, r,
                             &alpha, g.gate_down, r, pf_gn_mid, r, &beta, pf_gn_raw, dim));
@@ -1263,12 +1265,10 @@ struct Runtime {
 
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            CK(cudaMemcpyAsync(pf_res, pf_x, (size_t) T * hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
-            pf_prof.begin(); gated_rmsnorm_batch(pf_x, L.attn_norm, pf_norm, T); pf_prof.end(0);
+            pf_prof.begin(); gated_rmsnorm_batch(pf_x, L.attn_norm, pf_norm, T, nullptr, 1.0f, true); pf_prof.end(0);
 
             if (L.is_recr) {
-                pf_prof.begin(); // Convert pf_norm -> pf_x_f16 once, reuse across all 4 projections!
-                k_f32_to_f16<<<(T * (int) hp.n_embd + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * (int) hp.n_embd);
+                pf_prof.begin(); // pf_x_f16 already emitted by attn_norm!
                 linear_batch(L.attn_qkv,  pf_norm, pf_qkv,   T, true);
                 linear_batch(L.attn_gate, pf_norm, pf_z_gate,T, true);
                 linear_batch(L.ssm_alpha, pf_norm, pf_alpha, T, true);
@@ -1317,22 +1317,21 @@ struct Runtime {
                 }
                 pf_prof.end(2); pf_prof.begin();
                 k_gdn_rmsnorm_gate_batch_f32<<<T * (int) hp.ssm_dt_rank, 128, 0, st>>>(
-                    pf_gdn_out, L.ssm_norm, pf_z_gate, hp.rms_eps);
-                linear_batch(L.ssm_out, pf_gdn_out, pf_attn_out, T); pf_prof.end(1);
+                    pf_gdn_out, L.ssm_norm, pf_z_gate, hp.rms_eps,
+                    (L.ssm_out.type != 0) ? pf_x_f16 : nullptr);
+                linear_batch(L.ssm_out, pf_gdn_out, pf_attn_out, T, L.ssm_out.type != 0); pf_prof.end(1);
             } else {
                 const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
                 const float alpha_kv = std::sqrt((float) hp.n_embd / (float) hp.n_lora_kv);
                 pf_prof.begin(); const bool need_indexer = (pos0 + T > (int) hp.idx_top_k);
-
-                k_f32_to_f16<<<(T * (int) hp.n_embd + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * (int) hp.n_embd);
+                // pf_x_f16 already emitted by attn_norm!
                 linear_batch(L.attn_gate, pf_norm, pf_mla_gate, T, true);
                 linear_batch(L.q_a,       pf_norm, pf_qr,       T, true);
                 linear_batch(L.kv_a_mqa,  pf_norm, pf_kv_raw,   T, true);
                 linear_batch(L.idx_k,     pf_norm, pf_idx_k,    T, true);
                 if (need_indexer) linear_batch(L.idx_proj, pf_norm, pf_idx_w, T, true);
 
-                gated_rmsnorm_batch(pf_qr, L.q_a_norm, pf_qr, T, nullptr, alpha_q);
-                k_f32_to_f16<<<(T * (int) hp.n_lora_q + 255) / 256, 256, 0, st>>>(pf_qr, pf_x_f16, T * (int) hp.n_lora_q);
+                gated_rmsnorm_batch(pf_qr, L.q_a_norm, pf_qr, T, nullptr, alpha_q, true);
                 linear_batch(L.q_b, pf_qr, pf_q_all, T, true);
                 if (need_indexer) linear_batch(L.idx_q_b, pf_qr, pf_idx_q, T, true);
 
@@ -1518,11 +1517,10 @@ struct Runtime {
                 linear_batch(L.attn_o, pf_mla_vout, pf_attn_out, T); pf_prof.end(3);
             }
 
-            pf_prof.begin(); gated_rmsnorm_batch(pf_attn_out, L.post_attn_norm, pf_x, T, pf_res, 1.0f);
-            gated_rmsnorm_batch(pf_x, L.ffn_norm, pf_norm, T); pf_prof.end(0);
+            pf_prof.begin(); gated_rmsnorm_batch(pf_attn_out, L.post_attn_norm, pf_x, T, pf_x, 1.0f);
+            gated_rmsnorm_batch(pf_x, L.ffn_norm, pf_norm, T, nullptr, 1.0f, true); pf_prof.end(0);
 
             if (L.is_dense_ffn) {
-                k_f32_to_f16<<<(T * (int) hp.n_embd + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * (int) hp.n_embd);
                 linear_batch(L.ffn_gate, pf_norm, pf_ffn_gate, T, true);
                 linear_batch(L.ffn_up,   pf_norm, pf_ffn_up,   T, true);
                 const int tot_f = T * (int) hp.n_ff_dense;
@@ -1539,17 +1537,15 @@ struct Runtime {
                     pf_moe_logits, L.exp_probs_b, pf_moe_ids, pf_moe_w,
                     (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
 
-                k_f32_to_f16<<<(T * (int) hp.n_embd + 255) / 256, 256, 0, st>>>(pf_norm, pf_x_f16, T * (int) hp.n_embd);
+                // pf_x_f16 already emitted by ffn_norm! Write shared expert directly into pf_ffn_out (zero DtoD copy!)
                 linear_batch(L.ffn_gate_shexp, pf_norm, pf_ffn_gate, T, true);
                 linear_batch(L.ffn_up_shexp,   pf_norm, pf_ffn_up,   T, true);
                 const int tot_sh = T * (int) hp.n_ff_shexp;
                 k_swiglu_clamp_f32<<<(tot_sh + 255) / 256, 256, 0, st>>>(
                     pf_ffn_gate, pf_ffn_up, pf_ffn_act, tot_sh, hp.swiglu_clamp_shexp);
-                linear_batch(L.ffn_down_shexp, pf_ffn_act, pf_moe_shared, T);
+                linear_batch(L.ffn_down_shexp, pf_ffn_act, pf_ffn_out, T);
 
                 pf_prof.end(6); pf_prof.begin();
-                CK(cudaMemcpyAsync(pf_ffn_out, pf_moe_shared, (size_t) T * hp.n_embd * sizeof(float),
-                                   cudaMemcpyDeviceToDevice, st));
                 k_moe_group_tokens_gpu<<<1, 256, 0, st>>>(
                     pf_moe_ids, pf_moe_w, pf_exp_off, pf_exp_tok, pf_exp_w,
                     T, (int) hp.n_expert_used, (int) hp.n_expert);
@@ -1626,7 +1622,7 @@ struct Runtime {
             }
 
             if (!L.is_dense_ffn) pf_prof.end(7);
-            pf_prof.begin(); gated_rmsnorm_batch(pf_ffn_out, L.post_ffn_norm, pf_x, T, pf_res, 1.0f); pf_prof.end(0);
+            pf_prof.begin(); gated_rmsnorm_batch(pf_ffn_out, L.post_ffn_norm, pf_x, T, pf_x, 1.0f); pf_prof.end(0);
         }
 
         if (store_h_nextn && m->mtp.present && pf_h_nextn) {
@@ -2492,7 +2488,7 @@ struct Runtime {
             d_sel = sel_idx;
         }
 
-        const int split_k = use_sparse ? 32 : 4;
+        const int split_k = use_sparse ? (kv_q ? 64 : 32) : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
         if (kv_q) {
             dim3 g_sk8((int) hp.n_head / 8, split_k);

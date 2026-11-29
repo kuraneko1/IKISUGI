@@ -289,3 +289,12 @@
   - **Short `p2` Decode B=1**: `166.94 → 168.35 tok/s` | **Short 16-tok**: `170.00 → 171.48 tok/s`
   - **Prefill 10K (`--kv-q8`)**: `2,387.3 → 2,366.5 ms` (**`4,327.0 tok/s`**, `-162.9 ms` vs Baseline `2,529.4 ms`)
   - **Prefill 10K (FP16 KV)**: `2,301.2 → 2,275.0 ms` (**`4,501.2 tok/s`**, broke 4,500 tok/s!)
+
+## Phase 45 (2026-11-30) — Zero-Copy Prefill (Eliminated All 126 DtoD Copies / 6.6 GB) + Direct FP16 Norm/GDN Output (4,414 tok/s Q8 / 4,588 tok/s FP16 PF!)
+- **Phase 45a (Lossless, Zero-Copy Prefill)**: Eliminated all 64 `pf_x -> pf_res` DtoD copies (`3.35 GB`) by updating `pf_x` in-place in `post_attn_norm` & `post_ffn_norm`, and eliminated all 62 `pf_moe_shared -> pf_ffn_out` DtoD copies (`3.25 GB`) by writing shared expert directly into `pf_ffn_out` (**126 DtoD copies / 6.6 GB HBM2 traffic eliminated**!).
+- **Phase 45b (Lossless, Direct FP16 Emission)**: Added direct `__half* out_f16` output to `k_gated_norm_down_apply_batch_f32` (`attn_norm`, `q_a_norm`, `ffn_norm`) and `k_gdn_rmsnorm_gate_batch_f32` (`L.ssm_out`), and fixed `k_f32_to_f16` launch grid for `float4` vectorization.
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **Prefill 10K (`--kv-q8`)**: `2,366.5 → 2,320.1 ms` (**`4,413.6 tok/s`**, **`-46.4 ms`**, `-209.3 ms` vs Baseline `2,529.4 ms`)
+  - **Prefill 10K (FP16 KV)**: `2,275.0 → 2,231.8 ms` (**`4,588.3 tok/s`**, **`-43.2 ms`**)
+  - **10K Decode B=1 (`--kv-q8` / FP16)**: `148.91 tok/s (429.8 ms)` / `141.68 tok/s (451.7 ms)`
+  - **Short `p2` / 16-tok Decode B=1**: `168.55 tok/s` / `171.48 tok/s`
