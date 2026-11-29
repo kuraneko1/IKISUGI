@@ -6591,21 +6591,33 @@ k_flash_mla_sparse_wmma_f16(const float* __restrict__ Qcur,      // [sub_T, 32, 
             }
         }
 
-        // 2b. Score GEMM S[32, 32] = Q[32, 576] @ K[32, 576]^T (split-K=2 across 8 warps)
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
-        wmma::fill_fragment(s_frag, 0.0f);
-        const int k_start = sk_half * 288;
-        const int k_end   = k_start + 288;
-        #pragma unroll 4
-        for (int kk = k_start; kk < k_end; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
-            wmma::load_matrix_sync(qa, sh_q + (sm_tile * 16) * 584 + kk, 584);
-            wmma::load_matrix_sync(kb, sh_kv + (sn_tile * 16) * 584 + kk, 584);
-            wmma::mma_sync(s_frag, qa, kb, s_frag);
+        // Phase 53a: Direct PTX HMMA.884 + LDS.128 Score GEMM S[32,32] = Q[32,576] @ K[32,576]^T
+        {
+            const int qa_row = ((lane & 16) >> 2) + ((lane & 4) << 1) + (lane & 3);
+            const int kb_row = ((lane & 16) >> 2) + (lane & 8) + (lane & 3);
+            const int acc_r0 = ((lane & 16) >> 2) + ((lane & 4) << 1) + (lane & 1);
+            const int acc_c0 = (lane & 8) + (lane & 2);
+            float s_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const int k_start = sk_half * 288;
+            const __half* sq_r = sh_q  + (sm_tile * 16 + qa_row) * 584 + k_start;
+            const __half* sk_r = sh_kv + (sn_tile * 16 + kb_row) * 584 + k_start;
+            #pragma unroll 4
+            for (int kk = 0; kk < 288; kk += 8) {
+                const uint4 a = *reinterpret_cast<const uint4*>(sq_r + kk);
+                const uint4 b = *reinterpret_cast<const uint4*>(sk_r + kk);
+                hmma_m8n8k4_rc(s_acc, a.x, a.y, b.x, b.y);
+                hmma_m8n8k4_rc(s_acc, a.z, a.w, b.z, b.w);
+            }
+            float* s_dst = (sk_half == 0) ? sh_s0 : sh_s1;
+            const int sr0 = sm_tile * 16 + acc_r0;
+            const int sr1 = sr0 + 2;
+            const int sc0 = sn_tile * 16 + acc_c0;
+            const int sc1 = sc0 + 4;
+            *reinterpret_cast<float2*>(s_dst + sr0 * 36 + sc0) = make_float2(s_acc[0], s_acc[1]);
+            *reinterpret_cast<float2*>(s_dst + sr0 * 36 + sc1) = make_float2(s_acc[4], s_acc[5]);
+            *reinterpret_cast<float2*>(s_dst + sr1 * 36 + sc0) = make_float2(s_acc[2], s_acc[3]);
+            *reinterpret_cast<float2*>(s_dst + sr1 * 36 + sc1) = make_float2(s_acc[6], s_acc[7]);
         }
-        float* s_dst = (sk_half == 0) ? sh_s0 : sh_s1;
-        wmma::store_matrix_sync(s_dst + (sm_tile * 16) * 36 + sn_tile * 16, s_frag, 36, wmma::mem_row_major);
         __syncthreads();
 
         // 2c. Online Softmax (8 threads per head row h=0..31, 4 cols per thread)
@@ -8438,20 +8450,33 @@ k_mla_decode_splitk_wmma_q8(const float* __restrict__ Qcur,      // [32, 576]
         }
         __syncthreads();
 
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
-        wmma::fill_fragment(s_frag, 0.0f);
-        const int k_start = sk_half * 288;
-        const int k_end   = k_start + 288;
-        #pragma unroll 4
-        for (int kk = k_start; kk < k_end; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> kb;
-            wmma::load_matrix_sync(qa, sh_q + (sm_tile * 16) * 584 + kk, 584);
-            wmma::load_matrix_sync(kb, sh_kv + (sn_tile * 16) * 584 + kk, 584);
-            wmma::mma_sync(s_frag, qa, kb, s_frag);
+        // Phase 53a: Direct PTX HMMA.884 + LDS.128 Score GEMM S[32,32] = Q[32,576] @ K[32,576]^T
+        {
+            const int qa_row = ((lane & 16) >> 2) + ((lane & 4) << 1) + (lane & 3);
+            const int kb_row = ((lane & 16) >> 2) + (lane & 8) + (lane & 3);
+            const int acc_r0 = ((lane & 16) >> 2) + ((lane & 4) << 1) + (lane & 1);
+            const int acc_c0 = (lane & 8) + (lane & 2);
+            float s_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const int k_start = sk_half * 288;
+            const __half* sq_r = sh_q  + (sm_tile * 16 + qa_row) * 584 + k_start;
+            const __half* sk_r = sh_kv + (sn_tile * 16 + kb_row) * 584 + k_start;
+            #pragma unroll 4
+            for (int kk = 0; kk < 288; kk += 8) {
+                const uint4 a = *reinterpret_cast<const uint4*>(sq_r + kk);
+                const uint4 b = *reinterpret_cast<const uint4*>(sk_r + kk);
+                hmma_m8n8k4_rc(s_acc, a.x, a.y, b.x, b.y);
+                hmma_m8n8k4_rc(s_acc, a.z, a.w, b.z, b.w);
+            }
+            float* s_dst = (sk_half == 0) ? sh_s0 : sh_s1;
+            const int sr0 = sm_tile * 16 + acc_r0;
+            const int sr1 = sr0 + 2;
+            const int sc0 = sn_tile * 16 + acc_c0;
+            const int sc1 = sc0 + 4;
+            *reinterpret_cast<float2*>(s_dst + sr0 * 36 + sc0) = make_float2(s_acc[0], s_acc[1]);
+            *reinterpret_cast<float2*>(s_dst + sr0 * 36 + sc1) = make_float2(s_acc[4], s_acc[5]);
+            *reinterpret_cast<float2*>(s_dst + sr1 * 36 + sc0) = make_float2(s_acc[2], s_acc[3]);
+            *reinterpret_cast<float2*>(s_dst + sr1 * 36 + sc1) = make_float2(s_acc[6], s_acc[7]);
         }
-        float* s_dst = (sk_half == 0) ? sh_s0 : sh_s1;
-        wmma::store_matrix_sync(s_dst + (sm_tile * 16) * 36 + sn_tile * 16, s_frag, 36, wmma::mem_row_major);
         __syncthreads();
 
         {
