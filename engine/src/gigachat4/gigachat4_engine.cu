@@ -964,13 +964,15 @@ struct Runtime {
     }
 
     void gated_rmsnorm(const float* in, const GatedNormW& g, float* out,
-                       bool track_prof = true, float* residual_add = nullptr, float post_scale = 1.0f) {
+                       bool track_prof = true, float* residual_add = nullptr, float post_scale = 1.0f,
+                       bool also_q8_1 = false) {
         if (track_prof) prof.begin();
         const int n = (int) g.dim;
         k_rmsnorm_gate_up_f32<<<16, 256, 0, st>>>(
             in, g.weight, g.gate_up, norm_gate_out, norm_gate_mid, n, m->hp.rms_eps);
         k_gated_norm_down_apply_vec4_f32<<<(n + 31) / 32, 128, 0, st>>>(
-            norm_gate_out, g.gate_down, norm_gate_mid, out, residual_add, n, post_scale);
+            norm_gate_out, g.gate_down, norm_gate_mid, out, residual_add, n, post_scale,
+            also_q8_1 ? reinterpret_cast<Q81BlockDev*>(q8_1_scratch) : nullptr);
         if (track_prof) prof.end(P_GATED_NORM);
     }
 
@@ -2145,11 +2147,10 @@ struct Runtime {
 
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf);
+            gated_rmsnorm(x, L.attn_norm, norm_buf, true, nullptr, 1.0f, L.is_recr);
 
             if (L.is_recr) {
                 prof.begin();
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
                 linear_q8_1(L.attn_qkv, norm_buf, qkv);
                 linear_q8_1(L.attn_gate, norm_buf, z_gate);
                 if (L.ssm_alpha.type == 12 && L.ssm_beta.type == 12) {
@@ -2190,11 +2191,10 @@ struct Runtime {
 
             gated_rmsnorm(attn_out, L.post_attn_norm, x, true, x, 1.0f);
 
-            gated_rmsnorm(x, L.ffn_norm, norm_buf);
+            gated_rmsnorm(x, L.ffn_norm, norm_buf, true, nullptr, 1.0f, true);
 
             if (L.is_dense_ffn) {
                 prof.begin();
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
                 linear_q8_1(L.ffn_gate, norm_buf, ffn_gate);
                 linear_q8_1(L.ffn_up, norm_buf, ffn_up);
                 k_swiglu_clamp_f32<<<((int) hp.n_ff_dense + 255) / 256, 256, 0, st>>>(
@@ -2210,10 +2210,9 @@ struct Runtime {
                     (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
                 prof.end(P_MOE_ROUTER);
 
-                // Phase 17: Fused 9-Expert MoE (8 Routed + 1 Shared Expert in ONE kernel pair!)
+                // Phase 17 + 35c: Fused 9-Expert MoE (q8_1_scratch already quantized by ffn_norm!)
                 prof.begin();
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
-                dim3 g_gu(((int) hp.n_ff_exp + 3) / 4, (int) hp.n_expert_used + 1);
+                dim3 g_gu(((int) hp.n_ff_exp + 15) / 16, (int) hp.n_expert_used + 1);
                 k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 128, 0, st>>>(
                     (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                     (const uint8_t*) L.ffn_gate_shexp.d, (const uint8_t*) L.ffn_up_shexp.d,
@@ -2225,7 +2224,8 @@ struct Runtime {
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {
-                    k_moe_down_combine_9exp_f32<12, 12><<<g_dn, 128, 0, st>>>(
+                    dim3 g_dn16(((int) hp.n_embd + 15) / 16);
+                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn16, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {
@@ -2248,11 +2248,11 @@ struct Runtime {
 
         }
 
-        // Output gated norm -> saved as h_nextn for MTP!
-        gated_rmsnorm(x, m->output_norm, h_nextn);
+        // Output gated norm -> saved as h_nextn for MTP + fused Q8_1 for lm_head!
+        gated_rmsnorm(x, m->output_norm, h_nextn, true, nullptr, 1.0f, true);
 
         prof.begin();
-        linear(m->output_weight, h_nextn, logits);
+        linear_q8_1(m->output_weight, h_nextn, logits);
         if (hp.final_logit_softcap > 0.0f) {
             k_softcap_f32<<<((int) hp.vocab_size + 255) / 256, 256, 0, st>>>(
                 logits, (int) hp.vocab_size, hp.final_logit_softcap);
@@ -2392,10 +2392,9 @@ struct Runtime {
 
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf, false);
+            gated_rmsnorm(x, L.attn_norm, norm_buf, false, nullptr, 1.0f, L.is_recr);
 
             if (L.is_recr) {
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
                 linear_q8_1(L.attn_qkv, norm_buf, qkv);
                 linear_q8_1(L.attn_gate, norm_buf, z_gate);
                 if (L.ssm_alpha.type == 12 && L.ssm_beta.type == 12) {
@@ -2426,10 +2425,9 @@ struct Runtime {
             }
 
             gated_rmsnorm(attn_out, L.post_attn_norm, x, false, x, 1.0f);
-            gated_rmsnorm(x, L.ffn_norm, norm_buf, false);
+            gated_rmsnorm(x, L.ffn_norm, norm_buf, false, nullptr, 1.0f, true);
 
             if (L.is_dense_ffn) {
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
                 linear_q8_1(L.ffn_gate, norm_buf, ffn_gate);
                 linear_q8_1(L.ffn_up, norm_buf, ffn_up);
                 k_swiglu_clamp_f32<<<((int) hp.n_ff_dense + 255) / 256, 256, 0, st>>>(
@@ -2442,8 +2440,7 @@ struct Runtime {
                     moe_logits, L.exp_probs_b, moe_ids, moe_w,
                     (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
 
-                quantize_q8_1(norm_buf, (int) hp.n_embd);
-                dim3 g_gu(((int) hp.n_ff_exp + 3) / 4, (int) hp.n_expert_used + 1);
+                dim3 g_gu(((int) hp.n_ff_exp + 15) / 16, (int) hp.n_expert_used + 1);
                 k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 128, 0, st>>>(
                     (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                     (const uint8_t*) L.ffn_gate_shexp.d, (const uint8_t*) L.ffn_up_shexp.d,
@@ -2455,7 +2452,8 @@ struct Runtime {
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {
-                    k_moe_down_combine_9exp_f32<12, 12><<<g_dn, 128, 0, st>>>(
+                    dim3 g_dn16(((int) hp.n_embd + 15) / 16);
+                    k_moe_down_combine_9exp_q4k_u4_f32<<<g_dn16, 128, 0, st>>>(
                         (const uint8_t*) L.ffn_down_exps.d, (const uint8_t*) L.ffn_down_shexp.d,
                         moe_act_q8_1, moe_ids, moe_w, ffn_out, (int) hp.n_ff_exp, (int) hp.n_embd, L.down_exp_bytes);
                 } else if (et == 12 && st_t == 14) {
@@ -2476,8 +2474,8 @@ struct Runtime {
             gated_rmsnorm(ffn_out, L.post_ffn_norm, x, false, x, 1.0f);
         }
 
-        gated_rmsnorm(x, m->output_norm, h_nextn, false);
-        linear(m->output_weight, h_nextn, logits);
+        gated_rmsnorm(x, m->output_norm, h_nextn, false, nullptr, 1.0f, true);
+        linear_q8_1(m->output_weight, h_nextn, logits);
         if (hp.final_logit_softcap > 0.0f) {
             k_softcap_f32<<<((int) hp.vocab_size + 255) / 256, 256, 0, st>>>(
                 logits, (int) hp.vocab_size, hp.final_logit_softcap);

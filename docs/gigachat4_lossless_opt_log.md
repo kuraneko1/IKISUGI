@@ -186,3 +186,21 @@
   - `k_radix_pick_bin`: **`9.3 μs/call (0.299 ms/tok)` → `1.8 μs/call (0.058 ms/tok)`** (**5.17× faster**, `-0.241 ms/tok`).
   - **Decode GPU Total (64 tok, `ctx=10240`)**: **`8.076 → 7.516 ms/tok`** (**`-0.560 ms/tok`**, **+7.5% GPU speedup**).
   - **Production CUDA-Graph Decode (`ctx=10240`)**: **`118.79 → 123.44 tok/s`** (**+3.9% wall-time**); Short 16-tok FP16 vs Q8_0: **16/16 exact match**.
+
+## Phase 34 + 35 — Telemetry-Driven Prefill & Decode Optimization (B=1 uint4 MoE + Fused GatedNorm->Q8_1 + Q6_K SM70 Pipelining + Vectorized Flash-MLA Q8_0)
+- **Date**: 2026-11-30 | **GPU**: Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.9)
+- **Changes**:
+  1. **Decode `B=1` 128-bit `uint4` 9-Expert MoE (`k_moe_q4k_gate_up_swiglu_9exp_f32` & `k_moe_down_combine_9exp_q4k_u4_f32`)**: Upgraded to 8 threads/row (`16 rows/CTA`, `block=128`), `LDG.E.128` (`uint4`) coalesced Q4_K loads (4× fewer weight loads, 4×–8× better SMEM activation reuse, zero final sync on Q4_K Down).
+  2. **Decode Fused `gated_rmsnorm` → `Q8_1` (`k_gated_norm_down_apply_vec4_f32`)**: Added optional `Q81BlockDev* out_q8_1` direct quantization inside the 32-element block, eliminating **57 `native_quantize_q8_1_kernel` launches/tok** (dropping total Decode launches from `1,041.0 → 984.0 / tok`).
+  3. **Prefill Q6_K HMMA MoE Down (`k_moe_prefill_down_hmma<14>`)**: Replaced 32× byte `memcpy` loads with 16-bit `__ldg(uint16_t*)` + **SM70 Software Pipelining** (`Q6KSub16Prefetch` overlapped with `HMMA.884`).
+  4. **Prefill Flash-MLA Q8_0 (`k_flash_mla_sparse_wmma_q8`)**: Replaced 18-iteration `int8_t` `LDG.E.S8` + `STS.16` dequant loop with unpredicated `4× char4 (LDG.E.32 + uint2 STS.64) + 1× char2` (5 iterations, zero shuffles/branches).
+  5. **Prefill GDN (`k_gdn_step_multi_4col_f32`)**: Added 8-token cooperative SMEM prefetch (`BT=8`).
+- **Verified Before/After (Reproducible `--bench-ctx 10240 --max-new 65 --kv-q8 --no-mtp`, MTP=OFF, temp=0)**:
+  - `k_moe_prefill_down_hmma<Q6_K>`: **`195.02 ms` → `165.05 ms`** (**`-30.0 ms` / -15.4%**).
+  - `k_flash_mla_sparse_wmma_q8`: **`470.84 ms` → `443.88 ms`** (**`-27.0 ms` / -5.7%**).
+  - **Prefill 10K (`--kv-q8`)**: **`2,529.4 ms (4,048.4 tok/s)` → `2,469.1 ms (4,147.2 tok/s)`** (**`-60.3 ms`**).
+  - `k_moe_q4k_gate_up_swiglu_9exp_f32`: **`0.975 → 0.851 ms/tok`** (**`-0.125 ms/tok`**, 1.15×).
+  - `k_moe_down_combine_9exp_q4k_u4_f32`: **`0.392 → 0.341 ms/tok`** (**`-0.051 ms/tok`**, 1.15×).
+  - `native_quantize_q8_1_kernel`: **`114.0 → 57.0 calls/tok`** (**-57 launches/tok**, total Decode launches **`1,041 → 984 / tok`**).
+  - **Decode 10K (`B=1`, MTP=OFF, CUDA-Graph)**: **`118.79 → 127.15 tok/s`** (**`8.076 → 7.303 ms/tok` GPU, +10.6% GPU / +7.0% wall-time vs Phase 32 baseline**); Short `B=1` `139.48 → 144.94 tok/s`.
+  - **Parity**: Short 16-tok FP16 & Q8_0 **16/16 exact match**.
