@@ -1,0 +1,96 @@
+# GigaChat4-37B-A4B (`strata-gigachat4`) 無劣化最適化 操作記録・エンジニアリング指標
+
+- **対象環境**: Z170 Pc / `Tesla V100-PCIE-32GB` (`sm_70`, 80 SMs, 96 KB SMEM/SM, 6 MB L2, HBM2 ~750 GB/s, FP16 TC 持続 ~80 TFLOPS, CUDA 12.9)
+- **対象モデル**: `GigaChat4-37B-A4B-Q4_K_M.gguf` (`22,175.86 MiB`, 32層 = 24 GDN + 8 MLA+DSA, 192 Experts / Top-8 + 1 Shared, MTP 1層)
+- **制約**: **100% GPU（CPUフォールバックゼロ）・100%無劣化（量子化・近似なし）**
+
+---
+
+## 1. 全体推移サマリ（Phase 3 ベースライン → Phase 22 最新）
+
+| 指標 | Phase 3 基準 | Phase 11 (Flash-Idx) | Phase 19 (Decode大改修) | **Phase 22 (Prefill大改修)** | 累計倍率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **10K 単体 Prefill** | 31.2 tok/s (328.5 s) | 3,265.5 tok/s (3.14 s) | 3,303.5 tok/s (3.10 s) | **4,037.7 tok/s (2.54 s)** | **129.5×** |
+| **0→256K スイープ総時間** | — (Phase 10: 313.1 s) | 229.85 s | 224.43 s | **173.34 s** | **1.81×** |
+| **256K 区間 Prefill** | — (Phase 10: 504.6) | 759.4 tok/s | 789.6 tok/s | **1,054.5 tok/s** | **2.09×** |
+| **Short Decode `B=1`** | 90.1 tok/s | 91.8 tok/s (Ph12) | 131.1 tok/s | **131.1 tok/s** | **1.46×** |
+| **Short Decode `MTP-3`** | — | 122.3 tok/s (Ph13) | 142.0 tok/s | **142.0 tok/s** | **1.58× (vs B=1基準)** |
+| **10K Decode `B=1`** | 26.4 tok/s | 76.2 tok/s (Ph12) | 111.8 tok/s | **111.8 tok/s** | **4.24×** |
+| **256K Decode `B=1`** | — | 64.7 tok/s | 95.8 tok/s | **95.9 tok/s** | **1.48× (vs Ph11)** |
+
+---
+
+## 2. 最適化フェーズ別 操作記録（どこを見て → 何を直し → どう改善したか）
+
+### Prefill 最適化（Phase 6–11, 20–22）
+
+| Phase | 観測したボトルネック（指標・根拠） | 実施した無劣化最適化 | 改善結果（実測） |
+| --- | --- | --- | --- |
+| **Ph 6** | 1トークン逐次Prefill (`31 tok/s`)、GDN起動過多・CPU MoEグルーピング | 4起動バッチGDN (`k_gdn_step_multi_f32`)、100% GPU MoEグルーピング、Grouped FP16 TC MoE (`PF_CHUNK=256`)、`--profile-prefill` 導入 | 10K Prefill: `31.2 → 436.9 tok/s` |
+| **Ph 7** | `pf_mla_attn` が `11.18 s`（スカラ32倍冗長KV読み込み） | FP16 TC `cublasGemmStridedBatchedEx` + `int4` 疎KVギャザー + GPUバッチRadix Top-2048 + `PF_CHUNK=1024` | 10K Prefill: `436.9 → 2,110.2 tok/s` (4.85 s) |
+| **Ph 8** | Radix 5-pass 遅延、`gather_kv` 遊休スレッド、2-pass Softmax | 3-Pass 2048-bin 並列Radix (`Radix2KState`)、0%遊休4行 `gather_kv_fast`、1-pass Softmax、`PF_CHUNK=2048, PF_SUB_T=64` | 10K Prefill: `2,110 → 2,501.0 tok/s` (4.09 s) |
+| **Ph 9–10** | GDN再帰 `610 ms`、MoE L2キャッシュ溢れ、逐次Embed | 並列Conv1D、Pre-Exp + ゼロ同期2列GDN (`610→305 ms`)、**L2常駐1エキスパートTC MoE** (`3.93 MB < 6 MB L2`)、1起動バッチEmbed、`PF_CHUNK=5120` | 10K Prefill: `2,501 → 3,152.2 tok/s` (3.25 s) |
+| **Ph 11** | 256Kで `pf_idx_dots` (256 MB) が毎トークン536 MB HBM往復 | `#include <mma.h>` 融合 **Flash-Indexer WMMA** (`k_flash_indexer_wmma_f16`: `Q@K^T` + ReLU + 64ヘッド重み和 + 因果マスクをSMEM融合、`BT=4` K再利用) | 10K: `3,265.5 tok/s` / 256K総時間: `313.1 → 229.9 s` (`505→759 tok/s`) |
+| **Ph 18–19** | `PF_IDX_SCORES_CAP` 不足で長文 `sub_T` 縮小、GDN状態アクセス非コアレス | `PF_IDX_SCORES_CAP=17M` (`sub_T=64` を256Kまで維持)、128-bit `float4` 4列GDN (`k_gdn_step_multi_4col_f32`)、`BT=8` Flash-Indexer | 10K: `3,303.5 tok/s` / 256K: `224.4 s` (`789.6 tok/s`) |
+| **Ph 20** | `pf_mla_attn` が10Kで `791.3 ms` (26%)・64Kで `5,939 ms` (`pf_kv_gather` 150 MBのHBM3往復 = 10Kで558 GB) | **1起動融合 Flash-MLA-Sparse WMMA** (`k_flash_mla_sparse_wmma_f16`: 87 KB動的SMEM、`sm_70` WMMA正確行マップによるレジスタ常駐 `O`＋Online Softmax＋ワープ単位ゼロ除算 `int4` ギャザー)、`PF_SUB_T=160`（80 SM × 2波）、`pf_kv_gather` 150 MB解放 | `pf_mla_attn`: 10K `791 → 410.5 ms` (**1.93×**)、64K `5,939 → 3,285 ms` (**1.81×**) |
+| **Ph 21** | `pf_moe_routed_tc` が10Kで `926.6 ms` (33%)（35,712回の `cublasGemmEx` 起動・`x_e` 2重読込） | エキスパート `gate+up` 連結デクォント＋**単一 `N=1536` `cublasGemmEx`**＋`k_swiglu_interleaved_clamp_to_f16` | `pf_moe_routed_tc`: 10K `926.6 → 799.8 ms`、64K `5,248 → 4,442 ms` |
+| **Ph 22** | 64K `pf_mla_indexer` が `7,692 ms`（41.9 TFLOPS止まり：`1×4` タイルでLDS律速＋`sh_c` 書き戻し＋1ブロック/SM） | **2×4 レジスタタイリング Flash-Indexer WMMA**（`sm_70` `xor 1/4/16` シャッフルで `sh_c` 撤廃、`d_head=128` 2分割ストリーミングでSMEM `45.3 KB < 48 KB` → **2ブロック/SM**、`b_frag` 再利用で 6 LDS / 8 MMA、`BT=16`） | `pf_mla_indexer`: 64K `8,666 → 6,141 ms` (**1.41×**) / **10K: `4,037.7 tok/s`** (**103.8% 理想比**) / **256K: `173.3 s` (`1,054.5 tok/s`, +33.6%)** |
+
+### Decode 最適化（Phase 12–19）
+
+| Phase | 観測したボトルネック（指標・根拠） | 実施した無劣化最適化 | 改善結果（実測） |
+| --- | --- | --- | --- |
+| **Ph 12** | 1トークンあたり数百回のCPUカーネル起動オーバーヘッド | デバイスポインタ `forward_token_dpos` + **CUDA Graph Decode** (`forward_token_graphed`, 4096バケット `seq_cap`, 1 `cudaGraphLaunch`) | Short `B=1`: `91.8 tok/s` / 10K `B=1`: `76.2 tok/s` |
+| **Ph 13** | `B=1` Decode のメモリ帯域律速を打破するため投機実行導入 | **MTP Batch Speculative Verification** (`--mtp-spec K`, 1重み読込マルチベクトル `__dp4a` GEMV `k_gemv_*_vec_f32<B>`, GDN状態スナップショット/ロールバック, CUDA Graph Verify) | Short `MTP-3`: `122.3 tok/s` (97.4% acc, 256/256完全一致) |
+| **Ph 14–16** | `gated_norm` `2.57 ms`, `mla_sparse_attn` `1.82 ms`, `moe_router` `0.82 ms`, `gdn_conv_l2` `0.41 ms` | 2起動 `float4` コアレス `gated_norm` (`1.31 ms`)、**4ヘッドレジスタ常駐 Shared-KV Split-K MLA** (`0.94 ms`)、192ブロック `float4` Router＋1ワープTop-8 (`0.52 ms`)、直接参照GDN (`repeat_interleave` 撤廃)＋融合 `k_gdn_rmsnorm_gate_f32` | 10K `B=1`: `76.2 → 100.0 tok/s` / Short `MTP-3`: `128.5 tok/s` |
+| **Ph 17** | `moe_shared` (`0.90 ms`) が `moe_routed8` と別起動、`dot_q4k_q81_warp` がスカラ読込、長文Indexer/Radix遅い | **9エキスパート融合MoE**（Routed-8 + Shared slot 8：`3.41 → 2.89 ms`）、`dot_q4k_q81_warp` 64-bit `uint2` 読込、128鍵 Flash-Indexer + 3-pass 2K Radix Decode | Short `B=1`: `121.7 tok/s` / 10K `B=1`: `104.3 tok/s` |
+| **Ph 19** | `gdn_recurr` が `0.714 ms`（`96 MB` なのに 134 GB/s = **18%帯域** → 原因：`state[row, head, col]` でワープ内ストライド 16 KB 非コアレス！） | **GDN状態レイアウト転置 `[h_v, 128_col, 128_row]` + 128-bit `float4` 4列再利用** (`0.714 → 0.201 ms`, **3.55×**)、GDN α/β Q4_K 融合カーネル (`0.243 → 0.179 ms`)、>32K向け `KTILES=8` (512鍵) Flash-Indexer、Decode Radix 80 SM化、`dot_q6k_q81_warp` `uint2` 化、`moe_act`/`moe_act_q8_1` 9エキスパート領域バグ修正 | Short `B=1`: **`131.1 tok/s`** / Short `MTP-3`: **`142.0 tok/s`** / 10K `B=1`: **`111.8 tok/s`** / 256K `B=1`: **`95.9 tok/s`** (+48.0%) |
+
+---
+
+## 3. 自己改善のための診断チェックリスト（今後の最適化プロトコル）
+
+1. **実測帯域・実測TFLOPSを必ず理論値と割る**
+   - 例：`gdn_recurr` `96 MB / 0.714 ms = 134 GB/s`（V100 750 GB/sの18%）→ 即座に「非コアレスアクセス」と断定でき、レイアウト転置で **3.55倍** 改善。
+   - 例：`pf_mla_attn` `558 GB / 750 GB/s = 744 ms` vs 実測 `791 ms` → 「`pf_kv_gather` のHBM往復が支配的」と断定でき、Flash-MLA-Sparse融合で **1.93倍** 改善。
+   - 例：`pf_mla_indexer` `281.5 TFLOPs / 6.72 s = 41.9 TFLOPS` → 「`1×4` タイルによるLDS律速＋1ブロック/SM」と断定でき、`2×4` タイリング＋2分割SMEMで **1.41倍** 改善。
+2. **SM占有率・波数（Wave Quantization）を見る**
+   - V100は **80 SMs / 96 KB SMEM**。`64` ブロック起動は20%遊休、`160` ブロックはちょうど2波（100%稼働）。SMEM `> 48 KB` は1ブロック/SM、`<= 48 KB` は2ブロック/SM。
+3. **カーネル起動失敗・メモリ破壊を即検知する**
+   - `__launch_bounds__(128, 2)` のまま256スレッド起動するとCUDAは静かに起動失敗する → 物理限界を超える異常な高速化が出たら即座にエラーと出力トークンを疑う。
+   - 謎のNaNや重み破損は `compute-sanitizer --tool memcheck` で1発特定できる（Ph18の `moe_act_q8_1` 864B OOBを1回で特定）。
+
+---
+
+## 4. 確認済みデッドエンド（再試行禁止）
+
+- **8エキスパート一括 `dequant_f16` (31.4 MB)**: V100の6 MB L2を溢れさせ `1,170 → 3,057 ms` に悪化。1エキスパート（3.93 MB）L2常駐が最適。
+- **`k_moe_q4k_gate_up_swiglu_q81_9exp` (216ブロック融合量子化)**: 1728ブロック→216ブロックでレイテンシ隠蔽が低下し `2.89 → 2.98 ms` に悪化。
+- **16ブロック自己同期 1起動 `gated_rmsnorm`**: 16 SMのみの `gate_down` 読込＋スピン待機が80 SMの2起動版より遅い (`1.28 → 1.39 ms`)。
+- **`ATT_B=2` ミニバッチMLA**: V100のSMを飢餓させ `3,522 → 4,743 ms` に悪化。
+- **`k_mla_sparse_attn_splitk_8h_smem_f16`**: 共有メモリQのオーバーヘッドで4ヘッドレジスタ常駐版より遅い (`0.94 → 1.78 ms`)。
+- **`gated_rmsnorm_batch` (`T=5120`) の非GEMM化**: `T=5120` では `cublasSgemm` のL2タイリングが `k_gated_norm_down_apply_vec4_batch_f32` より100 ms速い。
+
+
+---
+
+## 5. Phase 23–26 追記（Decode 実用無劣化目標 99.7% 達成・256K `B=1` 100 tok/s突破）
+
+| Phase | 観測したボトルネック（指標・根拠） | 実施した無劣化最適化 | 改善結果（実測） |
+| --- | --- | --- | --- |
+| **Ph 23** | `MTP-3` Verify (`B=4`) が `24.1 ms/step`（`B=1` の 3.15倍）：MoEが4トークン×8エキスパート=32回独立読込＋別起動Shared Expert | **トークン間エキスパート重複排除 + Shared Expert融合** (`k_moe_dedup_build_b4`, `k_moe_q4k_gate_up_swiglu_dedup_b4`, `k_moe_down_dedup_scatter_b4`, 100% CUDA Graph安全) | Short `MTP-3`: `142.0 → 150.0 tok/s` (256/256一致) |
+| **Ph 24a** | `MTP-3` プロファイルで `gdn_recurr` が **`5.78 ms/step` (26.6%)**（`ssm_snap` 72回 D2D memcpy 144 MB + 528グラフノード！） | **1起動レジスタ常駐 `k_gdn_step_b4_snap_f32<B>` + `k_ssm_conv1d_silu_b4_snap_f32<B>`**（状態読込1回、レジスタから直接スナップショット書出、D2D memcpy完全撤廃） | `gdn_recurr`: **`5.78 → 0.66 ms/step` (8.8×)** / `MTP-3`: `150.0 → 156.4 tok/s` |
+| **Ph 24b** | `dedup_b4` と `k_gemv_q4k/q6k_q81_vec_f32` が `x_q8` をグローバルから反復読込（4ワープ） | **8ワープ (`Block=256`) + 共有メモリ `x_q8`/`act_q8` キャッシュ**（テンプレート `B` 厳密サイズでSM占有率維持） | `MTP-3`: `156.4 → 169.4 tok/s` |
+| **Ph 25** | `MAX_SPEC_K=3` 上限＋非Graph `forward_mtp_step` | `MAX_SPEC_K=7` (`B<=8`) 拡張 + **CUDA Graph 化 `forward_mtp_step_graphed`** | Short `MTP-4`: `175.7 tok/s` |
+| **Ph 26** | **`memcpy(&xr, xb->qs, 8)` と `memcpy(&qr, qp, 8)` が `int8_t*`/`uint8_t*`（1バイト整列）のため `nvcc` が 8本の `LDG.U8`/`LDS.U8` を生成していた！** | **真の64-bit `LDG.E.64` (`__ldg(reinterpret_cast<const uint2*>)`) + `__half2` + 32-bit `LDS.U32` (`reinterpret_cast<const int32_t*>`)** を全 `Q4_K`/`Q6_K` Decode/Verifyカーネルに適用 | **Short `MTP-4`: `175.7 → 222.4 tok/s` (`99.7%` 実用目標達成！, 256/256完全一致)** / **Short `MTP-3`: `210.9 tok/s`** / **Short `B=1`: `131.1 → 143.6 tok/s`** / **10K `B=1`: `111.8 → 120.8 tok/s`** / **10K Prefill: `4,103.1 tok/s`** |
+
+### 教訓（Phase 26 の特大ブレイクスルー）
+- CUDA において `const uint8_t*` や `int8_t[]` に対する `memcpy(&u2, ptr, 8)` は、コンパイラが1バイト整列とみなすため **8本のバイトロード命令に展開される**。ブロックサイズが16バイト整列保証の `Q4_K`（144 B）と4バイト整列保証の `Q81BlockDev::qs`（オフセット4、構造体36 B）では、明示的な `reinterpret_cast<const uint2*>` / `reinterpret_cast<const int32_t*>` を使うだけで **全Decode/Verifyが一撃で +10〜27% 高速化** する。
+
+### Phase 26 最終確定ベンチマーク（0→256K 連続スイープ / Tesla V100 32GB / 100% GPU / 100%無劣化）
+- **10K 単体 Prefill (`--bench-ctx 10240`)**: `4,103.1 tok/s` (`2.50 s`, 理想ルーフライン比 `105.5%`)
+- **0→256K 連続スイープ総時間**: `170.60 s`（平均 `1,535.4 tok/s`、256K区間 `1,065.7 tok/s` = 実用目標比 `93.0%`）
+- **Short Decode `MTP-4` (`--mtp-spec 4`)**: `222.4 tok/s`（実用無劣化目標比 **`99.7%`**, `256/256` 完全一致）
+- **Short Decode `MTP-3` (`--mtp-spec 3`)**: `210.9 tok/s`（`verify 16.1 ms/step`）
+- **Short Decode `B=1` (CUDA Graph)**: `143.6 tok/s` (`6.96 ms/tok`)
+- **10K / 64K / 128K / 256K Decode `B=1`**: `120.8 / 114.3 / 109.7 / 102.4 tok/s`（256Kまで全域 100 tok/s超、10K→256K遅延増 `+1.49 ms/tok`）

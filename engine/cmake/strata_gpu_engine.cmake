@@ -585,6 +585,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata PRIVATE strata_inkling2)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)
 
+  add_library(strata_gigachat4 STATIC src/gigachat4/gigachat4_engine.cu)
+  target_include_directories(strata_gigachat4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_gigachat4 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  add_executable(strata-gigachat4 src/gigachat4/gigachat4_main.cpp)
+  strata_utf8_manifest(strata-gigachat4)
+  target_link_libraries(strata-gigachat4 PRIVATE strata_gigachat4 ${_strata_gpu_runtime_target})
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)
