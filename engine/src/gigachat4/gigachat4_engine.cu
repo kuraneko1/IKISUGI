@@ -959,6 +959,9 @@ struct Runtime {
     void linear_q8_1(const DenseMat& W, const float* in_f32_fallback, float* out) {
         if (W.type == 0) {
             gemv_f32((const float*) W.d, in_f32_fallback, out, (int) W.n_in, (int) W.n_out);
+        } else if (W.type == 14 && (W.n_in & 255) == 0 && W.n_in <= 4096) {
+            k_gemv_q6k_q81_u2_f32<<<((int) W.n_out + 7) / 8, 256, 0, st>>>(
+                (const uint8_t*) W.d, q8_1_scratch, out, (int) W.n_in, (int) W.n_out);
         } else {
             K::native_mmvq(W.type, W.d, q8_1_scratch, out, (int) W.n_in, (int) W.n_out, 1, st);
         }
@@ -1219,11 +1222,17 @@ struct Runtime {
         CKB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, r, T, dim,
                         &alpha, g.gate_up, dim, pf_gn_norm, dim, &beta, pf_gn_mid, r));
         k_silu_inplace_f32<<<(T * r + 255) / 256, 256, 0, st>>>(pf_gn_mid, T * r);
-        CKB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, dim, T, r,
-                        &alpha, g.gate_down, r, pf_gn_mid, r, &beta, pf_gn_raw, dim));
-        const int tot = T * dim;
-        k_gated_norm_apply_batch_f32<<<((tot >> 2) + 255) / 256, 256, 0, st>>>(
-            pf_gn_norm, pf_gn_raw, out, residual_add, tot, post_scale);
+        if (r == 16) {
+            dim3 g_dn((dim + 127) / 128, (T + 15) / 16);
+            k_gated_norm_down_apply_batch_f32<<<g_dn, 128, 0, st>>>(
+                pf_gn_norm, g.gate_down, pf_gn_mid, out, residual_add, T, dim, post_scale);
+        } else {
+            CKB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, dim, T, r,
+                            &alpha, g.gate_down, r, pf_gn_mid, r, &beta, pf_gn_raw, dim));
+            const int tot = T * dim;
+            k_gated_norm_apply_batch_f32<<<((tot >> 2) + 255) / 256, 256, 0, st>>>(
+                pf_gn_norm, pf_gn_raw, out, residual_add, tot, post_scale);
+        }
     }
 
     void forward_prefill_chunk(const int32_t* toks, int pos0, int T, bool compute_last_logits, bool store_h_nextn = false) {

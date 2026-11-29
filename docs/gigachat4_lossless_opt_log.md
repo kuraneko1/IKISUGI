@@ -278,3 +278,14 @@
   - **Decode GPU time / launches**: `6.516 ms/tok`, **`507.0 launches/tok`** (`-534 launches/tok` = **-51.3%** since Baseline `1,041.0`)
   - **Short `p2` Decode B=1**: `162.20 → 166.94 tok/s` | **Short 16-tok**: `164.48 → 170.00 tok/s`
   - **Prefill 10K (`--kv-q8` / FP16)**: `2,387.3 ms (4,289.4 tok/s)` / `2,301.2 ms (4,449.8 tok/s)`
+
+## Phase 44 (2026-11-30) — Zero-Barrier Router Top-8 + Q6_K `ldg_u2_align2` SMEM GEMV + Prefill Fused Coalesced `gate_down+apply` (149.4 tok/s @10K, 4501 tok/s FP16 PF)
+- **Phase 44a (Lossless)**: Replaced 16-barrier Block-0 Top-8 in `k_moe_router_topk_coop_f32` with 0-barrier 1-warp SMEM Top-8 (`__syncwarp()`, zero local-mem spill).
+- **Phase 44b (Lossless)**: Added `k_gemv_q6k_q81_u2_f32` (8 warps = 8 rows/CTA, `s_xq_u32` shared in SMEM, 16-bit `ldg_u2_align2`) for `W.type == 14 && n_in <= 4096` in `linear_q8_1`.
+- **Phase 44c (Lossless)**: Added 100%-coalesced 128×16 `k_gated_norm_down_apply_batch_f32` in Prefill `gated_rmsnorm_batch` (1 thread per contiguous dim, 16× `gate_down` reuse in registers, eliminating `cublasSgemm(gate_down)` + 26.6 GB of `pf_gn_raw` HBM2 traffic!).
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `148.57 → 149.41 tok/s` (`430.8 → 428.4 ms`, **+30.62 tok/s (+25.8%)** vs Baseline `118.79 tok/s`)
+  - **10K Decode B=1 (FP16 KV)**: `136.69 → 141.68 tok/s` (`468.2 → 451.7 ms`, **+4.99 tok/s**)
+  - **Short `p2` Decode B=1**: `166.94 → 168.35 tok/s` | **Short 16-tok**: `170.00 → 171.48 tok/s`
+  - **Prefill 10K (`--kv-q8`)**: `2,387.3 → 2,366.5 ms` (**`4,327.0 tok/s`**, `-162.9 ms` vs Baseline `2,529.4 ms`)
+  - **Prefill 10K (FP16 KV)**: `2,301.2 → 2,275.0 ms` (**`4,501.2 tok/s`**, broke 4,500 tok/s!)

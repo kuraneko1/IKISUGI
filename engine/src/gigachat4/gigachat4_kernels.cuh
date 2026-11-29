@@ -1486,6 +1486,62 @@ __global__ void k_gated_norm_apply_batch_f32(const float* __restrict__ norm_x,  
     }
 }
 
+// Phase 44c: Prefill Fused gate_down[dim, 16] @ mid[T, 16] + Gated-Norm Apply (+ residual_add)
+// 1 thread per contiguous dim (128 dims x 16 tokens per CTA): 100% coalesced norm_x/res/out + 16x gate_down reuse in regs!
+// Eliminates cublasSgemm(gate_down) (128 calls) + 100% of pf_gn_raw HBM2 traffic (26.6 GB/10K)!
+__global__ void __launch_bounds__(128, 4)
+k_gated_norm_down_apply_batch_f32(const float* __restrict__ norm_x,    // [T, dim]
+                                  const float* __restrict__ gate_down, // [dim, 16]
+                                  const float* __restrict__ mid,       // [T, 16]
+                                  float* __restrict__ out,             // [T, dim]
+                                  float* __restrict__ residual_add,    // optional [T, dim]
+                                  int T,
+                                  int dim,
+                                  float post_scale) {
+    __shared__ float s_mid[16][16];
+    const int tid = threadIdx.x; // 0..127
+    const int d0  = blockIdx.x * 128;
+    const int t0  = blockIdx.y * 16;
+
+    // Load 16 tokens x 16 mid values = 256 floats (2 floats/thread)
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int idx = tid + k * 128;
+        const int tm  = idx >> 4;
+        const int rm  = idx & 15;
+        s_mid[tm][rm] = (t0 + tm < T) ? __ldg(mid + (size_t) (t0 + tm) * 16 + rm) : 0.0f;
+    }
+    __syncthreads();
+
+    const int d = d0 + tid;
+    if (d >= dim) return;
+
+    const float4* gd4 = reinterpret_cast<const float4*>(gate_down + (size_t) d * 16);
+    const float4 g0 = __ldg(&gd4[0]);
+    const float4 g1 = __ldg(&gd4[1]);
+    const float4 g2 = __ldg(&gd4[2]);
+    const float4 g3 = __ldg(&gd4[3]);
+    const float sc = 2.0f * post_scale;
+    const int nt = min(16, T - t0);
+
+    for (int dt = 0; dt < nt; ++dt) {
+        const float* m = s_mid[dt];
+        const float g = g0.x * m[0]  + g0.y * m[1]  + g0.z * m[2]  + g0.w * m[3]
+                      + g1.x * m[4]  + g1.y * m[5]  + g1.z * m[6]  + g1.w * m[7]
+                      + g2.x * m[8]  + g2.y * m[9]  + g2.z * m[10] + g2.w * m[11]
+                      + g3.x * m[12] + g3.y * m[13] + g3.z * m[14] + g3.w * m[15];
+        const size_t off = (size_t) (t0 + dt) * dim + d;
+        const float val = __ldg(norm_x + off) * (sc / (1.0f + __expf(-g)));
+        if (residual_add) {
+            const float res = residual_add[off] + val;
+            residual_add[off] = res;
+            if (out && out != residual_add) out[off] = res;
+        } else {
+            out[off] = val;
+        }
+    }
+}
+
 // Phase 42c: Fused GDN Prefill Head RMSNorm + Sigmoid(z)*2 Gate (replaces k_rmsnorm_heads_f32 + k_mul_sigmoid_scale_f32!)
 // Grid: T * h_v, Block: 128 threads (head_dim == 128)
 __global__ void k_gdn_rmsnorm_gate_batch_f32(float* __restrict__ o,       // [T * h_v, 128] in-place
@@ -4806,65 +4862,58 @@ k_moe_router_topk_coop_f32(const float* __restrict__ W,        // [192, n_in]
 
     grid.sync();
 
-    // Block 0: 192-thread zero-spill SMEM Top-K (6 warps)
+    // Block 0: Zero-barrier 1-warp SMEM Top-8 (0 syncthreads inside loop, 0 local-memory spills!)
     if (bid == 0) {
-        __shared__ float s_sc[256];
-        __shared__ float s_sig[256];
-        __shared__ float s_wsc[8];
-        __shared__ int   s_wid[8];
-        __shared__ int32_t s_sel_id[8];
-        __shared__ float   s_sel_w[8];
-
+        __shared__ float s_sc[192];
+        __shared__ float s_sig[192];
         if (tid < n_expert) {
             const float lg = logits_scratch[tid];
             const float sg = 1.0f / (1.0f + __expf(-lg));
             s_sig[tid] = sg;
             s_sc[tid]  = sg + (bias ? __ldg(bias + tid) : 0.0f);
-        } else {
-            s_sig[tid] = 0.0f;
-            s_sc[tid]  = -1e30f;
         }
         __syncthreads();
-
-        float w_sum = 0.0f;
-        for (int k = 0; k < top_k; ++k) {
-            float sc = s_sc[tid];
-            int   id = tid;
+        if (warp == 0) {
+            int32_t sel_id[8];
+            float   sel_w[8];
+            float   w_sum = 0.0f;
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const float o_sc = __shfl_down_sync(0xffffffffu, sc, off);
-                const int   o_id = __shfl_down_sync(0xffffffffu, id, off);
-                if (o_sc > sc || (o_sc == sc && o_id < id)) { sc = o_sc; id = o_id; }
-            }
-            if (lane == 0) { s_wsc[warp] = sc; s_wid[warp] = id; }
-            __syncthreads();
-            if (warp == 0) {
-                float b_sc = (lane < 6) ? s_wsc[lane] : -1e30f;
-                int   b_id = (lane < 6) ? s_wid[lane] : 999999;
+            for (int k = 0; k < 8; ++k) {
+                float best_sc = -1e30f;
+                int   best_id = 999999;
                 #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) {
-                    const float o_sc = __shfl_down_sync(0xffffffffu, b_sc, off);
-                    const int   o_id = __shfl_down_sync(0xffffffffu, b_id, off);
-                    if (o_sc > b_sc || (o_sc == b_sc && o_id < b_id)) { b_sc = o_sc; b_id = o_id; }
+                for (int j = 0; j < 6; ++j) {
+                    const int e = lane + j * 32;
+                    const float sc = s_sc[e];
+                    if (sc > best_sc) { best_sc = sc; best_id = e; }
                 }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float o_sc = __shfl_down_sync(0xffffffffu, best_sc, off);
+                    const int   o_id = __shfl_down_sync(0xffffffffu, best_id, off);
+                    if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) {
+                        best_sc = o_sc; best_id = o_id;
+                    }
+                }
+                const int win = __shfl_sync(0xffffffffu, best_id, 0);
                 if (lane == 0) {
-                    const int win = (b_id >= 0 && b_id < n_expert) ? b_id : 0;
-                    s_sel_id[k] = win;
-                    s_sel_w[k]  = s_sig[win];
-                    s_sc[win]   = -1e30f;
-                    w_sum += s_sig[win];
+                    const int w_id = (win >= 0 && win < n_expert) ? win : 0;
+                    sel_id[k] = w_id;
+                    const float sw = s_sig[w_id];
+                    sel_w[k] = sw;
+                    w_sum += sw;
+                    s_sc[w_id] = -1e30f;
+                }
+                __syncwarp();
+            }
+            if (lane == 0) {
+                const float inv = (w_sum > 1e-12f) ? (scale / w_sum) : 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    out_ids[k] = sel_id[k];
+                    out_w[k]   = sel_w[k] * inv;
                 }
             }
-            __syncthreads();
-        }
-        if (tid < top_k) {
-            // Broadcast w_sum from lane 0 via s_wsc[0]
-            if (tid == 0) s_wsc[0] = (w_sum > 1e-12f) ? (scale / w_sum) : 0.0f;
-        }
-        __syncthreads();
-        if (tid < top_k) {
-            out_ids[tid] = s_sel_id[tid];
-            out_w[tid]   = s_sel_w[tid] * s_wsc[0];
         }
     }
 }
@@ -5741,6 +5790,30 @@ k_moe_q4k_gate_up_swiglu_9exp_f32(const uint8_t* __restrict__ gate_exps,
 
 // Phase 43a: Lossless Multi-Output 128-bit uint4 Q4_K GEMV sharing one Q8_1 input in SMEM!
 // Fuses 2-way (GDN qkv+gate, -24 launches/tok) and 5-way (MLA gate+q_a+kv_a+idx_k+idx_proj, -32 launches/tok)!
+// Phase 44b: Fast 16-bit ldg_u2_align2 SMEM Q6_K GEMV (8 warps = 8 rows/CTA, 8x fewer Q8_1 reads!)
+__global__ void __launch_bounds__(256, 2)
+k_gemv_q6k_q81_u2_f32(const uint8_t* __restrict__ W,
+                      const void* __restrict__ x_q8_1,
+                      float* __restrict__ out,
+                      int n_in,
+                      int n_out) {
+    __shared__ uint32_t s_xq_u32[128 * 9];
+    const int n_u32 = (n_in / 32) * 9;
+    const uint32_t* xq_u32 = reinterpret_cast<const uint32_t*>(x_q8_1);
+    for (int i = threadIdx.x; i < n_u32; i += 256) s_xq_u32[i] = xq_u32[i];
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 8 + warp;
+    if (row >= n_out) return;
+
+    const int n_blocks = n_in / 256;
+    const uint8_t* w_row = W + (size_t) row * ((size_t) n_blocks * 210);
+    const float val = dot_q6k_q81_warp(w_row, reinterpret_cast<const Q81BlockDev*>(s_xq_u32), n_blocks, lane);
+    if (lane == 0) out[row] = val;
+}
+
 struct MultiQ4kDesc {
     int            n_mats;
     const uint8_t* w[5];
