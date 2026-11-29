@@ -685,6 +685,8 @@ struct Runtime {
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_flash_indexer_wmma_f16,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+        CK(cudaFuncSetAttribute(k_gdn_chunk64_wy_prep,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         norm_gate_out = alloc<float>(hp.n_embd);
         q8_1_scratch = alloc<uint8_t>(K::native_q8_1_bytes(8192, 1));
         moe_act_q8_1 = alloc<uint8_t>((size_t) (hp.n_expert_used + 1) * (hp.n_ff_exp / 32) * sizeof(Q81BlockDev));
@@ -1201,10 +1203,34 @@ struct Runtime {
                 k_gdn_qk_l2norm_batch_f32<<<g_l2, 128, 0, st>>>(
                     pf_conv_out, conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_d_state, 1e-6f);
                 const float gdn_scale = 1.0f / std::sqrt((float) hp.ssm_d_state);
-                dim3 g_gdn((int) hp.ssm_dt_rank, 1, (int) hp.ssm_d_state / 16);
-                k_gdn_step_multi_4col_f32<<<g_gdn, dim3(32, 4), 0, st>>>(
-                    ssm_states[il], pf_conv_out, pf_gdn_gate, pf_gdn_beta, pf_gdn_out,
-                    conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, T, gdn_scale);
+                static const bool no_chunk_gdn = (std::getenv("STRATA_NO_CHUNK_GDN") && std::getenv("STRATA_NO_CHUNK_GDN")[0] == '1');
+                if (!no_chunk_gdn && T >= 64 && hp.ssm_d_state == 128) {
+                    // Phase 37: Chunkwise WY Tensor-Core GDN (C=64), 0 extra VRAM via dead pf_qkv reuse!
+                    const int n_ch = (T + 63) / 64;
+                    const size_t ch_v = (size_t) n_ch * hp.ssm_dt_rank;
+                    uint8_t* scr = reinterpret_cast<uint8_t*>(pf_qkv);
+                    size_t off = 0;
+                    auto al256 = [](size_t b) -> size_t { return (b + 255ULL) & ~255ULL; };
+                    __half* buf_W     = reinterpret_cast<__half*>(scr + off); off += al256(ch_v * 64 * 128 * sizeof(__half));
+                    __half* buf_U     = reinterpret_cast<__half*>(scr + off); off += al256(ch_v * 64 * 128 * sizeof(__half));
+                    __half* buf_K_dec = reinterpret_cast<__half*>(scr + off); off += al256(ch_v * 64 * 128 * sizeof(__half));
+                    __half* buf_M     = reinterpret_cast<__half*>(scr + off); off += al256(ch_v * 64 * 64  * sizeof(__half));
+                    float*  buf_L     = reinterpret_cast<float*>(scr + off);  off += al256(ch_v * 64 * sizeof(float));
+                    float*  buf_gend  = reinterpret_cast<float*>(scr + off);
+                    k_gdn_chunk64_wy_prep<<<dim3((int) hp.ssm_dt_rank, n_ch), 256, 61440, st>>>(
+                        pf_conv_out, pf_gdn_gate, pf_gdn_beta,
+                        buf_W, buf_U, buf_K_dec, buf_M, buf_L, buf_gend,
+                        conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, T);
+                    k_gdn_chunk64_state_recur<<<dim3((int) hp.ssm_dt_rank, 2), 256, 0, st>>>(
+                        ssm_states[il], pf_conv_out,
+                        buf_W, buf_U, buf_K_dec, buf_M, buf_L, buf_gend, pf_gdn_out,
+                        conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, T, gdn_scale);
+                } else {
+                    dim3 g_gdn((int) hp.ssm_dt_rank, 1, (int) hp.ssm_d_state / 16);
+                    k_gdn_step_multi_4col_f32<<<g_gdn, dim3(32, 4), 0, st>>>(
+                        ssm_states[il], pf_conv_out, pf_gdn_gate, pf_gdn_beta, pf_gdn_out,
+                        conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, T, gdn_scale);
+                }
                 pf_prof.end(2); pf_prof.begin(); k_rmsnorm_heads_f32<<<T * (int) hp.ssm_dt_rank, 128, 0, st>>>(
                     pf_gdn_out, L.ssm_norm, pf_gdn_out, (int) hp.ssm_d_state, hp.rms_eps);
                 const int tot_v = T * (int) hp.ssm_d_inner;

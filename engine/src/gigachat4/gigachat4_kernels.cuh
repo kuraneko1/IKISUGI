@@ -7399,3 +7399,5 @@ k_moe_prefill_down_hmma(const uint8_t* __restrict__ down_exps,
 }
 
 }  // namespace strata::gigachat4
+
+#include "gigachat4_gdn_chunk.cuh"

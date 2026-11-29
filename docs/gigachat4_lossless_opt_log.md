@@ -215,3 +215,16 @@
   - `k_moe_down_combine_9exp_f32<Q6_K>`: **`39.05 ms (0.610 ms/tok, 40.7 μs)` → `27.29 ms (0.426 ms/tok, 28.4 μs)`** (**1.43× faster, `-0.184 ms/tok`**).
   - **Decode 10K (`B=1`, CUDA-Graph, MTP=OFF)**: **`127.15 → 129.80 tok/s`** (**`7.303 → 7.142 ms/tok` GPU**; **+9.3% wall-time / +13.1% GPU vs Phase 32 baseline `118.79 tok/s`**).
   - **Parity**: Short 16-tok FP16 & Q8_0 **16/16 exact match**.
+
+## Phase 37 — Algorithmic Overhaul: Chunkwise Parallel WY-Representation Gated DeltaNet (C=64) on Volta PTX HMMA.884
+- **Date**: 2026-11-30 | **GPU**: Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.9)
+- **Changes**:
+  - Added `engine/src/gigachat4/gigachat4_gdn_chunk.cuh` implementing 2-stage Chunkwise WY Gated DeltaNet (`C=64`, `STRATA_NO_CHUNK_GDN=1` opt-out) with **0 extra VRAM** (reuses dead `pf_qkv` 160 MiB buffer for `W, U, K_dec_T, M, L, gamma_end` = 140.65 MiB):
+    1. **`k_gdn_chunk64_wy_prep`** (`dim3(32, n_chunks)`, `256` threads): Computes intra-chunk `K@K^T` & `Q@K^T` via Volta PTX `HMMA.884`, performs **2-level 16→32→64 parallel block triangular inversion** (`T = A^-1` in FP32 with only 5 CTA barriers vs 128), computes `W = T(beta*Gamma*K)` and `U = T(beta*V)` via `HMMA.884`, and writes pre-transposed `buf_K_dec_T[128_k, 64_t]`.
+    2. **`k_gdn_chunk64_state_recur`** (`dim3(32, 2)`, `256` threads): Holds FP32 state `S[64_v, 128_k]` 100% in `HMMA.884` accumulator registers across all 80 chunks (0 HBM state traffic), computes `D = U - W S^T`, `O = scale * (Q_dec S^T + M D)`, and `S <- gamma_end S + D^T K_dec` via `HMMA.884` with 128-bit `uint4` coalesced `K_dec_T` loads.
+- **Verified Results**:
+  - **GDN Recurrence (10K `nvprof`)**: `k_gdn_step_multi_4col_f32` `244.69 ms` → **`k_gdn_chunk64_wy_prep` `90.58 ms` + `k_gdn_chunk64_state_recur` `69.05 ms` = `159.63 ms`** (**1.53× faster, `-85.06 ms`**).
+  - **Prefill 10K (`--kv-q8`)**: **`2,529.4 ms (4,048.4 tok/s)`** (Baseline) → **`2,386.6 ms (4,290.63 tok/s)`** (**`-142.8 ms` / +6.0%**); GPU `2,356.9 ms (4,344.6 tok/s)`.
+  - **Prefill 10K (FP16)**: **`2,309.6 ms (4,433.73 tok/s)`**.
+  - **Prefill 64K (`--bench-ctx 65536 --kv-q8`)**: `20,931.7 ms (3,130.9 tok/s)` → **`20,004.5 ms (3,276.1 tok/s)`** (**`-927.2 ms`**, `pf_gdn_recurr` `1,780.3 → 1,236.8 ms` = **-30.5%**).
+  - **Parity & Safety**: Partial-chunk `p2` (116 tok) **16/16 bit-exact match** vs serial GDN; `compute-sanitizer --tool memcheck` **0 errors**.
