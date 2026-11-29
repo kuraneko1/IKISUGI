@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -825,6 +826,19 @@ struct Runtime {
         pf_toks = alloc<int32_t>((size_t) PF_CHUNK);
         pf_mla_probs_f16 = alloc<__half>((size_t) 64 * hp.n_head * hp.idx_top_k);
         CK(cudaStreamSynchronize(st));
+    }
+
+    void reset_state() {
+        const auto& hp = m->hp;
+        const size_t conv_ch = (size_t) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
+        const size_t ssm_bytes = (size_t) hp.ssm_d_state * hp.ssm_dt_rank * hp.ssm_d_state * sizeof(float);
+        const size_t conv_bytes = 3ULL * conv_ch * sizeof(float);
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.is_recurrent[il]) {
+                CK(cudaMemsetAsync(conv_states[il], 0, conv_bytes, st));
+                CK(cudaMemsetAsync(ssm_states[il], 0, ssm_bytes, st));
+            }
+        }
     }
 
     void gemv_f32(const float* W, const float* in, float* out, int n_in, int n_out) {
@@ -2681,6 +2695,7 @@ int run(int argc, char** argv) {
     bool enable_pf_prof = false;
     bool test_mtp = true;
     bool kv_q8 = false;
+    bool serve_mode = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2702,6 +2717,7 @@ int run(int argc, char** argv) {
         else if (a == "--bench-sweep") bench_sweep = std::atoi(next());
         else if (a == "--mtp-spec") mtp_spec_k = std::atoi(next());
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--serve") serve_mode = true;
     }
 
     if (model_path.empty()) {
@@ -2744,7 +2760,7 @@ int run(int argc, char** argv) {
                                 : ((int) prompt_tokens.size() > Runtime::MTP_PREFILL_AUTO_THRESH);
     const int mtp_cap_hint = force_full_mtp_pp
                            ? max_ctx
-                           : std::max(8192, max_new + Runtime::MTP_PREFILL_AUTO_THRESH + 512);
+                           : std::max(serve_mode ? 16384 : 8192, max_new + Runtime::MTP_PREFILL_AUTO_THRESH + 512);
     Runtime rt;
     rt.init(model, max_ctx, enable_prof, mtp_cap_hint, force_full_mtp_pp, kv_q8);
     if (model.mtp.present) {
@@ -2756,6 +2772,199 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(OFF) in %.2f s (max_ctx=%d, kv=%s, pf_chunk=%d, 100%% GPU)\n",
                      (long long) model.hp.n_layer,
                      ms_since(t_load0) / 1000.0, max_ctx, kv_q8 ? "Q8_0" : "FP16", rt.pf_chunk_cap);
+    }
+
+    if (serve_mode) {
+        std::printf("INFO engine=0.2.17-gigachat4 context=%d kv=%s kv_resident=%d\n",
+                    max_ctx, kv_q8 ? "int8" : "fp16", max_ctx);
+        std::printf("READY %d\n", max_ctx);
+        std::fflush(stdout);
+
+        const int spec_k = (model.mtp.present && mtp_spec_k > 0) ? std::min(mtp_spec_k, Runtime::MAX_SPEC_K) : 0;
+        auto env_f = [](const char* k, float def) -> float {
+            const char* v = std::getenv(k);
+            return (v && v[0]) ? (float) std::atof(v) : def;
+        };
+        const bool conf_gate = !(std::getenv("STRATA_MTP_CONF_GATE") && std::getenv("STRATA_MTP_CONF_GATE")[0] == '0');
+        const float tau_min0 = env_f("STRATA_MTP_TAU0", 0.50f);
+        const float tau_step = env_f("STRATA_MTP_TAU_STEP", 0.55f);
+        const float tau_cum  = env_f("STRATA_MTP_TAU_CUM",  0.30f);
+
+        auto is_eos_tok = [](int32_t t) -> bool {
+            return t == 2 || t == 128001; // </s> or <|message_sep|>\n\n
+        };
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT" || line == "EXIT") break;
+            if (line.rfind("GEN ", 0) != 0 && line != "GEN") {
+                std::printf("ERR unsupported command\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::istringstream iss(line.size() > 4 ? line.substr(4) : "");
+            int req_new = 0;
+            iss >> req_new;
+            std::vector<int32_t> prompt;
+            std::string tok;
+            while (iss >> tok) {
+                if (tok.find('=') != std::string::npos) continue;
+                std::stringstream ss(tok);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    if (!item.empty()) prompt.push_back(std::atoi(item.c_str()));
+                }
+            }
+            if (prompt.empty()) {
+                std::printf("DONE 0 0 0 0 stop\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int) prompt.size() >= max_ctx) {
+                std::printf("ERR prompt (%zu) exceeds max_context (%d)\n", prompt.size(), max_ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            const int room = max_ctx - (int) prompt.size() - 1;
+            const int limit = (req_new > 0) ? std::min(req_new, room) : room;
+
+            rt.reset_state();
+            rt.prof.enabled = false;
+            rt.pf_prof.enabled = false;
+            const bool req_skip_mtp_pp = force_skip_mtp_pp ? true
+                                       : force_full_mtp_pp ? false
+                                       : ((int) prompt.size() > Runtime::MTP_PREFILL_AUTO_THRESH);
+
+            auto t_pp0 = Clock::now();
+            const int n_p = (int) prompt.size();
+            if (n_p > 1) {
+                for (int pos0 = 0; pos0 < n_p; pos0 += rt.pf_chunk_cap) {
+                    const int T = std::min(rt.pf_chunk_cap, n_p - pos0);
+                    const bool is_last = (pos0 + T == n_p);
+                    rt.forward_prefill_chunk(prompt.data() + pos0, pos0, T, is_last,
+                                             model.mtp.present && !req_skip_mtp_pp);
+                    if (model.mtp.present && !req_skip_mtp_pp) {
+                        const int T_mtp = is_last ? (T - 1) : T;
+                        if (T_mtp > 0) {
+                            rt.forward_mtp_prefill_chunk(prompt.data() + pos0 + 1, rt.pf_h_nextn, pos0, T_mtp);
+                        }
+                    }
+                    const double el_ms = ms_since(t_pp0);
+                    const double tps = (double) (pos0 + T) / std::max(1e-6, el_ms / 1000.0);
+                    std::printf("PP %d %d %.0f %.1f\n", pos0 + T, n_p, el_ms, tps);
+                    std::fflush(stdout);
+                }
+            } else {
+                rt.forward_token(prompt[0], 0);
+            }
+            int32_t next_tok = rt.argmax_gpu();
+            const double pp_ms = ms_since(t_pp0);
+
+            auto t_tg0 = Clock::now();
+            int emitted = 0;
+            const char* finish = "length";
+            auto emit_tok = [&](int32_t t) -> bool {
+                std::printf("T %d\n", (int) t);
+                std::fflush(stdout);
+                emitted++;
+                if (is_eos_tok(t)) { finish = "stop"; return false; }
+                return emitted < limit;
+            };
+
+            if (limit > 0 && emit_tok(next_tok)) {
+                int pos = n_p;
+                int mtp_pos = req_skip_mtp_pp ? 0 : (pos - 1);
+                float alpha_num = 3.25f, alpha_den = 5.0f;
+                int consec_abort = 0, skip_cd = 0, cd_backoff = 8;
+
+                while (emitted < limit) {
+                    const int rem = limit - emitted;
+                    const int k_lim = (spec_k > 0) ? std::min(spec_k, rem - 1) : 0;
+                    if (k_lim <= 0 || mtp_pos + k_lim >= rt.mtp_kv_cap || (conf_gate && skip_cd > 0)) {
+                        next_tok = rt.forward_token_graphed(next_tok, pos++);
+                        if (!emit_tok(next_tok)) break;
+                        if (conf_gate && skip_cd > 0) skip_cd--;
+                        continue;
+                    }
+                    int32_t cand[8];
+                    cand[0] = next_tok;
+                    const float* h_cur = rt.h_nextn;
+                    int k_use = 0;
+                    float cum_p = 1.0f;
+                    for (int k = 0; k < k_lim; ++k) {
+                        float pmax = 1.0f;
+                        int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
+                        h_cur = rt.mtp_h;
+                        if (conf_gate) {
+                            if (k == 0 && pmax < tau_min0) break;
+                            cum_p *= pmax;
+                            if (k > 0 && (pmax < tau_step || cum_p < tau_cum)) break;
+                        }
+                        cand[k + 1] = d_tok;
+                        k_use = k + 1;
+                    }
+                    if (k_use == 0) {
+                        next_tok = rt.forward_token_graphed(next_tok, pos++);
+                        mtp_pos++;
+                        if (!emit_tok(next_tok)) break;
+                        consec_abort++;
+                        if (consec_abort >= 3) {
+                            skip_cd = cd_backoff;
+                            cd_backoff = std::min(32, cd_backoff * 2);
+                            consec_abort = 0;
+                        }
+                        continue;
+                    }
+                    consec_abort = 0;
+                    int32_t preds[8] = {};
+                    if (k_use == 1)      rt.forward_verify_graphed<2>(cand, pos, preds);
+                    else if (k_use == 2) rt.forward_verify_graphed<3>(cand, pos, preds);
+                    else if (k_use == 3) rt.forward_verify_graphed<4>(cand, pos, preds);
+                    else if (k_use == 4) rt.forward_verify_graphed<5>(cand, pos, preds);
+                    else if (k_use == 5) rt.forward_verify_graphed<6>(cand, pos, preds);
+                    else if (k_use == 6) rt.forward_verify_graphed<7>(cand, pos, preds);
+                    else                 rt.forward_verify_graphed<8>(cand, pos, preds);
+
+                    int n_acc = 0;
+                    bool stop_now = false;
+                    for (int k = 0; k < k_use; ++k) {
+                        if (preds[k] == cand[k + 1]) {
+                            n_acc++;
+                            if (!emit_tok(cand[k + 1])) { stop_now = true; break; }
+                        } else {
+                            break;
+                        }
+                    }
+                    if (stop_now) break;
+                    if (conf_gate) {
+                        const int trials = std::min(k_use, n_acc + 1);
+                        alpha_num = 0.85f * alpha_num + (float) n_acc;
+                        alpha_den = 0.85f * alpha_den + (float) trials;
+                        const float alpha = alpha_num / std::max(1e-6f, alpha_den);
+                        if (n_acc == 0 && alpha < 0.55f) {
+                            skip_cd = cd_backoff;
+                            cd_backoff = std::min(32, cd_backoff * 2);
+                        } else if (alpha >= 0.70f) {
+                            cd_backoff = 8;
+                        }
+                    }
+                    next_tok = preds[n_acc];
+                    if (!emit_tok(next_tok)) break;
+                    if (n_acc < k_use) rt.restore_gdn_snapshot(n_acc);
+                    CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
+                                       (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
+                    pos += (n_acc + 1);
+                    mtp_pos += (n_acc + 1);
+                }
+            }
+            const double tg_ms = ms_since(t_tg0);
+            std::printf("DONE %d %d %.2f %.2f %s 0 0 0 0 0 0 0 0.0 %d\n",
+                        emitted, n_p, pp_ms, tg_ms, finish, n_p);
+            std::fflush(stdout);
+        }
+        return 0;
     }
 
     if (bench_sweep > 0) {
