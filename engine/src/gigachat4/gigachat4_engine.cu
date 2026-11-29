@@ -1084,7 +1084,7 @@ struct Runtime {
         const int32_t* d_sel = nullptr;
         int n_sel = seq_len;
         if (seq_len > hp.idx_top_k) {
-            linear(L.idx_q_b, qr, idx_q);
+            linear_q8_1(L.idx_q_b, qr, idx_q);
             k_rope_yarn_f32<<<(int) hp.idx_n_head, 32, 0, st>>>(
                 idx_q, (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, pos, 1,
                 hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
@@ -1154,10 +1154,11 @@ struct Runtime {
         if (track_prof) prof.end(P_MLA_SPARSE_ATTN);
 
         if (track_prof) prof.begin();
-        dim3 g_vb((int) hp.head_v_mla / 4, (int) hp.n_head);
-        k_mla_vb_gate_q4_k_f32<<<g_vb, 128, 0, st>>>(
-            (const uint8_t*) L.v_b.d, mla_ctx, mla_gate, mla_vout, L.v_b_head_bytes);
-        linear(L.attn_o, mla_vout, out);
+        dim3 g_vb((int) hp.head_v_mla / 32, (int) hp.n_head);
+        k_mla_vb_gate_q4_k_q8_1_f32<<<g_vb, 256, 0, st>>>(
+            (const uint8_t*) L.v_b.d, mla_ctx, mla_gate, mla_vout,
+            reinterpret_cast<Q81BlockDev*>(q8_1_scratch), L.v_b_head_bytes);
+        linear_q8_1(L.attn_o, mla_vout, out);
         if (track_prof) prof.end(P_MLA_VB_OUT);
     }
 
@@ -2249,10 +2250,8 @@ struct Runtime {
                     k_gdn_alpha_beta_f32<<<1, 32, 0, st>>>(alpha_raw, beta_raw, L.ssm_dt_bias, L.ssm_a,
                                                            gdn_gate, gdn_beta, (int) hp.ssm_dt_rank);
                 }
-                k_ssm_conv1d_silu_f32<<<(conv_ch + 255) / 256, 256, 0, st>>>(
-                    conv_states[il], qkv, L.ssm_conv1d, conv_out, conv_ch);
-                k_gdn_qk_l2norm_batch_f32<<<dim3((int) hp.ssm_n_group * 2, 1), 128, 0, st>>>(
-                    conv_out, conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_d_state, 1e-6f);
+                k_ssm_conv1d_silu_qk_l2norm_1tok_f32<<<conv_ch / 128, 128, 0, st>>>(
+                    conv_states[il], qkv, L.ssm_conv1d, conv_out, conv_ch, (int) hp.ssm_n_group * 2, 1e-6f);
                 prof.end(P_GDN_CONV_L2);
 
                 prof.begin();
@@ -2264,8 +2263,9 @@ struct Runtime {
 
                 prof.begin();
                 k_gdn_rmsnorm_gate_f32<<<(int) hp.ssm_dt_rank, 128, 0, st>>>(
-                    gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps);
-                linear(L.ssm_out, gdn_out, attn_out);
+                    gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps,
+                    reinterpret_cast<Q81BlockDev*>(q8_1_scratch));
+                linear_q8_1(L.ssm_out, gdn_out, attn_out);
                 prof.end(P_GDN_OUT);
             } else {
                 run_mla_dsa(L, kv_caches[il], idx_caches[il], norm_buf, pos, attn_out, true, kv_caches_q[il], kv_caches_s[il], true);
@@ -2406,7 +2406,7 @@ struct Runtime {
 
         const int32_t* d_sel = nullptr;
         if (use_sparse) {
-            linear(L.idx_q_b, qr, idx_q);
+            linear_q8_1(L.idx_q_b, qr, idx_q);
             k_rope_yarn_dpos_f32<<<(int) hp.idx_n_head, 32, 0, st>>>(
                 idx_q, (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos, 1,
                 hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
@@ -2463,10 +2463,11 @@ struct Runtime {
         k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
             mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
 
-        dim3 g_vb((int) hp.head_v_mla / 4, (int) hp.n_head);
-        k_mla_vb_gate_q4_k_f32<<<g_vb, 128, 0, st>>>(
-            (const uint8_t*) L.v_b.d, mla_ctx, mla_gate, mla_vout, L.v_b_head_bytes);
-        linear(L.attn_o, mla_vout, out);
+        dim3 g_vb((int) hp.head_v_mla / 32, (int) hp.n_head);
+        k_mla_vb_gate_q4_k_q8_1_f32<<<g_vb, 256, 0, st>>>(
+            (const uint8_t*) L.v_b.d, mla_ctx, mla_gate, mla_vout,
+            reinterpret_cast<Q81BlockDev*>(q8_1_scratch), L.v_b_head_bytes);
+        linear_q8_1(L.attn_o, mla_vout, out);
     }
 
     void forward_token_dpos(const int32_t* d_tok, const int32_t* d_pos, bool use_sparse, int seq_cap) {
@@ -2492,10 +2493,8 @@ struct Runtime {
                     k_gdn_alpha_beta_f32<<<1, 32, 0, st>>>(alpha_raw, beta_raw, L.ssm_dt_bias, L.ssm_a,
                                                            gdn_gate, gdn_beta, (int) hp.ssm_dt_rank);
                 }
-                k_ssm_conv1d_silu_f32<<<(conv_ch + 255) / 256, 256, 0, st>>>(
-                    conv_states[il], qkv, L.ssm_conv1d, conv_out, conv_ch);
-                k_gdn_qk_l2norm_batch_f32<<<dim3((int) hp.ssm_n_group * 2, 1), 128, 0, st>>>(
-                    conv_out, conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_d_state, 1e-6f);
+                k_ssm_conv1d_silu_qk_l2norm_1tok_f32<<<conv_ch / 128, 128, 0, st>>>(
+                    conv_states[il], qkv, L.ssm_conv1d, conv_out, conv_ch, (int) hp.ssm_n_group * 2, 1e-6f);
 
                 const float gdn_sc = 1.0f / std::sqrt((float) hp.ssm_d_state);
                 k_gdn_step_1tok_direct_f32<<<dim3((int) hp.ssm_dt_rank, 1, (int) hp.ssm_d_state / 16), dim3(32, 4), 0, st>>>(
@@ -2503,8 +2502,9 @@ struct Runtime {
                     (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, gdn_sc);
 
                 k_gdn_rmsnorm_gate_f32<<<(int) hp.ssm_dt_rank, 128, 0, st>>>(
-                    gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps);
-                linear(L.ssm_out, gdn_out, attn_out);
+                    gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps,
+                    reinterpret_cast<Q81BlockDev*>(q8_1_scratch));
+                linear_q8_1(L.ssm_out, gdn_out, attn_out);
             } else {
                 run_mla_dsa_dpos(L, kv_caches[il], idx_caches[il], norm_buf, d_pos, attn_out, use_sparse, seq_cap, kv_caches_q[il], kv_caches_s[il], true);
             }

@@ -4980,29 +4980,148 @@ __global__ void k_moe_sigmoid_topk_warp_f32(const float* __restrict__ logits,
 
 // 1. Fused per-head RMSNorm + 2.0 * sigmoid(z) gate (replaces 2 launches with 1!)
 // Grid: h_v=32, Block: 128
+// Phase 40d: Fused MLA v_b + Sigmoid Gate + Q8_1 Quantize (32 rows/CTA = 1 exact Q8_1 block, 8x fewer s_ctx loads!)
+// Grid: (4, 32) = 128 CTAs, Block: 256 threads (8 warps, each warp computes 4 rows)
+__global__ void k_mla_vb_gate_q4_k_q8_1_f32(const uint8_t* __restrict__ v_b,      // [32, 128, 2 blocks x 144B]
+                                            const float* __restrict__ mla_ctx,    // [32, 512]
+                                            const float* __restrict__ mla_gate,   // [32, 128]
+                                            float* __restrict__ mla_vout,         // [32, 128]
+                                            Q81BlockDev* __restrict__ out_q8_1,   // [32 * 4]
+                                            size_t v_b_head_bytes) {
+    const int h = blockIdx.y;
+    const int blk = blockIdx.x; // 0..3 (32 rows per block)
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+
+    __shared__ float s_ctx[512];
+    __shared__ float s_out[32];
+    for (int i = tid; i < 512; i += 256) s_ctx[i] = __ldg(mla_ctx + h * 512 + i);
+    __syncthreads();
+
+    const int base_row = blk * 32;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int loc = warp * 4 + r;
+        const int row = base_row + loc;
+        const uint8_t* row_ptr = v_b + (size_t) h * v_b_head_bytes + (size_t) row * (2 * 144);
+        const float val = dot_q4k_row_warp(row_ptr, s_ctx, 2, lane);
+        if (lane == 0) {
+            const float g = __ldg(mla_gate + h * 128 + row);
+            const float ov = val / (1.0f + __expf(-g));
+            mla_vout[h * 128 + row] = ov;
+            s_out[loc] = ov;
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const float v = s_out[tid];
+        float amax = fabsf(v);
+        float sum = v;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            sum  += __shfl_xor_sync(0xffffffffu, sum, off);
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        Q81BlockDev& dst = out_q8_1[h * 4 + blk];
+        dst.qs[tid] = (int8_t) __float2int_rn(v * inv_d);
+        if (tid == 0) dst.ds = __floats2half2_rn(d, sum);
+    }
+}
+
+
+// Phase 40a: Fused 1-tok Conv1D + SiLU + Q/K L2-Norm (replaces 2 launches with 1, float4 w_conv loads, zero Q/K HBM re-read)
+// Grid: conv_channels / 128 (64 CTAs = 16 Q + 16 K + 32 V), Block: 128 threads
+__global__ void k_ssm_conv1d_silu_qk_l2norm_1tok_f32(float* __restrict__ conv_state,
+                                                     const float* __restrict__ qkv_in,
+                                                     const float* __restrict__ w_conv,
+                                                     float* __restrict__ conv_out,
+                                                     int conv_channels,
+                                                     int n_qk_heads,
+                                                     float eps) {
+    const int h   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    const int c   = h * 128 + tid;
+    if (c >= conv_channels) return;
+
+    const float s0 = conv_state[0 * conv_channels + c];
+    const float s1 = conv_state[1 * conv_channels + c];
+    const float s2 = conv_state[2 * conv_channels + c];
+    const float s3 = __ldg(qkv_in + c);
+
+    const float4 wc = __ldg(&reinterpret_cast<const float4*>(w_conv)[c]);
+    const float acc = s0 * wc.x + s1 * wc.y + s2 * wc.z + s3 * wc.w;
+    float v = acc / (1.0f + __expf(-acc));
+
+    conv_state[0 * conv_channels + c] = s1;
+    conv_state[1 * conv_channels + c] = s2;
+    conv_state[2 * conv_channels + c] = s3;
+
+    if (h < n_qk_heads) {
+        float sum = v * v;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        __shared__ float smem[4];
+        if ((tid & 31) == 0) smem[tid >> 5] = sum;
+        __syncthreads();
+        if (tid < 32) {
+            float t = (tid < 4) ? smem[tid] : 0.0f;
+            t += __shfl_down_sync(0xffffffffu, t, 2);
+            t += __shfl_down_sync(0xffffffffu, t, 1);
+            if (tid == 0) smem[0] = rsqrtf(fmaxf(t, eps * eps));
+        }
+        __syncthreads();
+        v *= smem[0];
+    }
+    conv_out[c] = v;
+}
+
+// Phase 40b: GDN Head RMSNorm + Gate + Fused Q8_1 Quantize (4 warps = 4 exact Q8_1 blocks/head, zero extra syncthreads!)
 __global__ void k_gdn_rmsnorm_gate_f32(float* __restrict__ o,        // [h_v, 128] in-place
                                        const float* __restrict__ w,  // [128]
                                        const float* __restrict__ z,  // [h_v, 128]
                                        int head_dim,
-                                       float eps) {
+                                       float eps,
+                                       Q81BlockDev* __restrict__ out_q8_1 = nullptr) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x; // 0..127
     float* oh = o + (size_t) h * head_dim;
     const float* zh = z + (size_t) h * head_dim;
     const float x = oh[tid];
     float ss = x * x;
+    #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
     __shared__ float smem[4];
     if ((tid & 31) == 0) smem[tid >> 5] = ss;
     __syncthreads();
     if (tid < 32) {
         float v = (tid < 4) ? smem[tid] : 0.0f;
-        for (int off = 2; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
         if (tid == 0) smem[0] = rsqrtf(v / (float) head_dim + eps);
     }
     __syncthreads();
-    const float val = x * smem[0] * w[tid];
-    oh[tid] = val * (2.0f / (1.0f + __expf(-zh[tid])));
+    const float val = x * smem[0] * __ldg(w + tid);
+    const float out_v = val * (2.0f / (1.0f + __expf(-__ldg(zh + tid))));
+    oh[tid] = out_v;
+    if (out_q8_1) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        float amax = fabsf(out_v);
+        float sum = out_v;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            sum  += __shfl_xor_sync(0xffffffffu, sum, off);
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        Q81BlockDev& dst = out_q8_1[h * (head_dim >> 5) + warp];
+        dst.qs[lane] = (int8_t) __float2int_rn(out_v * inv_d);
+        if (lane == 0) dst.ds = __floats2half2_rn(d, sum);
+    }
 }
 
 // 2. Direct 1-token GDN step reading conv_out directly with qk_head = head / 2 (ZERO repeat_interleave!)

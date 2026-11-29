@@ -248,3 +248,15 @@
   - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `132.10 → 136.32 tok/s` (`484.5 → 469.5 ms`, **+4.22 tok/s**)
   - **Short `p2` Decode B=1 (`--no-mtp`)**: `150.34 → 154.40 tok/s` (`844.8 → 822.5 ms`)
   - **Short 16-tok Decode B=1**: `149.87 → 156.12 tok/s` (`100.1 → 96.1 ms`)
+
+## Phase 40 (2026-11-30) — GDN 1-tok Pipeline Fusion + MLA v_b/idx_q_b Q8_1 Fusion (-64 launches/tok, 99.1% of quantize_q8_1 eliminated)
+- **Phase 40a (Lossless)**: Added `k_ssm_conv1d_silu_qk_l2norm_1tok_f32` fusing `k_ssm_conv1d_silu_f32` + `k_gdn_qk_l2norm_batch_f32` with 128-bit `float4` coalesced `w_conv` loads and zero Q/K HBM re-read (`-24 launches/tok`).
+- **Phase 40b (Lossless)**: Extended `k_gdn_rmsnorm_gate_f32` to directly emit `Q81BlockDev` per warp (4 warps = 4 exact blocks/head, zero extra `__syncthreads()`) and switched `L.ssm_out` to `linear_q8_1` (`-24 launches/tok`).
+- **Phase 40c (Lossless)**: Reused `qr` Q8_1 from `L.q_a_norm` directly in `linear_q8_1(L.idx_q_b, qr, idx_q)` (`-8 launches/tok`).
+- **Phase 40d (Lossless)**: Added `k_mla_vb_gate_q4_k_q8_1_f32` (32 rows/CTA = 1 exact Q8_1 block, 8× fewer `s_ctx` loads, fused sigmoid gate + Q8_1) and switched `L.attn_o` to `linear_q8_1` (`-8 launches/tok`).
+- **Measured Results (100% GPU, FP16/Q8_0 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **`native_quantize_q8_1_kernel`**: `41.0 → 1.0 calls/tok` (`114.0 → 1.0` since Baseline — **99.1% eliminated!**)
+  - **Decode launches/tok**: `679.0 → 615.0 launches/tok` (**`-64 launches/tok`**, **`-426 launches/tok` (-40.9%)** since Baseline `1,041.0`)
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `136.32 → 137.83 tok/s` (`469.5 → 464.3 ms`, **+19.04 tok/s (+16.0%)** vs Baseline `118.79 tok/s`)
+  - **Short `p2` Decode B=1 (`--no-mtp`)**: `154.40 → 157.01 tok/s` (`822.5 → 808.9 ms`)
+  - **Short 16-tok Decode B=1**: `156.12 → 158.72 tok/s` (`96.1 → 94.5 ms`)
