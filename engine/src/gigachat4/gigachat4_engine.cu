@@ -1304,14 +1304,11 @@ struct Runtime {
                 k_gdn_exp_gate_beta_batch_f32<<<T, 32, 0, st>>>(
                     pf_alpha, pf_beta, L.ssm_dt_bias, L.ssm_a,
                     pf_gdn_gate, pf_gdn_beta, (int) hp.ssm_dt_rank);
-                dim3 g_cv((conv_ch + 255) / 256, T);
-                k_ssm_conv1d_silu_batch_par_f32<<<g_cv, 256, 0, st>>>(
-                    conv_states[il], pf_qkv, L.ssm_conv1d, pf_conv_out, conv_ch, T);
+                dim3 g_cv(conv_ch / 128, T);
+                k_ssm_conv1d_silu_qk_l2norm_batch_f32<<<g_cv, 128, 0, st>>>(
+                    conv_states[il], pf_qkv, L.ssm_conv1d, pf_conv_out, conv_ch, (int) hp.ssm_n_group * 2, 1e-6f);
                 k_ssm_conv1d_update_state_f32<<<(conv_ch + 255) / 256, 256, 0, st>>>(
                     conv_states[il], pf_qkv, conv_ch, T);
-                dim3 g_l2((int) hp.ssm_n_group * 2, T);
-                k_gdn_qk_l2norm_batch_f32<<<g_l2, 128, 0, st>>>(
-                    pf_conv_out, conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_d_state, 1e-6f);
                 const float gdn_scale = 1.0f / std::sqrt((float) hp.ssm_d_state);
                 static const bool no_chunk_gdn = (std::getenv("STRATA_NO_CHUNK_GDN") && std::getenv("STRATA_NO_CHUNK_GDN")[0] == '1');
                 if (!no_chunk_gdn && T >= 64 && hp.ssm_d_state == 128) {
@@ -1426,6 +1423,8 @@ struct Runtime {
                 const int top_k = (int) hp.idx_top_k;
                 const float tc_a = 1.0f, tc_b = 0.0f;
 
+                bool dense_kv_ready = false;
+                const int dense_kv_lim = std::min(pos0 + T, top_k);
                 int t0 = 0;
                 while (t0 < T) {
                     int max_sub = std::min((pos0 + t0 + 1 <= (int) hp.idx_top_k) ? 64 : PF_SUB_T, T - t0);
@@ -1447,8 +1446,11 @@ struct Runtime {
                             pf_Qcur + (size_t) t0 * H * dk, pf_mla_q_f16, q_elems);
                         const __half* kv_dense_f16 = kv_caches[il];
                         if (kv_q8) {
-                            k_dequant_kv_q8_to_f16<<<dim3(dk / 32, seq_end2), 32, 0, st>>>(
-                                kv_caches_q[il], kv_caches_s[il], pf_w_f16, dk);
+                            if (!dense_kv_ready) {
+                                k_dequant_kv_q8_to_f16<<<dim3(dk / 32, dense_kv_lim), 32, 0, st>>>(
+                                    kv_caches_q[il], kv_caches_s[il], pf_w_f16, dk);
+                                dense_kv_ready = true;
+                            }
                             kv_dense_f16 = pf_w_f16;
                         }
                         CKB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1479,22 +1481,28 @@ struct Runtime {
                             pf_idx_w + (size_t) t0 * hp.idx_n_head,
                             pf_idx_scores, seq_end2, sub_T, sub_pos0);
 
-                        const int r_blks = std::min(16, (seq_end2 + 255) / 256);
-                        dim3 g_rb(r_blks, sub_T);
-                        k_radix2k_init_batch<<<sub_T, 256, 0, st>>>(pf_radix2k_st, top_k);
-                        const int r_shifts[3] = {21, 10, 0};
-                        const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
-                        const int r_bins[3] = {2048, 2048, 1024};
-                        for (int p = 0; p < 3; ++p) {
-                            k_radix2k_hist_batch<<<g_rb, 256, 0, st>>>(
-                                pf_idx_scores, seq_end2, sub_pos0, r_shifts[p], r_masks[p], pf_radix2k_st);
-                            k_radix2k_pick_batch<<<sub_T, 256, 0, st>>>(
-                                r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
+                        static const bool no_pf_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
+                        if (!no_pf_gvr && seq_end2 <= 131072) {
+                            k_gvr_exact_topk_batch_cta<<<sub_T, 512, 0, st>>>(
+                                pf_idx_scores, seq_end2, sub_pos0, top_k, pf_sel_idx);
+                        } else {
+                            const int r_blks = std::min(16, (seq_end2 + 255) / 256);
+                            dim3 g_rb(r_blks, sub_T);
+                            k_radix2k_init_batch<<<sub_T, 256, 0, st>>>(pf_radix2k_st, top_k);
+                            const int r_shifts[3] = {21, 10, 0};
+                            const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+                            const int r_bins[3] = {2048, 2048, 1024};
+                            for (int p = 0; p < 3; ++p) {
+                                k_radix2k_hist_batch<<<g_rb, 256, 0, st>>>(
+                                    pf_idx_scores, seq_end2, sub_pos0, r_shifts[p], r_masks[p], pf_radix2k_st);
+                                k_radix2k_pick_batch<<<sub_T, 256, 0, st>>>(
+                                    r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
+                            }
+                            k_radix2k_emit_gt_batch<<<g_rb, 256, 0, st>>>(
+                                pf_idx_scores, seq_end2, sub_pos0, top_k, pf_radix2k_st, pf_sel_idx);
+                            k_radix2k_emit_eq_batch<<<g_rb, 256, 0, st>>>(
+                                pf_idx_scores, seq_end2, sub_pos0, top_k, pf_radix2k_st, pf_sel_idx);
                         }
-                        k_radix2k_emit_gt_batch<<<g_rb, 256, 0, st>>>(
-                            pf_idx_scores, seq_end2, sub_pos0, top_k, pf_radix2k_st, pf_sel_idx);
-                        k_radix2k_emit_eq_batch<<<g_rb, 256, 0, st>>>(
-                            pf_idx_scores, seq_end2, sub_pos0, top_k, pf_radix2k_st, pf_sel_idx);
                         pf_prof.end(4);
 
                         // Phase 20: 1-Launch Fused Flash-MLA-Sparse WMMA

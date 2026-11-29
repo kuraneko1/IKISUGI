@@ -314,3 +314,13 @@
   - **10K `--kv-q8` Decode B=1**: **`155.08 tok/s` (`412.7 ms`)** (`+36.29 tok/s (+30.5%)` vs Baseline `118.79 tok/s`)
   - **Prefill 10K (FP16 KV)**: **`2,223.6 ms` (`4,605.2 tok/s`)** (broke 4,600 tok/s!)
   - **Prefill 10K (`--kv-q8`)**: **`2,312.5 ms` (`4,428.2 tok/s`)** (`-216.9 ms` vs Baseline `2,529.4 ms`)
+
+## Phase 50 (2026-11-30) — Prefill 1-Launch SMEM Exact Top-K (-3,328 launches) + 1-Shot Dense KV Dequant + Fused Conv1D+L2Norm (4,516 tok/s Q8 / 4,684 tok/s FP16 PF!)
+- **Phase 50c (Lossless)**: Added `k_gvr_exact_topk_batch_cta<<<sub_T, 512>>>` replacing 9 global-memory radix launches per `sub_T` with 1 launch (`-3,328` launches in 10K Prefill, zero global atomics, saturates all 80 SMs).
+- **Phase 50d (Lossless)**: Moved dense KV `k_dequant_kv_q8_to_f16` to run once per MLA layer instead of 32× per `sub_T` loop (`256 → 8` calls).
+- **Phase 50e (Lossless)**: Added `k_ssm_conv1d_silu_qk_l2norm_batch_f32` fusing Prefill Conv1D + SiLU + Q/K L2-Norm with 128-bit `float4` coalesced `w_conv` loads (eliminated `k_gdn_qk_l2norm_batch_f32` 12.4 ms).
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **Prefill 10K (`--kv-q8`)**: `2,312.5 → 2,267.6 ms` (**`4,515.8 tok/s`**, **`-44.9 ms`**, **`-261.8 ms (+11.5%)`** vs Baseline `2,529.4 ms`)
+  - **Prefill 10K (FP16 KV)**: `2,222.8 → 2,186.1 ms` (**`4,684.2 tok/s`**, **`-36.7 ms`** — 316 tok/s from 5,000 tok/s!)
+  - **10K Decode B=1 (FP16 KV / `--kv-q8`)**: **`155.56 tok/s` (`411.4 ms`)** / **`155.27 tok/s` (`412.2 ms`)**
+  - **Short 16-tok Decode B=1**: **`171.5+ tok/s`**

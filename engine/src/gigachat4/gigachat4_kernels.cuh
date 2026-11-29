@@ -5176,75 +5176,45 @@ __global__ void k_moe_sigmoid_topk_warp_f32(const float* __restrict__ logits,
                                             const float* __restrict__ bias,
                                             int32_t* __restrict__ out_ids,
                                             float* __restrict__ out_w,
-                                            int n_expert,
-                                            int top_k,
-                                            float scale) {
-    const int lane = threadIdx.x; // 0..31
-    float sig[6], sc[6];
-    int id[6];
+                                            int n_expert, int top_k, float scale) {
+    __shared__ float s_sc[256], s_sig[256];
+    const int lane = threadIdx.x;
     #pragma unroll
     for (int j = 0; j < 6; ++j) {
-        int e = lane + j * 32;
-        id[j] = e;
+        const int e = lane + j * 32;
         if (e < n_expert) {
-            float s = 1.0f / (1.0f + __expf(-logits[e]));
-            sig[j] = s;
-            sc[j]  = s + (bias ? bias[e] : 0.0f);
-        } else {
-            sig[j] = 0.0f;
-            sc[j]  = -1e30f;
-        }
+            const float s = 1.0f / (1.0f + __expf(-__ldg(logits + e)));
+            s_sig[e] = s; s_sc[e] = s + (bias ? __ldg(bias + e) : 0.0f);
+        } else { s_sig[e] = 0.0f; s_sc[e] = -1e30f; }
     }
-
-    float w_sum = 0.0f;
-    float sel_w[8];
-    int32_t sel_id[8];
-
+    __syncwarp();
+    int32_t sel_id[8]; float sel_w[8]; float w_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
-        // Local best among 6 elements in registers
-        float best_sc = -1e30f;
-        float best_sig = 0.0f;
-        int best_id = -1;
-        int best_j = -1;
+        float best_sc = -1e30f; int best_id = 999999;
         #pragma unroll
         for (int j = 0; j < 6; ++j) {
-            if (sc[j] > best_sc) {
-                best_sc = sc[j];
-                best_sig = sig[j];
-                best_id = id[j];
-                best_j = j;
-            }
+            const int e = lane + j * 32;
+            const float sc = s_sc[e];
+            if (sc > best_sc) { best_sc = sc; best_id = e; }
         }
-        // Warp-wide argmax across 32 lanes
-        float g_sc = best_sc;
-        int g_id = best_id;
-        float g_sig = best_sig;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float o_sc = __shfl_xor_sync(0xffffffffu, g_sc, off);
-            int   o_id = __shfl_xor_sync(0xffffffffu, g_id, off);
-            float o_sig = __shfl_xor_sync(0xffffffffu, g_sig, off);
-            if (o_sc > g_sc || (o_sc == g_sc && o_id < g_id)) {
-                g_sc = o_sc; g_id = o_id; g_sig = o_sig;
-            }
+            const float o_sc = __shfl_down_sync(0xffffffffu, best_sc, off);
+            const int   o_id = __shfl_down_sync(0xffffffffu, best_id, off);
+            if (o_sc > best_sc || (o_sc == best_sc && o_id < best_id)) { best_sc = o_sc; best_id = o_id; }
         }
-        if (best_id == g_id && best_j >= 0) sc[best_j] = -1e30f;
+        const int win = __shfl_sync(0xffffffffu, best_id, 0);
         if (lane == 0) {
-            sel_id[k] = (g_id >= 0 && g_id < n_expert) ? g_id : 0;
-            sel_w[k] = g_sig;
-            w_sum += g_sig;
+            const int w_id = (win >= 0 && win < n_expert) ? win : 0;
+            sel_id[k] = w_id; sel_w[k] = s_sig[w_id]; w_sum += s_sig[w_id]; s_sc[w_id] = -1e30f;
         }
+        __syncwarp();
     }
-
     if (lane == 0) {
         const float inv = (w_sum > 1e-12f) ? (scale / w_sum) : 0.0f;
-        for (int k = 0; k < top_k; ++k) {
-            out_ids[k] = sel_id[k];
-            out_w[k] = sel_w[k] * inv;
-        }
+        for (int k = 0; k < top_k; ++k) { out_ids[k] = sel_id[k]; out_w[k] = sel_w[k] * inv; }
     }
 }
-
 
 // ==================== Phase 16: Fused GDN Decode + Fast Verify Kernels ====================
 
@@ -5820,6 +5790,9 @@ k_gemv_q6k_q81_u2_f32(const uint8_t* __restrict__ W,
     if (lane == 0) out[row] = val;
 }
 
+// Phase 43a: Lossless Multi-Output 128-bit uint4 Q4_K GEMV sharing one Q8_1 input in SMEM!
+// Fuses 2-way (GDN qkv+gate, -24 launches/tok) and 5-way (MLA gate+q_a+kv_a+idx_k+idx_proj, -32 launches/tok)!
+// Phase 44b: Fast 16-bit ldg_u2_align2 SMEM Q6_K GEMV (8 warps = 8 rows/CTA, 8x fewer Q8_1 reads!)
 struct MultiQ4kDesc {
     int            n_mats;
     const uint8_t* w[5];
@@ -8905,6 +8878,109 @@ k_gvr_exact_topk_single_cta(const float* __restrict__ scores,
             }
         }
     }
+}
+
+__global__ void __launch_bounds__(512, 1)
+k_gvr_exact_topk_batch_cta(const float* __restrict__ scores, int seq_stride, int sub_pos0, int k, int32_t* __restrict__ sel_idx) {
+    const int t = blockIdx.x, seq_len = sub_pos0 + t + 1, tid = threadIdx.x;
+    const float* sc_t = scores + (size_t) t * seq_stride;
+    int32_t* out_t = sel_idx + (size_t) t * k;
+    if (seq_len <= k) { for (int i = tid; i < seq_len; i += 512) out_t[i] = i; return; }
+    __shared__ uint32_t s_hist[2048], s_wsum[16], s_prefix, s_mask, s_out_cnt;
+    __shared__ int s_rem;
+    if (tid == 0) { s_prefix = 0u; s_mask = 0u; s_rem = k; s_out_cnt = 0u; }
+    __syncthreads();
+    const int shifts[3] = {21, 10, 0}; const uint32_t bmasks[3] = {0x7FFu, 0x7FFu, 0x3FFu}; const int nbins_arr[3] = {2048, 2048, 1024};
+    for (int p = 0; p < 3; ++p) {
+        const int shift = shifts[p], nb = nbins_arr[p];
+        const uint32_t bm = bmasks[p], pref = s_prefix, mask = s_mask;
+        for (int b = tid; b < nb; b += 512) s_hist[b] = 0u;
+        __syncthreads();
+        for (int i = tid; i < seq_len; i += 512) {
+            const uint32_t ord = f32_to_ord(__ldg(sc_t + i));
+            if ((ord & mask) == pref) atomicAdd(&s_hist[(ord >> shift) & bm], 1u);
+        }
+        __syncthreads();
+        const int per_t = nb / 512, base_rev = tid * per_t;
+        uint32_t local_sum = 0u, c_arr[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) if (j < per_t) { c_arr[j] = s_hist[(nb - 1) - (base_rev + j)]; local_sum += c_arr[j]; }
+        const int warp = tid >> 5, lane = tid & 31;
+        uint32_t wv = local_sum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) { uint32_t n = __shfl_up_sync(0xffffffffu, wv, off); if (lane >= off) wv += n; }
+        if (lane == 31) s_wsum[warp] = wv;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t gv = (lane < 16) ? s_wsum[lane] : 0u;
+            #pragma unroll
+            for (int off = 1; off < 16; off <<= 1) { uint32_t n = __shfl_up_sync(0xffffffffu, gv, off); if (lane >= off) gv += n; }
+            if (lane < 16) s_wsum[lane] = gv;
+        }
+        __syncthreads();
+        const uint32_t t_end = ((warp > 0) ? s_wsum[warp - 1] : 0u) + wv, t_beg = t_end - local_sum, rem = (uint32_t) s_rem;
+        if ((tid == 0 || t_beg < rem) && rem <= t_end) {
+            uint32_t run = t_beg;
+            for (int j = 0; j < per_t; ++j) {
+                const uint32_t prev = run; run += c_arr[j];
+                if ((tid == 0 && j == 0 ? true : prev < rem) && rem <= run) {
+                    s_prefix = pref | ((uint32_t)((nb - 1) - (base_rev + j)) << shift);
+                    s_mask = mask | (bm << shift); s_rem = (int)(rem - prev); break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t thresh = s_prefix;
+    for (int i = tid; i < seq_len; i += 512)
+        if (f32_to_ord(__ldg(sc_t + i)) > thresh) { uint32_t pos = atomicAdd(&s_out_cnt, 1u); if ((int)pos < k) out_t[pos] = i; }
+    __syncthreads();
+    if ((int)s_out_cnt < k)
+        for (int i = tid; i < seq_len; i += 512)
+            if (f32_to_ord(__ldg(sc_t + i)) == thresh) { uint32_t pos = atomicAdd(&s_out_cnt, 1u); if ((int)pos < k) out_t[pos] = i; }
+}
+
+// Phase 50e: Prefill Fused Conv1D + SiLU + Q/K L2-Norm (replaces k_ssm_conv1d_silu_batch_par_f32 + k_gdn_qk_l2norm_batch_f32!)
+// Grid: (conv_channels / 128, T), Block: 128 threads (1 CTA per head of 128 dims, float4 coalesced w_conv!)
+__global__ void k_ssm_conv1d_silu_qk_l2norm_batch_f32(const float* __restrict__ conv_state, // [3, conv_ch]
+                                                      const float* __restrict__ qkv,        // [T, conv_ch]
+                                                      const float* __restrict__ w_conv,     // [conv_ch, 4]
+                                                      float* __restrict__ conv_out,         // [T, conv_ch]
+                                                      int conv_channels,
+                                                      int n_qk_heads,
+                                                      float eps) {
+    const int h   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x; // 0..127
+    const int c   = h * 128 + tid;
+    if (c >= conv_channels) return;
+
+    auto get_s = [&](int dt) -> float {
+        const int idx = t + dt; // dt in {-3, -2, -1, 0}
+        if (idx < 0) return __ldg(conv_state + (size_t) (idx + 3) * conv_channels + c);
+        return __ldg(qkv + (size_t) idx * conv_channels + c);
+    };
+    const float4 wc = __ldg(&reinterpret_cast<const float4*>(w_conv)[c]);
+    const float acc = get_s(-3) * wc.x + get_s(-2) * wc.y + get_s(-1) * wc.z + get_s(0) * wc.w;
+    float v = acc / (1.0f + __expf(-acc));
+
+    if (h < n_qk_heads) {
+        float sum = v * v;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        __shared__ float smem[4];
+        if ((tid & 31) == 0) smem[tid >> 5] = sum;
+        __syncthreads();
+        if (tid < 32) {
+            float s = (tid < 4) ? smem[tid] : 0.0f;
+            s += __shfl_down_sync(0xffffffffu, s, 2);
+            s += __shfl_down_sync(0xffffffffu, s, 1);
+            if (tid == 0) smem[0] = rsqrtf(fmaxf(s, eps * eps));
+        }
+        __syncthreads();
+        v *= smem[0];
+    }
+    conv_out[(size_t) t * conv_channels + c] = v;
 }
 
 }  // namespace strata::gigachat4
