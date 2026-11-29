@@ -2147,7 +2147,7 @@ struct Runtime {
 
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf, true, nullptr, 1.0f, L.is_recr);
+            gated_rmsnorm(x, L.attn_norm, norm_buf, true, nullptr, 1.0f, true);
 
             if (L.is_recr) {
                 prof.begin();
@@ -2220,7 +2220,7 @@ struct Runtime {
                     (int) hp.n_embd, (int) hp.n_ff_exp, L.gate_exp_bytes,
                     hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp);
                 k_quantize_q8_1_batch_f32<<<((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32), 32, 0, st>>>(moe_act, reinterpret_cast<Q81BlockDev*>(moe_act_q8_1), ((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32));
-                dim3 g_dn(((int) hp.n_embd + 1) / 2);
+                dim3 g_dn(((int) hp.n_embd + 3) / 4);
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {
@@ -2392,7 +2392,7 @@ struct Runtime {
 
         for (int il = 0; il < hp.n_layer; ++il) {
             const auto& L = m->layers[il];
-            gated_rmsnorm(x, L.attn_norm, norm_buf, false, nullptr, 1.0f, L.is_recr);
+            gated_rmsnorm(x, L.attn_norm, norm_buf, false, nullptr, 1.0f, true);
 
             if (L.is_recr) {
                 linear_q8_1(L.attn_qkv, norm_buf, qkv);
@@ -2448,7 +2448,7 @@ struct Runtime {
                     (int) hp.n_embd, (int) hp.n_ff_exp, L.gate_exp_bytes,
                     hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp);
                 k_quantize_q8_1_batch_f32<<<((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32), 32, 0, st>>>(moe_act, reinterpret_cast<Q81BlockDev*>(moe_act_q8_1), ((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32));
-                dim3 g_dn(((int) hp.n_embd + 1) / 2);
+                dim3 g_dn(((int) hp.n_embd + 3) / 4);
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
                 if (et == 12 && st_t == 12) {

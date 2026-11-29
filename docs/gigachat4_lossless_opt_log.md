@@ -204,3 +204,14 @@
   - `native_quantize_q8_1_kernel`: **`114.0 → 57.0 calls/tok`** (**-57 launches/tok**, total Decode launches **`1,041 → 984 / tok`**).
   - **Decode 10K (`B=1`, MTP=OFF, CUDA-Graph)**: **`118.79 → 127.15 tok/s`** (**`8.076 → 7.303 ms/tok` GPU, +10.6% GPU / +7.0% wall-time vs Phase 32 baseline**); Short `B=1` `139.48 → 144.94 tok/s`.
   - **Parity**: Short 16-tok FP16 & Q8_0 **16/16 exact match**.
+
+## Phase 36 — Q6_K 16-bit __ldg + 4-Row/CTA MoE Down Combine (B=1 & Verify)
+- **Date**: 2026-11-30 | **GPU**: Tesla V100-PCIE-32GB (`sm_70`, CUDA 12.9)
+- **Changes**:
+  1. **`ldg_u2_align2` (16-bit `__ldg` for Q6_K)**: Replaced 8-byte `memcpy` (which expanded to 1-byte `LDG.E.U8` loads) with 16-bit `__ldg(uint16_t*)` in `dot_q6k_q81_warp`, `k_gemv_q6k_q81_vec_f32`, and `k_moe_down_dedup_scatter_b4` (halves global load instructions for Q6_K across both `B=1` Decode and `B=2..8` Verify).
+  2. **4-Row/CTA `k_moe_down_combine_9exp_f32`**: Upgraded from 2 rows/CTA (2 warps/row + `s_half` sync) to 4 rows/CTA (1 warp/row, `grid = (n_embd + 3)/4`, zero final `__syncthreads()`, 2× less `act_q8_1` SMEM traffic).
+  3. **Negative-result roofline tests (reverted via telemetry)**: Verified that on-the-fly `k_dense_prefill_hmma<12|14>` at `T=5120` (40 M-tiles) is slower than dequant-once + cuBLAS (`2,679.7 vs 2,439.1 ms`), and `k_gemv_q4k_q81_vec_f32<1>` is slightly slower than `native_q4_k_mmvq_kernel` on `B=1`; reverted both cleanly.
+- **Verified Before/After (Reproducible `--bench-ctx 10240 --max-new 65 --kv-q8 --no-mtp`, MTP=OFF, temp=0)**:
+  - `k_moe_down_combine_9exp_f32<Q6_K>`: **`39.05 ms (0.610 ms/tok, 40.7 μs)` → `27.29 ms (0.426 ms/tok, 28.4 μs)`** (**1.43× faster, `-0.184 ms/tok`**).
+  - **Decode 10K (`B=1`, CUDA-Graph, MTP=OFF)**: **`127.15 → 129.80 tok/s`** (**`7.303 → 7.142 ms/tok` GPU**; **+9.3% wall-time / +13.1% GPU vs Phase 32 baseline `118.79 tok/s`**).
+  - **Parity**: Short 16-tok FP16 & Q8_0 **16/16 exact match**.

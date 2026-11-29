@@ -1112,6 +1112,13 @@ __device__ __forceinline__ float dot_q4k_q81_warp(const uint8_t* __restrict__ ro
 }
 
 // Q6_K x Q8_1 warp dot product using __dp4a (32 lanes = 8 sub-blocks x 4 threads/sub-block)
+__device__ __forceinline__ uint2 ldg_u2_align2(const uint8_t* __restrict__ p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    const uint32_t w0 = (uint32_t) __ldg(p16 + 0) | ((uint32_t) __ldg(p16 + 1) << 16);
+    const uint32_t w1 = (uint32_t) __ldg(p16 + 2) | ((uint32_t) __ldg(p16 + 3) << 16);
+    return make_uint2(w0, w1);
+}
+
 __device__ __forceinline__ float dot_q6k_q81_warp(const uint8_t* __restrict__ row_ptr,
                                                   const Q81BlockDev* __restrict__ x_q8,
                                                   int n_blocks,
@@ -1132,9 +1139,8 @@ __device__ __forceinline__ float dot_q6k_q81_warp(const uint8_t* __restrict__ ro
 
         const uint8_t* qlp = blk + 64 * n + ((qu & 1) ? 32 : 0) + 8 * t;
         const uint8_t* qhp = blk + 128 + 32 * n + 8 * t;
-        uint2 qlr, qhr;
-        memcpy(&qlr, qlp, 8);
-        memcpy(&qhr, qhp, 8);
+        const uint2 qlr = ldg_u2_align2(qlp);
+        const uint2 qhr = ldg_u2_align2(qhp);
 
         const int32_t v0 = (int32_t) (((qlr.x >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.x >> qh_shift) & 0x03030303u) << 4));
         const int32_t v1 = (int32_t) (((qlr.y >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.y >> qh_shift) & 0x03030303u) << 4));
@@ -3464,9 +3470,8 @@ __global__ void k_gemv_q6k_q81_vec_f32(const uint8_t* __restrict__ W,
 
         const uint8_t* qlp = blk + 64 * n + ((qu & 1) ? 32 : 0) + 8 * t;
         const uint8_t* qhp = blk + 128 + 32 * n + 8 * t;
-        uint2 qlr, qhr;
-        memcpy(&qlr, qlp, 8);
-        memcpy(&qhr, qhp, 8);
+        const uint2 qlr = ldg_u2_align2(qlp);
+        const uint2 qhr = ldg_u2_align2(qhp);
 
         const int32_t v0 = (int32_t) (((qlr.x >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.x >> qh_shift) & 0x03030303u) << 4));
         const int32_t v1 = (int32_t) (((qlr.y >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.y >> qh_shift) & 0x03030303u) << 4));
@@ -5146,6 +5151,7 @@ k_moe_down_combine_9exp_q4k_u4_f32(const uint8_t* __restrict__ down_exps,
 // 2. Fused Down+Combine for 8 Routed Experts + 1 Shared Expert (k=8, weight=1.0) in ONE launch!
 // 2 warps per row: warp h_id=0 does k=0..3, warp h_id=1 does k=4..7 + k=8 (shared)!
 // Grid: ((n_embd + 1) / 2), Block: 128
+// Phase 36: 4 rows/CTA (1 warp/row, 2x less act_q8_1 SMEM loads, zero final __syncthreads()!) + 16-bit __ldg Q6_K!
 template <int EXP_TYPE, int SH_TYPE>
 __global__ void __launch_bounds__(128, 4)
 k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
@@ -5157,10 +5163,9 @@ k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
                             int n_ff_exp,
                             int n_embd,
                             size_t exp_bytes) {
-    __shared__ uint32_t s_aq_u32[9 * 24 * 9]; // 9 * 24 * 36B = 7776 bytes
+    __shared__ uint32_t s_aq_u32[9 * 24 * 9];
     __shared__ int32_t s_ids[8];
     __shared__ float s_w[8];
-    __shared__ float s_half[2];
     const int n_u32 = 9 * (n_ff_exp / 32) * 9;
     const uint32_t* aq_u32 = reinterpret_cast<const uint32_t*>(act_q8_1);
     for (int i = threadIdx.x; i < n_u32; i += 128) s_aq_u32[i] = aq_u32[i];
@@ -5170,11 +5175,9 @@ k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
     }
     __syncthreads();
 
-    const int warp  = threadIdx.x >> 5;
-    const int lane  = threadIdx.x & 31;
-    const int r_loc = warp >> 1; // 0 or 1
-    const int h_id  = warp & 1;  // 0 => k=0..3, 1 => k=4..7 + shared(8)
-    const int row   = blockIdx.x * 2 + r_loc;
+    const int warp = threadIdx.x >> 5; // 0..3 -> 4 rows/CTA!
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + warp;
     if (row >= n_embd) return;
 
     const int n_blocks = n_ff_exp / 256;
@@ -5184,26 +5187,20 @@ k_moe_down_combine_9exp_f32(const uint8_t* __restrict__ down_exps,
     const Q81BlockDev* saq = reinterpret_cast<const Q81BlockDev*>(s_aq_u32);
 
     float sum = 0.0f;
-    const int k0 = h_id * 4;
-    for (int k = k0; k < k0 + 4; ++k) {
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
         const uint8_t* rp = down_exps + (size_t) s_ids[k] * exp_bytes + (size_t) row * n_blocks * exp_blk_b;
         const float val = (EXP_TYPE == 12)
             ? dot_q4k_q81_warp(rp, saq + k * act_stride, n_blocks, lane)
             : dot_q6k_q81_warp(rp, saq + k * act_stride, n_blocks, lane);
         sum += s_w[k] * val;
     }
-    if (h_id == 1) {
-        const uint8_t* sp = down_shexp + (size_t) row * n_blocks * sh_blk_b;
-        const float sval = (SH_TYPE == 12)
-            ? dot_q4k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane)
-            : dot_q6k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane);
-        sum += sval;
-        if (lane == 0) s_half[r_loc] = sum;
-    }
-    __syncthreads();
-    if (lane == 0 && h_id == 0) {
-        out[row] = sum + s_half[r_loc];
-    }
+    const uint8_t* sp = down_shexp + (size_t) row * n_blocks * sh_blk_b;
+    const float sval = (SH_TYPE == 12)
+        ? dot_q4k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane)
+        : dot_q6k_q81_warp(sp, saq + 8 * act_stride, n_blocks, lane);
+    sum += sval;
+    if (lane == 0) out[row] = sum;
 }
 
 // 3. 2-Tile (128-key) Decode Flash-Indexer WMMA: loads Q[64,128] ONCE per 128 keys!
@@ -6134,9 +6131,8 @@ __global__ void k_moe_down_dedup_scatter_b4(const uint8_t* __restrict__ down_exp
             const float d = h2f_u8(blk + 208);
             const int8_t sc = reinterpret_cast<const int8_t*>(blk + 192)[8 * n + sc_idx];
             const float d_sc = d * (float) sc;
-            uint2 qlr, qhr;
-            memcpy(&qlr, blk + 64 * n + ((qu & 1) ? 32 : 0) + 8 * t, 8);
-            memcpy(&qhr, blk + 128 + 32 * n + 8 * t, 8);
+            const uint2 qlr = ldg_u2_align2(blk + 64 * n + ((qu & 1) ? 32 : 0) + 8 * t);
+            const uint2 qhr = ldg_u2_align2(blk + 128 + 32 * n + 8 * t);
             const int32_t v0 = (int32_t) (((qlr.x >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.x >> qh_shift) & 0x03030303u) << 4));
             const int32_t v1 = (int32_t) (((qlr.y >> ql_shift) & 0x0F0F0F0Fu) | (((qhr.y >> qh_shift) & 0x03030303u) << 4));
             #pragma unroll
