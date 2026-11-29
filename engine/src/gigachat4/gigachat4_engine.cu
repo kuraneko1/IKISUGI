@@ -691,6 +691,8 @@ struct Runtime {
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_flash_mla_sparse_wmma_q8,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+        CK(cudaFuncSetAttribute(k_mla_decode_splitk_wmma_q8,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_flash_indexer_wmma_f16,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
         CK(cudaFuncSetAttribute(k_gdn_chunk64_wy_prep,
@@ -1165,16 +1167,23 @@ struct Runtime {
         {
             const int split_k = (n_sel >= 256) ? (kv_q ? 64 : 32) : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
-            if (kv_q) {
+            if (kv_q && n_sel >= 256) {
+                k_mla_decode_splitk_wmma_q8<<<split_k, 256, 87040, st>>>(
+                    Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+                k_mla_decode_merge_wmma_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                    mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
+            } else if (kv_q) {
                 dim3 g_sk8((int) hp.n_head / 8, split_k);
                 k_mla_sparse_attn_splitk_4h_q8<<<g_sk8, 256, 0, st>>>(
                     Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+                k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                    mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
             } else {
                 k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
                     Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+                k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                    mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
             }
-            k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
-                mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
         }
         if (track_prof) prof.end(P_MLA_SPARSE_ATTN);
 
@@ -2490,18 +2499,26 @@ struct Runtime {
 
         const int split_k = use_sparse ? (kv_q ? 64 : 32) : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
-        if (kv_q) {
+        if (kv_q && use_sparse) {
+            k_mla_decode_splitk_wmma_q8<<<split_k, 256, 87040, st>>>(
+                Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l,
+                (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+            k_mla_decode_merge_wmma_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
+        } else if (kv_q) {
             dim3 g_sk8((int) hp.n_head / 8, split_k);
             k_mla_sparse_attn_splitk_4h_q8<<<g_sk8, 256, 0, st>>>(
                 Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l,
                 (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+            k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
         } else {
             k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
                 Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l,
                 (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+            k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
         }
-        k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
-            mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
 
         dim3 g_vb((int) hp.head_v_mla / 32, (int) hp.n_head);
         k_mla_vb_gate_q4_k_q8_1_f32<<<g_vb, 256, 0, st>>>(

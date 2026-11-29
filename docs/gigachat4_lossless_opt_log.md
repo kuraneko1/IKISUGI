@@ -298,3 +298,10 @@
   - **Prefill 10K (FP16 KV)**: `2,275.0 → 2,231.8 ms` (**`4,588.3 tok/s`**, **`-43.2 ms`**)
   - **10K Decode B=1 (`--kv-q8` / FP16)**: `148.91 tok/s (429.8 ms)` / `141.68 tok/s (451.7 ms)`
   - **Short `p2` / 16-tok Decode B=1**: `168.55 tok/s` / `171.48 tok/s`
+
+## Phase 46 (2026-11-30) — V100 FP16 Tensor-Core (WMMA 16×16×16) Split-K=64 Decode Flash-MLA Q8_0 (154.9 tok/s @10K!)
+- **Phase 46a (Lossless, Tensor-Core Decode Flash-MLA)**: Added `k_mla_decode_splitk_wmma_q8` (`<<<64, 256>>>`, 87,040 B SMEM): at `top_k = 2048` and `split_k = 64`, each of 64 CTAs on 80 SMs processes **exactly ONE 32-key tile** using V100 FP16 Tensor Cores (`wmma::mma_sync`, FP32 accumulator, zero online-softmax rescaling loop!) and writes `part_out[split_k, 32, 512]` directly via coalesced `wmma::store_matrix_sync`.
+- **Phase 46b (Lossless, Parallel Merge)**: Added `k_mla_decode_merge_wmma_f32` with 2-warp parallel `m_global`/`l_total` reduction and `float2` coalesced reads.
+- **Measured Results (100% GPU, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `148.91 → 154.91 tok/s` (`429.8 → 413.2 ms`, **`-16.6 ms` / `+6.00 tok/s`** in one shot; **`+36.12 tok/s (+30.4%)`** vs Baseline `118.79 tok/s`!)
+  - **Prefill 10K (`--kv-q8`)**: `2,320.7 ms (4,412.5 tok/s)` maintained
