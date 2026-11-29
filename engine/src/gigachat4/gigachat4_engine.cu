@@ -2478,20 +2478,13 @@ struct Runtime {
             CK(cudaEventRecord(ev_idx_start, st));
             CK(cudaStreamWaitEvent(st_idx, ev_idx_start, 0));
 
-            // Run entire Indexer + non-coop Exact Top-K concurrently on st_idx (zero deadlock with coop kv_a_norm on st!)
-            k_rmsnorm_f32<<<1, 128, 0, st_idx>>>(idx_k, L.idx_k_norm, idx_k, (int) hp.idx_head_dim, 1e-6f);
-            k_rope_yarn_dpos_f32<<<1, 32, 0, st_idx>>>(
-                idx_k, 1, (int) hp.idx_head_dim, d_rot, d_pos, 1,
-                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-            k_store_idx_k_dpos_f16<<<1, 128, 0, st_idx>>>(idx_k, idx_cache, d_pos, (int) hp.idx_head_dim);
-
-            k_rope_yarn_dpos_f32<<<(int) hp.idx_n_head, 32, 0, st_idx>>>(
-                idx_q, (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos, 1,
-                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-            k_f32_to_f16<<<((int) (hp.idx_n_head * hp.idx_head_dim) + 255) / 256, 256, 0, st_idx>>>(
-                idx_q, idx_q_f16, (int) (hp.idx_n_head * hp.idx_head_dim));
+            // Phase 56b: 6-in-1 Fused Indexer Prep on st_idx (-40 launches/tok!)
             const float iw_scale = 1.0f / std::sqrt((float) (hp.idx_head_dim * hp.idx_n_head));
-            k_scale_inplace_f32<<<1, 64, 0, st_idx>>>(idx_w, (int) hp.idx_n_head, iw_scale);
+            k_mla_idx_prep_dpos_f16<<<(int) hp.idx_n_head + 1, 128, 0, st_idx>>>(
+                idx_k, L.idx_k_norm, idx_cache, idx_q, idx_q_f16, idx_w,
+                (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos,
+                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1,
+                iw_scale, 1);
 
             if (seq_cap > 32768) {
                 k_flash_indexer_wmma_dpos_128k_f16<8><<<(seq_cap + 511) / 512, 128, 0, st_idx>>>(
@@ -2526,14 +2519,10 @@ struct Runtime {
             d_sel = sel_idx;
         }
 
-        // Main stream st: Q split, RoPE, kv_a_norm, store_kv, k_b absorb (all overlapping with st_idx!)
-        k_split_q_mla_f32<<<(int) hp.n_head, 256, 0, st>>>(q_all, q_nope, q_pe, (int) hp.n_head, d_nope, d_rot);
-
-        k_rope_yarn_dpos_f32<<<(int) hp.n_head, 32, 0, st>>>(
-            q_pe, (int) hp.n_head, d_rot, d_rot, d_pos, 0,
-            hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-        k_rope_yarn_dpos_f32<<<1, 32, 0, st>>>(
-            kv_raw + hp.n_lora_kv, 1, d_rot, d_rot, d_pos, 0,
+        // Phase 56b: 3-in-1 Fused Split Q + RoPE(q_pe) + RoPE(k_pe) on st (-16 launches/tok!)
+        k_mla_split_q_rope_qk_dpos_f32<<<(int) hp.n_head + 1, 128, 0, st>>>(
+            q_all, q_nope, q_pe, kv_raw + hp.n_lora_kv,
+            (int) hp.n_head, d_nope, d_rot, d_pos,
             hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
         gated_rmsnorm(kv_raw, L.kv_a_norm, kv_cmpr, false, nullptr, alpha_kv);
@@ -2552,11 +2541,11 @@ struct Runtime {
         if (use_sparse) {
             CK(cudaStreamWaitEvent(st, ev_idx_done[0], 0));
         } else {
-            k_rmsnorm_f32<<<1, 128, 0, st>>>(idx_k, L.idx_k_norm, idx_k, (int) hp.idx_head_dim, 1e-6f);
-            k_rope_yarn_dpos_f32<<<1, 32, 0, st>>>(
-                idx_k, 1, (int) hp.idx_head_dim, d_rot, d_pos, 1,
-                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-            k_store_idx_k_dpos_f16<<<1, 128, 0, st>>>(idx_k, idx_cache, d_pos, (int) hp.idx_head_dim);
+            k_mla_idx_prep_dpos_f16<<<1, 128, 0, st>>>(
+                idx_k, L.idx_k_norm, idx_cache, nullptr, nullptr, nullptr,
+                (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos,
+                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1,
+                1.0f, 0);
         }
 
         const int split_k = use_sparse ? 64 : 4;

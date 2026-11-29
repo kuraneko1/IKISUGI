@@ -3307,6 +3307,148 @@ __global__ void k_store_kv_dpos_f16(const float* __restrict__ kv_cmpr,
     kv_cache[(size_t) pos * dk + i] = __float2half_rn(v);
 }
 
+
+// Phase 56b: 6-in-1 Fused MLA Indexer Prep (idx_k rmsnorm+rope+store_f16 + idx_q rope+f16 + idx_w scale)
+// Grid: (use_sparse ? n_idx_heads + 1 : 1), Block: 128 -> eliminates 40 launches/tok on st_idx!
+__global__ void k_mla_idx_prep_dpos_f16(const float* __restrict__ idx_k,
+                                        const float* __restrict__ idx_k_norm,
+                                        __half* __restrict__ idx_cache,
+                                        const float* __restrict__ idx_q,
+                                        __half* __restrict__ idx_q_f16,
+                                        float* __restrict__ idx_w,
+                                        int n_idx_heads, int idx_dim, int n_rot,
+                                        const int32_t* __restrict__ d_pos,
+                                        float freq_base, float freq_scale,
+                                        float ext_factor, float attn_factor,
+                                        float corr0, float corr1,
+                                        float iw_scale, int do_q) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    const int pos = *d_pos;
+    const int half = n_rot >> 1;
+
+    auto yarn_cs = [&](int i, float& s, float& c) {
+        const float theta_extrap = (float) pos * powf(freq_base, -2.0f * (float) i / (float) n_rot);
+        const float theta_interp = freq_scale * theta_extrap;
+        float ramp = 0.0f;
+        if (ext_factor > 0.0f) {
+            const float y = ((float) i - corr0) / fmaxf(0.001f, corr1 - corr0);
+            ramp = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+        }
+        const float theta = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+        __sincosf(theta, &s, &c);
+        c *= attn_factor;
+        s *= attn_factor;
+    };
+
+    if (b == 0) {
+        // Block 0: idx_k RMSNorm(128) + YaRN RoPE(neox=1) + store_f16 (+ idx_w scale if do_q)
+        __shared__ float sk[128];
+        __shared__ float sred[4];
+        const float v = (tid < idx_dim) ? idx_k[tid] : 0.0f;
+        float ss = v * v;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+        if ((tid & 31) == 0) sred[tid >> 5] = ss;
+        __syncthreads();
+        if (tid < 32) {
+            float t = (tid < 4) ? sred[tid] : 0.0f;
+            t += __shfl_down_sync(0xffffffffu, t, 2);
+            t += __shfl_down_sync(0xffffffffu, t, 1);
+            if (tid == 0) sred[0] = rsqrtf(t / (float) idx_dim + 1e-6f);
+        }
+        __syncthreads();
+        if (tid < idx_dim) sk[tid] = v * sred[0] * __ldg(idx_k_norm + tid);
+        __syncthreads();
+
+        __half* dst = idx_cache + (size_t) pos * idx_dim;
+        if (tid < half) {
+            float s, c;
+            yarn_cs(tid, s, c);
+            const float x0 = sk[tid];
+            const float x1 = sk[tid + half];
+            dst[tid]        = __float2half_rn(x0 * c - x1 * s);
+            dst[tid + half] = __float2half_rn(x0 * s + x1 * c);
+        } else if (tid >= n_rot && tid < idx_dim) {
+            dst[tid] = __float2half_rn(sk[tid]);
+        }
+        if (do_q && tid < n_idx_heads) {
+            idx_w[tid] *= iw_scale;
+        }
+        return;
+    }
+
+    // Blocks 1..n_idx_heads: idx_q[h] YaRN RoPE(neox=1) + F32->F16
+    const int h = b - 1;
+    if (!do_q || h >= n_idx_heads) return;
+    const float* src = idx_q + (size_t) h * idx_dim;
+    __half* dst = idx_q_f16 + (size_t) h * idx_dim;
+    if (tid < half) {
+        float s, c;
+        yarn_cs(tid, s, c);
+        const float x0 = src[tid];
+        const float x1 = src[tid + half];
+        dst[tid]        = __float2half_rn(x0 * c - x1 * s);
+        dst[tid + half] = __float2half_rn(x0 * s + x1 * c);
+    } else if (tid >= n_rot && tid < idx_dim) {
+        dst[tid] = __float2half_rn(src[tid]);
+    }
+}
+
+// Phase 56b: 3-in-1 Fused MLA Split Q + YaRN RoPE(q_pe) + YaRN RoPE(k_pe) -> eliminates 16 launches/tok!
+// Grid: (n_head + 1), Block: 128
+__global__ void k_mla_split_q_rope_qk_dpos_f32(const float* __restrict__ q_all,
+                                               float* __restrict__ q_nope,
+                                               float* __restrict__ q_pe,
+                                               float* __restrict__ k_pe,
+                                               int n_head, int d_nope, int d_rot,
+                                               const int32_t* __restrict__ d_pos,
+                                               float freq_base, float freq_scale,
+                                               float ext_factor, float attn_factor,
+                                               float corr0, float corr1) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    const int pos = *d_pos;
+    const int half = d_rot >> 1;
+
+    auto yarn_cs = [&](int i, float& s, float& c) {
+        const float theta_extrap = (float) pos * powf(freq_base, -2.0f * (float) i / (float) d_rot);
+        const float theta_interp = freq_scale * theta_extrap;
+        float ramp = 0.0f;
+        if (ext_factor > 0.0f) {
+            const float y = ((float) i - corr0) / fmaxf(0.001f, corr1 - corr0);
+            ramp = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+        }
+        const float theta = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+        __sincosf(theta, &s, &c);
+        c *= attn_factor;
+        s *= attn_factor;
+    };
+
+    if (b < n_head) {
+        const float* src = q_all + (size_t) b * (d_nope + d_rot);
+        for (int i = tid; i < d_nope; i += 128) {
+            q_nope[(size_t) b * d_nope + i] = src[i];
+        }
+        if (tid < half) {
+            float s, c;
+            yarn_cs(tid, s, c);
+            const float x0 = src[d_nope + 2 * tid];
+            const float x1 = src[d_nope + 2 * tid + 1];
+            float* dst = q_pe + (size_t) b * d_rot;
+            dst[2 * tid]     = x0 * c - x1 * s;
+            dst[2 * tid + 1] = x0 * s + x1 * c;
+        }
+    } else if (b == n_head && tid < half) {
+        float s, c;
+        yarn_cs(tid, s, c);
+        const float x0 = k_pe[2 * tid];
+        const float x1 = k_pe[2 * tid + 1];
+        k_pe[2 * tid]     = x0 * c - x1 * s;
+        k_pe[2 * tid + 1] = x0 * s + x1 * c;
+    }
+}
+
 __global__ void k_store_idx_k_dpos_f16(const float* __restrict__ idx_k,
                                        __half* __restrict__ idx_cache,
                                        const int32_t* __restrict__ d_pos,
