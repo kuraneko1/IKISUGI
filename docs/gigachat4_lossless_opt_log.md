@@ -324,3 +324,17 @@
   - **Prefill 10K (FP16 KV)**: `2,222.8 → 2,186.1 ms` (**`4,684.2 tok/s`**, **`-36.7 ms`** — 316 tok/s from 5,000 tok/s!)
   - **10K Decode B=1 (FP16 KV / `--kv-q8`)**: **`155.56 tok/s` (`411.4 ms`)** / **`155.27 tok/s` (`412.2 ms`)**
   - **Short 16-tok Decode B=1**: **`171.5+ tok/s`**
+
+## Phase 51b–56b (2026-11-30) — 5,000+ tok/s Prefill Breakthrough (5,006 tok/s FP16) & 166.5 tok/s 10K Decode / 182.5 tok/s Short (411 launches/tok, 100% Lossless!)
+- **Phase 51b (Lossless)**: Added 2nd non-blocking CUDA stream `st_idx` inside CUDA Graph for MLA Decode (`run_mla_dsa_dpos`), overlapping non-cooperative Indexer + `k_gvr_exact_topk_single_cta` concurrently with `kv_a_norm + store_kv + k_b` on `st`, plus 2-way Q4_K `L.q_b + L.idx_q_b` fusion (`155.56 → 157.34 tok/s`).
+- **Phase 52a (Lossless)**: Added register-prefetch software pipelining to Prefill `k_flash_mla_sparse_wmma_f16` & `k_flash_mla_sparse_wmma_q8` (eliminated `sh_idx` sync + overlapped HBM2 KV gather with WMMA compute, `-38.8 ms` FP16 / `-20.3 ms` Q8 → `4,768.7 tok/s` FP16).
+- **Phase 52b (Lossless)**: Enabled Volta `sm_70` in `dequant_wide_on()` (`engine/src/kernels/cuda/dequant_bf16.cu`, bitwise identical 128-bit coalesced dequant: `109.7 → 24.1 ms`, `-83.5 ms`!) + `kh=1` register prefetch in `k_flash_indexer_wmma_f16` (`129.3 → 118.4 ms`) → `4,982.2 tok/s` FP16 PF / `4,753.5 tok/s` Q8 PF.
+- **Phase 53a (Lossless)**: Replaced `nvcuda::wmma` Score GEMM in `k_flash_mla_sparse_wmma_f16/q8` with direct PTX `hmma_m8n8k4_rc` + `LDS.128` → **broke 5,000 tok/s Prefill (`5,003.0–5,006.2 tok/s`, `2,045.5–2,046.8 ms`)!**
+- **Phase 55a (Lossless)**: Added zero-overfetch 16-thread `dot_q6k_q81_t16_noreduce` (loads every `ql`/`qh` byte once, 2.67× less L1 traffic) for `k_gemv_q6k_q81_u2_f32` (16 rows/CTA) and `k_moe_down_combine_9exp_f32` (8 rows/CTA, single final reduction) → `157.3 → 160.60 tok/s` (`+3.3 tok/s`).
+- **Phase 55c (Lossless)**: 4-way GDN Q4_K fusion `{attn_qkv, attn_gate, ssm_alpha, ssm_beta}` + inline `alpha/beta` computation inside `k_gdn_step_1tok_direct_f32` (eliminated all 24 `k_gdn_alpha_beta_q4k_fused_f32` launches, `-24 launches/tok`) → `160.6 → 164.80 tok/s` (`+4.2 tok/s`).
+- **Phase 56b (Lossless)**: 6-in-1 fused MLA Indexer prep `k_mla_idx_prep_dpos_f16` (`-40 launches/tok` on `st_idx`) + 3-in-1 fused `k_mla_split_q_rope_qk_dpos_f32` (`-16 launches/tok` on `st`) → **`411 launches/tok` (`-60.5%` vs Baseline `1,041`)**, **`166.53 tok/s` 10K Decode**, **`182.54 tok/s` Short 16-tok**!
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **Prefill 10K (FP16 KV, Default Lossless)**: **`2,045.5–2,047.0 ms` (`5,002.5–5,006.2 tok/s`)** (**5,000 tok/s GOAL ACHIEVED!**, `-139 ms` vs Phase 50)
+  - **Prefill 10K (`--kv-q8`)**: **`2,154.2 ms` (`4,753.5 tok/s`)** (`-375.2 ms (+17.4%)` vs Baseline `2,529.4 ms`)
+  - **10K Decode B=1 (`--kv-q8` / FP16 KV)**: **`166.53 tok/s` (`384.3 ms`)** / **`166.34 tok/s` (`384.7 ms`)** (`+47.74 tok/s (+40.2%)` vs Baseline `118.79 tok/s`!)
+  - **Short 16-tok Decode B=1 (FP16 KV)**: **`182.54 tok/s` (`82.2 ms`)** (`5-tok TTFT: 115.0 ms`)
