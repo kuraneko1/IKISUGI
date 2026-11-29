@@ -397,8 +397,12 @@ struct Runtime {
     std::vector<float*> conv_states;
     std::vector<float*> ssm_states;
 
-    // Trunk MLA + Indexer FP16 KV caches
+    // Trunk MLA (FP16 or Q8_0) + Indexer (always lossless FP16) KV caches
+    bool kv_q8 = false;
+    int pf_chunk_cap = PF_CHUNK;
     std::vector<__half*> kv_caches;
+    std::vector<int8_t*> kv_caches_q;
+    std::vector<__half*> kv_caches_s;
     std::vector<__half*> idx_caches;
 
     // MTP MLA + Indexer FP16 KV caches
@@ -599,9 +603,11 @@ struct Runtime {
         if (st) cudaStreamDestroy(st);
     }
 
-    void init(const Model& model, int max_context, bool enable_prof, int mtp_cap_hint = 0, bool alloc_full_pf_h_nextn = false) {
+    void init(const Model& model, int max_context, bool enable_prof, int mtp_cap_hint = 0, bool alloc_full_pf_h_nextn = false, bool use_kv_q8 = false) {
         m = &model;
         max_ctx = max_context;
+        kv_q8 = use_kv_q8;
+        pf_chunk_cap = (max_ctx > 262144) ? 1920 : PF_CHUNK;
         CK(cudaStreamCreate(&st));
         CKB(cublasCreate(&blas));
         CKB(cublasSetStream(blas, st));
@@ -627,6 +633,8 @@ struct Runtime {
         conv_states.resize(hp.n_layer, nullptr);
         ssm_states.resize(hp.n_layer, nullptr);
         kv_caches.resize(hp.n_layer, nullptr);
+        kv_caches_q.resize(hp.n_layer, nullptr);
+        kv_caches_s.resize(hp.n_layer, nullptr);
         idx_caches.resize(hp.n_layer, nullptr);
 
         const size_t conv_ch = (size_t) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
@@ -638,7 +646,13 @@ struct Runtime {
                 CK(cudaMemsetAsync(ssm_states[il], 0,
                                    (size_t) hp.ssm_d_state * hp.ssm_dt_rank * hp.ssm_d_state * sizeof(float), st));
             } else {
-                kv_caches[il] = alloc<__half>((size_t) max_ctx * (hp.n_lora_kv + hp.n_rot));
+                if (kv_q8) {
+                    const size_t dk_sz = (size_t) (hp.n_lora_kv + hp.n_rot);
+                    kv_caches_q[il] = alloc<int8_t>((size_t) max_ctx * dk_sz);
+                    kv_caches_s[il] = alloc<__half>((size_t) max_ctx * (dk_sz / 32));
+                } else {
+                    kv_caches[il] = alloc<__half>((size_t) max_ctx * (hp.n_lora_kv + hp.n_rot));
+                }
                 idx_caches[il] = alloc<__half>((size_t) max_ctx * hp.idx_head_dim);
             }
         }
@@ -660,6 +674,8 @@ struct Runtime {
         ver_uniq_slot = alloc<int8_t>(64 * 8);
         ver_uniq_w    = alloc<float>(64 * 8);
         CK(cudaFuncSetAttribute(k_flash_mla_sparse_wmma_f16,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
+        CK(cudaFuncSetAttribute(k_flash_mla_sparse_wmma_q8,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 90112));
         CK(cudaFuncSetAttribute(k_flash_indexer_wmma_f16,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
@@ -693,7 +709,7 @@ struct Runtime {
         idx_q_f16 = alloc<__half>(hp.idx_n_head * hp.idx_head_dim);
         idx_k = alloc<float>(hp.idx_head_dim);
         idx_w = alloc<float>(hp.idx_n_head);
-        idx_dots = alloc<float>((size_t) max_ctx * hp.idx_n_head);
+        idx_dots = enable_prof ? alloc<float>((size_t) max_ctx * hp.idx_n_head) : nullptr;
         idx_scores = alloc<float>(max_ctx);
         radix_st = alloc<RadixTopKState>(1);
         sel_idx = alloc<int32_t>(hp.idx_top_k);
@@ -736,7 +752,7 @@ struct Runtime {
             ver_part_out = alloc<float>(8ULL * hp.n_head * 16ULL * hp.n_lora_kv);
             ver_part_m = alloc<float>(8ULL * hp.n_head * 16ULL);
             ver_part_l = alloc<float>(8ULL * hp.n_head * 16ULL);
-            const int pf_hn_rows = alloc_full_pf_h_nextn ? PF_CHUNK : std::min(PF_CHUNK, MTP_PREFILL_AUTO_THRESH);
+            const int pf_hn_rows = alloc_full_pf_h_nextn ? pf_chunk_cap : std::min(pf_chunk_cap, MTP_PREFILL_AUTO_THRESH);
             pf_h_nextn = alloc<float>((size_t) pf_hn_rows * hp.n_embd);
             ssm_snap.resize(MAX_SPEC_K);
             conv_snap.resize(MAX_SPEC_K);
@@ -753,56 +769,56 @@ struct Runtime {
         }
 
         pf_w_f16 = alloc<__half>(8192ULL * 2560ULL);
-        pf_x_f16 = alloc<__half>((size_t) PF_CHUNK * 16384ULL);
-        pf_x = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_res = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_norm = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_gn_norm = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_gn_mid = alloc<float>((size_t) PF_CHUNK * hp.norm_gate_rank);
-        pf_gn_raw = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_attn_out = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_qkv = alloc<float>((size_t) PF_CHUNK * conv_ch);
-        pf_z_gate = alloc<float>((size_t) PF_CHUNK * hp.ssm_d_inner);
-        pf_alpha = alloc<float>((size_t) PF_CHUNK * hp.ssm_dt_rank);
-        pf_beta = alloc<float>((size_t) PF_CHUNK * hp.ssm_dt_rank);
-        pf_gdn_out = alloc<float>((size_t) PF_CHUNK * hp.ssm_d_inner);
-        pf_mla_gate = alloc<float>((size_t) PF_CHUNK * hp.n_head * hp.head_v_mla);
-        pf_qr = alloc<float>((size_t) PF_CHUNK * hp.n_lora_q);
-        pf_q_all = alloc<float>((size_t) PF_CHUNK * hp.n_head * hp.head_k_mla);
-        pf_q_nope = alloc<float>((size_t) PF_CHUNK * hp.n_head * (hp.head_k_mla - hp.n_rot));
-        pf_q_pe = alloc<float>((size_t) PF_CHUNK * hp.n_head * hp.n_rot);
-        pf_Qcur = alloc<float>((size_t) PF_CHUNK * hp.n_head * (hp.n_lora_kv + hp.n_rot));
-        pf_kv_raw = alloc<float>((size_t) PF_CHUNK * (hp.n_lora_kv + hp.n_rot));
-        pf_kv_cmpr = alloc<float>((size_t) PF_CHUNK * hp.n_lora_kv);
-        pf_k_pe = alloc<float>((size_t) PF_CHUNK * hp.n_rot);
-        pf_idx_q = alloc<float>((size_t) PF_CHUNK * hp.idx_n_head * hp.idx_head_dim);
-        pf_idx_k = alloc<float>((size_t) PF_CHUNK * hp.idx_head_dim);
-        pf_idx_w = alloc<float>((size_t) PF_CHUNK * hp.idx_n_head);
-        pf_mla_ctx = alloc<float>((size_t) PF_CHUNK * hp.n_head * hp.n_lora_kv);
-        pf_mla_vout = alloc<float>((size_t) PF_CHUNK * hp.n_head * hp.head_v_mla);
-        pf_ffn_gate = alloc<float>((size_t) PF_CHUNK * hp.n_ff_dense);
-        pf_ffn_up = alloc<float>((size_t) PF_CHUNK * hp.n_ff_dense);
-        pf_ffn_act = alloc<float>((size_t) PF_CHUNK * hp.n_ff_dense);
-        pf_ffn_out = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_moe_logits = alloc<float>((size_t) PF_CHUNK * hp.n_expert);
-        pf_moe_ids = alloc<int32_t>((size_t) PF_CHUNK * hp.n_expert_used);
-        pf_moe_w = alloc<float>((size_t) PF_CHUNK * hp.n_expert_used);
-        pf_moe_act = alloc<float>((size_t) PF_CHUNK * (hp.n_expert_used + 1) * hp.n_ff_exp);
-        pf_moe_shared = alloc<float>((size_t) PF_CHUNK * hp.n_embd);
-        pf_x_q8_1 = alloc<Q81BlockDev>((size_t) PF_CHUNK * (hp.n_embd / 32));
-        pf_moe_act_q8_1 = alloc<Q81BlockDev>((size_t) PF_CHUNK * (hp.n_expert_used + 1) * (hp.n_ff_exp / 32));
-        pf_conv_out = alloc<float>((size_t) PF_CHUNK * conv_ch);
-        pf_gdn_gate = alloc<float>((size_t) PF_CHUNK * hp.ssm_dt_rank);
-        pf_gdn_beta = alloc<float>((size_t) PF_CHUNK * hp.ssm_dt_rank);
+        pf_x_f16 = alloc<__half>((size_t) pf_chunk_cap * 16384ULL);
+        pf_x = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_res = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_norm = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_gn_norm = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_gn_mid = alloc<float>((size_t) pf_chunk_cap * hp.norm_gate_rank);
+        pf_gn_raw = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_attn_out = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_qkv = alloc<float>((size_t) pf_chunk_cap * conv_ch);
+        pf_z_gate = alloc<float>((size_t) pf_chunk_cap * hp.ssm_d_inner);
+        pf_alpha = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
+        pf_beta = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
+        pf_gdn_out = alloc<float>((size_t) pf_chunk_cap * hp.ssm_d_inner);
+        pf_mla_gate = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_v_mla);
+        pf_qr = alloc<float>((size_t) pf_chunk_cap * hp.n_lora_q);
+        pf_q_all = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_k_mla);
+        pf_q_nope = alloc<float>((size_t) pf_chunk_cap * hp.n_head * (hp.head_k_mla - hp.n_rot));
+        pf_q_pe = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.n_rot);
+        pf_Qcur = alloc<float>((size_t) pf_chunk_cap * hp.n_head * (hp.n_lora_kv + hp.n_rot));
+        pf_kv_raw = alloc<float>((size_t) pf_chunk_cap * (hp.n_lora_kv + hp.n_rot));
+        pf_kv_cmpr = alloc<float>((size_t) pf_chunk_cap * hp.n_lora_kv);
+        pf_k_pe = alloc<float>((size_t) pf_chunk_cap * hp.n_rot);
+        pf_idx_q = alloc<float>((size_t) pf_chunk_cap * hp.idx_n_head * hp.idx_head_dim);
+        pf_idx_k = alloc<float>((size_t) pf_chunk_cap * hp.idx_head_dim);
+        pf_idx_w = alloc<float>((size_t) pf_chunk_cap * hp.idx_n_head);
+        pf_mla_ctx = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.n_lora_kv);
+        pf_mla_vout = alloc<float>((size_t) pf_chunk_cap * hp.n_head * hp.head_v_mla);
+        pf_ffn_gate = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
+        pf_ffn_up = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
+        pf_ffn_act = alloc<float>((size_t) pf_chunk_cap * hp.n_ff_dense);
+        pf_ffn_out = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_moe_logits = alloc<float>((size_t) pf_chunk_cap * hp.n_expert);
+        pf_moe_ids = alloc<int32_t>((size_t) pf_chunk_cap * hp.n_expert_used);
+        pf_moe_w = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used);
+        pf_moe_act = alloc<float>((size_t) pf_chunk_cap * (hp.n_expert_used + 1) * hp.n_ff_exp);
+        pf_moe_shared = alloc<float>((size_t) pf_chunk_cap * hp.n_embd);
+        pf_x_q8_1 = alloc<Q81BlockDev>((size_t) pf_chunk_cap * (hp.n_embd / 32));
+        pf_moe_act_q8_1 = alloc<Q81BlockDev>((size_t) pf_chunk_cap * (hp.n_expert_used + 1) * (hp.n_ff_exp / 32));
+        pf_conv_out = alloc<float>((size_t) pf_chunk_cap * conv_ch);
+        pf_gdn_gate = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
+        pf_gdn_beta = alloc<float>((size_t) pf_chunk_cap * hp.ssm_dt_rank);
         pf_idx_q_f16 = alloc<__half>((size_t) PF_SUB_T * hp.idx_n_head * hp.idx_head_dim);
         pf_idx_scores = alloc<float>(PF_IDX_SCORES_CAP);
         pf_sel_idx = alloc<int32_t>((size_t) PF_SUB_T * hp.idx_top_k);
         pf_exp_off = alloc<int32_t>((size_t) hp.n_expert + 1);
-        pf_exp_tok = alloc<int32_t>((size_t) PF_CHUNK * hp.n_expert_used);
-        pf_exp_w = alloc<float>((size_t) PF_CHUNK * hp.n_expert_used);
+        pf_exp_tok = alloc<int32_t>((size_t) pf_chunk_cap * hp.n_expert_used);
+        pf_exp_w = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used);
         pf_radix2k_st = alloc<Radix2KState>((size_t) PF_SUB_T);
-        pf_moe_x_f16 = alloc<__half>((size_t) PF_CHUNK * hp.n_expert_used * hp.n_embd);
-        pf_moe_y_f32 = alloc<float>((size_t) PF_CHUNK * hp.n_expert_used * hp.n_embd);
+        pf_moe_x_f16 = alloc<__half>((size_t) pf_chunk_cap * hp.n_expert_used * hp.n_embd);
+        pf_moe_y_f32 = alloc<float>((size_t) pf_chunk_cap * hp.n_expert_used * hp.n_embd);
         pf_kv_gather = nullptr; // Freed 150 MB: Phase 20 Flash-MLA-Sparse reads kv_caches directly!
         pf_mla_q_f16 = alloc<__half>((size_t) 64 * hp.n_head * (hp.n_lora_kv + hp.n_rot));
         pf_mla_scores = alloc<float>((size_t) 64 * hp.n_head * hp.idx_top_k);
@@ -859,7 +875,8 @@ struct Runtime {
 
     // Shared MLA + V100 FP16 Tensor-Core DSA Indexer + Full-GPU Radix Top-2048 + Direct Sparse Gather
     void run_mla_dsa(const LayerWeights& L, __half* kv_cache, __half* idx_cache,
-                     const float* in_norm, int pos, float* out, bool track_prof) {
+                     const float* in_norm, int pos, float* out, bool track_prof,
+                     int8_t* kv_q = nullptr, __half* kv_s = nullptr) {
         const auto& hp = m->hp;
         const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
         const float alpha_kv = std::sqrt((float) hp.n_embd / (float) hp.n_lora_kv);
@@ -889,8 +906,13 @@ struct Runtime {
             hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
         gated_rmsnorm(kv_raw, L.kv_a_norm, kv_cmpr, false, nullptr, alpha_kv);
-        k_store_kv_f16<<<(dk + 255) / 256, 256, 0, st>>>(
-            kv_cmpr, kv_raw + hp.n_lora_kv, kv_cache + (size_t) pos * dk, (int) hp.n_lora_kv, d_rot);
+        if (kv_q) {
+            k_store_kv_q8<<<dk / 32, 32, 0, st>>>(
+                kv_cmpr, kv_raw + hp.n_lora_kv, kv_q, kv_s, pos, nullptr, (int) hp.n_lora_kv, d_rot);
+        } else {
+            k_store_kv_f16<<<(dk + 255) / 256, 256, 0, st>>>(
+                kv_cmpr, kv_raw + hp.n_lora_kv, kv_cache + (size_t) pos * dk, (int) hp.n_lora_kv, d_rot);
+        }
         if (track_prof) prof.end(P_MLA_PROJ_ROPE);
 
         if (track_prof) prof.begin();
@@ -961,8 +983,13 @@ struct Runtime {
         {
             const int split_k = (n_sel >= 256) ? 20 : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
-            k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
-                Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+            if (kv_q) {
+                k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
+                    Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+            } else {
+                k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
+                    Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, split_k, kq_scale);
+            }
             k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
                 mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
         }
@@ -1108,8 +1135,13 @@ struct Runtime {
                     hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
                 gated_rmsnorm_batch(pf_kv_cmpr, L.kv_a_norm, pf_kv_cmpr, T, nullptr, alpha_kv);
-                k_store_kv_batch_f16<<<T, 256, 0, st>>>(
-                    pf_kv_cmpr, pf_k_pe, kv_caches[il], pos0, (int) hp.n_lora_kv, d_rot);
+                if (kv_q8) {
+                    k_store_kv_batch_q8<<<dim3(dk / 32, T), 32, 0, st>>>(
+                        pf_kv_cmpr, pf_k_pe, kv_caches_q[il], kv_caches_s[il], pos0, nullptr, (int) hp.n_lora_kv, d_rot);
+                } else {
+                    k_store_kv_batch_f16<<<T, 256, 0, st>>>(
+                        pf_kv_cmpr, pf_k_pe, kv_caches[il], pos0, (int) hp.n_lora_kv, d_rot);
+                }
 
                 // FP16 TC Batched K_b absorption
                 {
@@ -1175,9 +1207,15 @@ struct Runtime {
                         const int q_elems = sub_T * H * dk;
                         k_f32_to_f16<<<(q_elems + 255) / 256, 256, 0, st>>>(
                             pf_Qcur + (size_t) t0 * H * dk, pf_mla_q_f16, q_elems);
+                        const __half* kv_dense_f16 = kv_caches[il];
+                        if (kv_q8) {
+                            k_dequant_kv_q8_to_f16<<<dim3(dk / 32, seq_end2), 32, 0, st>>>(
+                                kv_caches_q[il], kv_caches_s[il], pf_w_f16, dk);
+                            kv_dense_f16 = pf_w_f16;
+                        }
                         CKB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
                                          seq_end2, sub_T * H, dk, &tc_a,
-                                         kv_caches[il], CUDA_R_16F, dk,
+                                         kv_dense_f16, CUDA_R_16F, dk,
                                          pf_mla_q_f16, CUDA_R_16F, dk,
                                          &tc_b, pf_mla_scores, CUDA_R_32F, seq_end2,
                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1186,7 +1224,7 @@ struct Runtime {
                             pf_mla_scores, pf_mla_probs_f16, seq_end2, sub_pos0, 1, kq_scale);
                         CKB(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N,
                                          Lkv, sub_T * H, seq_end2, &tc_a,
-                                         kv_caches[il], CUDA_R_16F, dk,
+                                         kv_dense_f16, CUDA_R_16F, dk,
                                          pf_mla_probs_f16, CUDA_R_16F, seq_end2,
                                          &tc_b, pf_mla_ctx + (size_t) t0 * H * Lkv, CUDA_R_32F, Lkv,
                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1223,11 +1261,19 @@ struct Runtime {
 
                         // Phase 20: 1-Launch Fused Flash-MLA-Sparse WMMA
                         pf_prof.begin();
-                        k_flash_mla_sparse_wmma_f16<<<sub_T, 256, 87040, st>>>(
-                            pf_Qcur + (size_t) t0 * H * dk,
-                            kv_caches[il], pf_sel_idx,
-                            pf_mla_ctx + (size_t) t0 * H * Lkv,
-                            top_k, kq_scale);
+                        if (kv_q8) {
+                            k_flash_mla_sparse_wmma_q8<<<sub_T, 256, 87040, st>>>(
+                                pf_Qcur + (size_t) t0 * H * dk,
+                                kv_caches_q[il], kv_caches_s[il], pf_sel_idx,
+                                pf_mla_ctx + (size_t) t0 * H * Lkv,
+                                top_k, kq_scale);
+                        } else {
+                            k_flash_mla_sparse_wmma_f16<<<sub_T, 256, 87040, st>>>(
+                                pf_Qcur + (size_t) t0 * H * dk,
+                                kv_caches[il], pf_sel_idx,
+                                pf_mla_ctx + (size_t) t0 * H * Lkv,
+                                top_k, kq_scale);
+                        }
                         pf_prof.end(5);
                     }
                     t0 += sub_T;
@@ -1525,7 +1571,12 @@ struct Runtime {
                     hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
                 gated_rmsnorm_vec(pf_kv_cmpr, L.kv_a_norm, pf_kv_cmpr, B, nullptr, alpha_kv);
-                k_store_kv_batch_dpos_f16<<<B, 256, 0, st>>>(pf_kv_cmpr, pf_k_pe, kv_caches[il], d_pos0, (int) hp.n_lora_kv, d_rot);
+                if (kv_q8) {
+                    k_store_kv_batch_q8<<<dim3(dk / 32, B), 32, 0, st>>>(
+                        pf_kv_cmpr, pf_k_pe, kv_caches_q[il], kv_caches_s[il], 0, d_pos0, (int) hp.n_lora_kv, d_rot);
+                } else {
+                    k_store_kv_batch_dpos_f16<<<B, 256, 0, st>>>(pf_kv_cmpr, pf_k_pe, kv_caches[il], d_pos0, (int) hp.n_lora_kv, d_rot);
+                }
 
                 k_rmsnorm_heads_f32<<<B, 128, 0, st>>>(pf_idx_k, L.idx_k_norm, pf_idx_k, (int) hp.idx_head_dim, 1e-6f);
                 k_rope_yarn_batch_dpos_f32<<<g_k1, 32, 0, st>>>(
@@ -1573,9 +1624,15 @@ struct Runtime {
 
                 const int split_k = use_sparse ? 16 : 4;
                 dim3 g_sk((int) hp.n_head / 4, split_k, B);
-                k_mla_sparse_attn_splitk_4h_batch_dpos_f16<<<g_sk, 256, 0, st>>>(
-                    pf_Qcur, kv_caches[il], d_sel, ver_part_out, ver_part_m, ver_part_l,
-                    d_pos0, top_k, split_k, kq_scale);
+                if (kv_q8) {
+                    k_mla_sparse_attn_splitk_4h_batch_dpos_q8<<<g_sk, 256, 0, st>>>(
+                        pf_Qcur, kv_caches_q[il], kv_caches_s[il], d_sel, ver_part_out, ver_part_m, ver_part_l,
+                        d_pos0, top_k, split_k, kq_scale);
+                } else {
+                    k_mla_sparse_attn_splitk_4h_batch_dpos_f16<<<g_sk, 256, 0, st>>>(
+                        pf_Qcur, kv_caches[il], d_sel, ver_part_out, ver_part_m, ver_part_l,
+                        d_pos0, top_k, split_k, kq_scale);
+                }
                 dim3 g_mg((int) hp.n_head, B);
                 k_mla_sparse_attn_merge_batch_f32<<<g_mg, 256, 0, st>>>(
                     ver_part_out, ver_part_m, ver_part_l, pf_mla_ctx, split_k);
@@ -1791,7 +1848,12 @@ struct Runtime {
                     hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
                 gated_rmsnorm_batch(pf_kv_cmpr, L.kv_a_norm, pf_kv_cmpr, B, nullptr, alpha_kv);
-                k_store_kv_batch_f16<<<B, 256, 0, st>>>(pf_kv_cmpr, pf_k_pe, kv_caches[il], pos0, (int) hp.n_lora_kv, d_rot);
+                if (kv_q8) {
+                    k_store_kv_batch_q8<<<dim3(dk / 32, B), 32, 0, st>>>(
+                        pf_kv_cmpr, pf_k_pe, kv_caches_q[il], kv_caches_s[il], pos0, nullptr, (int) hp.n_lora_kv, d_rot);
+                } else {
+                    k_store_kv_batch_f16<<<B, 256, 0, st>>>(pf_kv_cmpr, pf_k_pe, kv_caches[il], pos0, (int) hp.n_lora_kv, d_rot);
+                }
 
                 k_rmsnorm_heads_f32<<<B, 128, 0, st>>>(pf_idx_k, L.idx_k_norm, pf_idx_k, (int) hp.idx_head_dim, 1e-6f);
                 k_rope_yarn_batch_f32<<<g_k1, 32, 0, st>>>(
@@ -1846,7 +1908,15 @@ struct Runtime {
                     const int split_k = (n_sel >= 256) ? 16 : 1;
                     const float* q_t = pf_Qcur + (size_t) t * hp.n_head * dk;
                     float* ctx_t = pf_mla_ctx + (size_t) t * hp.n_head * hp.n_lora_kv;
-                    if (split_k == 1) {
+                    if (kv_q8) {
+                        const int sk_q8 = (n_sel >= 256) ? 16 : 4;
+                        dim3 g_sk((int) hp.n_head / 4, sk_q8);
+                        k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
+                            q_t, kv_caches_q[il], kv_caches_s[il], d_sel,
+                            mla_part_out, mla_part_m, mla_part_l, n_sel, nullptr, sk_q8, kq_scale);
+                        k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
+                            mla_part_out, mla_part_m, mla_part_l, ctx_t, sk_q8);
+                    } else if (split_k == 1) {
                         k_mla_sparse_attn_f16<<<(int) hp.n_head, 256, 0, st>>>(
                             q_t, kv_caches[il], d_sel, ctx_t, n_sel, (int) hp.n_lora_kv, d_rot, kq_scale);
                     } else {
@@ -1984,7 +2054,7 @@ struct Runtime {
                 linear(L.ssm_out, gdn_out, attn_out);
                 prof.end(P_GDN_OUT);
             } else {
-                run_mla_dsa(L, kv_caches[il], idx_caches[il], norm_buf, pos, attn_out, true);
+                run_mla_dsa(L, kv_caches[il], idx_caches[il], norm_buf, pos, attn_out, true, kv_caches_q[il], kv_caches_s[il]);
             }
 
             gated_rmsnorm(attn_out, L.post_attn_norm, x, true, x, 1.0f);
@@ -2075,7 +2145,8 @@ struct Runtime {
 
     void run_mla_dsa_dpos(const LayerWeights& L, __half* kv_cache, __half* idx_cache,
                           const float* in_norm, const int32_t* d_pos, float* out,
-                          bool use_sparse, int seq_cap) {
+                          bool use_sparse, int seq_cap,
+                          int8_t* kv_q = nullptr, __half* kv_s = nullptr) {
         const auto& hp = m->hp;
         const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
         const float alpha_kv = std::sqrt((float) hp.n_embd / (float) hp.n_lora_kv);
@@ -2104,8 +2175,13 @@ struct Runtime {
             hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
 
         gated_rmsnorm(kv_raw, L.kv_a_norm, kv_cmpr, false, nullptr, alpha_kv);
-        k_store_kv_dpos_f16<<<(dk + 255) / 256, 256, 0, st>>>(
-            kv_cmpr, kv_raw + hp.n_lora_kv, kv_cache, d_pos, (int) hp.n_lora_kv, d_rot);
+        if (kv_q) {
+            k_store_kv_q8<<<dk / 32, 32, 0, st>>>(
+                kv_cmpr, kv_raw + hp.n_lora_kv, kv_q, kv_s, 0, d_pos, (int) hp.n_lora_kv, d_rot);
+        } else {
+            k_store_kv_dpos_f16<<<(dk + 255) / 256, 256, 0, st>>>(
+                kv_cmpr, kv_raw + hp.n_lora_kv, kv_cache, d_pos, (int) hp.n_lora_kv, d_rot);
+        }
 
         dim3 g_kb((int) hp.n_lora_kv / 4, (int) hp.n_head);
         k_mla_kb_absorb_concat_q5_0_f32<<<g_kb, 128, 0, st>>>(
@@ -2158,9 +2234,15 @@ struct Runtime {
 
         const int split_k = use_sparse ? 20 : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
-        k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
-            Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l,
-            (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+        if (kv_q) {
+            k_mla_sparse_attn_splitk_4h_q8<<<g_sk, 256, 0, st>>>(
+                Qcur, kv_q, kv_s, d_sel, mla_part_out, mla_part_m, mla_part_l,
+                (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+        } else {
+            k_mla_sparse_attn_splitk_4h_f16<<<g_sk, 256, 0, st>>>(
+                Qcur, kv_cache, d_sel, mla_part_out, mla_part_m, mla_part_l,
+                (int) hp.idx_top_k, d_pos, split_k, kq_scale);
+        }
         k_mla_sparse_attn_merge_f32<<<(int) hp.n_head, 256, 0, st>>>(
             mla_part_out, mla_part_m, mla_part_l, mla_ctx, split_k);
 
@@ -2208,7 +2290,7 @@ struct Runtime {
                     gdn_out, L.ssm_norm, z_gate, (int) hp.ssm_d_state, hp.rms_eps);
                 linear(L.ssm_out, gdn_out, attn_out);
             } else {
-                run_mla_dsa_dpos(L, kv_caches[il], idx_caches[il], norm_buf, d_pos, attn_out, use_sparse, seq_cap);
+                run_mla_dsa_dpos(L, kv_caches[il], idx_caches[il], norm_buf, d_pos, attn_out, use_sparse, seq_cap, kv_caches_q[il], kv_caches_s[il]);
             }
 
             gated_rmsnorm(attn_out, L.post_attn_norm, x, false, x, 1.0f);
@@ -2598,6 +2680,7 @@ int run(int argc, char** argv) {
     bool enable_prof = false;
     bool enable_pf_prof = false;
     bool test_mtp = true;
+    bool kv_q8 = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2618,6 +2701,7 @@ int run(int argc, char** argv) {
         else if (a == "--bench-ctx") bench_ctx = std::atoi(next());
         else if (a == "--bench-sweep") bench_sweep = std::atoi(next());
         else if (a == "--mtp-spec") mtp_spec_k = std::atoi(next());
+        else if (a == "--kv-q8") kv_q8 = true;
     }
 
     if (model_path.empty()) {
@@ -2662,16 +2746,16 @@ int run(int argc, char** argv) {
                            ? max_ctx
                            : std::max(8192, max_new + Runtime::MTP_PREFILL_AUTO_THRESH + 512);
     Runtime rt;
-    rt.init(model, max_ctx, enable_prof, mtp_cap_hint, force_full_mtp_pp);
+    rt.init(model, max_ctx, enable_prof, mtp_cap_hint, force_full_mtp_pp, kv_q8);
     if (model.mtp.present) {
-        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(ON, kv_cap=%d, prefill=%s) in %.2f s (max_ctx=%d, 100%% GPU)\n",
+        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(ON, kv_cap=%d, prefill=%s) in %.2f s (max_ctx=%d, kv=%s, pf_chunk=%d, 100%% GPU)\n",
                      (long long) model.hp.n_layer, rt.mtp_kv_cap,
                      skip_mtp_prefill ? "skip" : "full",
-                     ms_since(t_load0) / 1000.0, max_ctx);
+                     ms_since(t_load0) / 1000.0, max_ctx, kv_q8 ? "Q8_0" : "FP16", rt.pf_chunk_cap);
     } else {
-        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(OFF) in %.2f s (max_ctx=%d, 100%% GPU)\n",
+        std::fprintf(stderr, "strata-gigachat4: loaded %lld trunk layers + MTP(OFF) in %.2f s (max_ctx=%d, kv=%s, pf_chunk=%d, 100%% GPU)\n",
                      (long long) model.hp.n_layer,
-                     ms_since(t_load0) / 1000.0, max_ctx);
+                     ms_since(t_load0) / 1000.0, max_ctx, kv_q8 ? "Q8_0" : "FP16", rt.pf_chunk_cap);
     }
 
     if (bench_sweep > 0) {
@@ -2694,7 +2778,7 @@ int run(int argc, char** argv) {
             int seg_toks = 0;
             auto t_seg0 = Clock::now();
             while (pos < cp) {
-                const int T = std::min(Runtime::PF_CHUNK, cp - pos);
+                const int T = std::min(rt.pf_chunk_cap, cp - pos);
                 const bool is_last = (pos + T == cp);
                 rt.forward_prefill_chunk(sweep_toks.data() + (pos % bench_sweep), pos, T, is_last);
                 pos += T;
@@ -2729,8 +2813,8 @@ int run(int argc, char** argv) {
     auto t_pp0 = Clock::now();
     if ((int) prompt_tokens.size() > 1) {
         const int n_p = (int) prompt_tokens.size();
-        for (int pos0 = 0; pos0 < n_p; pos0 += Runtime::PF_CHUNK) {
-            const int T = std::min(Runtime::PF_CHUNK, n_p - pos0);
+        for (int pos0 = 0; pos0 < n_p; pos0 += rt.pf_chunk_cap) {
+            const int T = std::min(rt.pf_chunk_cap, n_p - pos0);
             const bool is_last = (pos0 + T == n_p);
             rt.forward_prefill_chunk(prompt_tokens.data() + pos0, pos0, T, is_last,
                                      model.mtp.present && !skip_mtp_prefill);

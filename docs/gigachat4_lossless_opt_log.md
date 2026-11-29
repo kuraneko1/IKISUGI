@@ -131,3 +131,14 @@
   - **Short (`6 tok`, 256 生成, デフォルト)**: 自動で `prefill=full` → **`224.56 tok/s`**（受理率 `99.0%`, 256/256 完全一致）
   - **10K (`10240 tok`, デフォルト)**: 自動で `prefill=skip, kv_cap=8192` → Prefill **`4,066–4,098 tok/s`**
   - **VRAM 限界テスト (`max_ctx = 458,752` = 448K, MTP ON)**: 従来（全量確保）は **OOM** → 今回（`kv_cap=8192`）は約 **650 MiB** 節約し **100% GPU で起動・推論成功**。
+
+### Phase 29: `--kv-q8`（MLA KV のみ Q8_0 量子化 + Indexer 無劣化 FP16 維持）による V100 32GB 100% VRAM 1M コンテキスト起動達成
+- **設計（ユーザー承認によるオプトイン `--kv-q8`、デフォルトは 100% 無劣化 FP16 を維持）**:
+  - 本体 8 層の MLA KV キャッシュ (`c_KV` 512 + `k_PE` 64 = `576` 要素 = 18 ブロック × 32) のみ対称 Q8_0 (`612 B/tok`, FP16 `1,152 B/tok` 比 **-46.9%**, 1M で `9.00 GiB → 4.78 GiB`) へ圧縮。
+  - Indexer キャッシュ (`idx_k` 128, 1M で `2.00 GiB`) と MTP KV キャッシュ (`kv_cap=8192`, `11 MiB`) は **無劣化 FP16 のまま維持**し、Top-2048 選択精度を完全保持。
+  - 専用カーネル 6 本を実装（`k_store_kv_q8`, `k_store_kv_batch_q8`, `k_dequant_kv_q8_to_f16`, `k_flash_mla_sparse_wmma_q8`, `k_mla_sparse_attn_splitk_4h_q8`, `k_mla_sparse_attn_splitk_4h_batch_dpos_q8`）。
+  - 併せて `idx_dots`（1M で `256 MiB`）を `--profile` 時のみ遅延確保とし、`max_ctx > 262144` では `pf_chunk_cap = 1920`（スクラッチ `-1.75 GiB`）へ自動縮小。
+- **実測結果（Tesla V100 32GB / 100% GPU / 100% VRAM）**:
+  - **1M (`--max-context 1048576 --kv-q8`)**: **`--no-mtp` (`141.05 tok/s`) および `--mtp-spec 4` (`142.69 tok/s`, MTP-1 100%, 16/16 一致) の両方で V100 32GB 100% VRAM 起動・推論成功**。
+  - **10K (`--bench-ctx 10240 --no-mtp`)**: FP16 `4,094.6 / 117.68 tok/s` vs `--kv-q8` **`3,932.1 / 117.11 tok/s`**。
+  - **`compute-sanitizer --tool memcheck` (`--bench-ctx 2200 --kv-q8 --mtp-spec 4`)**: **0 errors**。
