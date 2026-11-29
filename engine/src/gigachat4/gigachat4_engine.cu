@@ -361,6 +361,10 @@ struct Runtime {
     const Model* m = nullptr;
     int max_ctx = 8192;
     cudaStream_t st = nullptr;
+    cudaStream_t st_idx = nullptr;
+    cudaEvent_t ev_idx_start = nullptr;
+    cudaEvent_t ev_idx_done[2] = {nullptr, nullptr};
+    cudaEvent_t ev_mla_done[2] = {nullptr, nullptr};
     cublasHandle_t blas = nullptr;
     Profiler prof;
     struct PfProf {
@@ -608,6 +612,12 @@ struct Runtime {
         if (blas) cublasDestroy(blas);
         if (dec_graph_exec) cudaGraphExecDestroy(dec_graph_exec);
         if (ver_graph_exec) cudaGraphExecDestroy(ver_graph_exec);
+        for (int i = 0; i < 2; ++i) {
+            if (ev_idx_done[i]) cudaEventDestroy(ev_idx_done[i]);
+            if (ev_mla_done[i]) cudaEventDestroy(ev_mla_done[i]);
+        }
+        if (ev_idx_start) cudaEventDestroy(ev_idx_start);
+        if (st_idx) cudaStreamDestroy(st_idx);
         if (st) cudaStreamDestroy(st);
     }
 
@@ -617,6 +627,12 @@ struct Runtime {
         kv_q8 = use_kv_q8;
         pf_chunk_cap = (max_ctx > 262144) ? 4096 : PF_CHUNK;
         CK(cudaStreamCreate(&st));
+        CK(cudaStreamCreateWithFlags(&st_idx, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_idx_start, cudaEventDisableTiming));
+        for (int i = 0; i < 2; ++i) {
+            CK(cudaEventCreateWithFlags(&ev_idx_done[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&ev_mla_done[i], cudaEventDisableTiming));
+        }
         CKB(cublasCreate(&blas));
         CKB(cublasSetStream(blas, st));
         CKB(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
@@ -2448,7 +2464,69 @@ struct Runtime {
         }
 
         gated_rmsnorm(qr, L.q_a_norm, qr, false, nullptr, alpha_q, true);
-        linear_q8_1(L.q_b, qr, q_all);
+        // Phase 51b: 2-way Q4_K fusion (L.q_b + L.idx_q_b) + 2-stream CUDA-Graph parallel Indexer on st_idx
+        if (use_sparse) {
+            const DenseMat* ms_q[2] = { &L.q_b, &L.idx_q_b };
+            float* os_q[2] = { q_all, idx_q };
+            linear_q8_1_multi(2, ms_q, os_q, qr);
+        } else {
+            linear_q8_1(L.q_b, qr, q_all);
+        }
+
+        const int32_t* d_sel = nullptr;
+        if (use_sparse) {
+            CK(cudaEventRecord(ev_idx_start, st));
+            CK(cudaStreamWaitEvent(st_idx, ev_idx_start, 0));
+
+            // Run entire Indexer + non-coop Exact Top-K concurrently on st_idx (zero deadlock with coop kv_a_norm on st!)
+            k_rmsnorm_f32<<<1, 128, 0, st_idx>>>(idx_k, L.idx_k_norm, idx_k, (int) hp.idx_head_dim, 1e-6f);
+            k_rope_yarn_dpos_f32<<<1, 32, 0, st_idx>>>(
+                idx_k, 1, (int) hp.idx_head_dim, d_rot, d_pos, 1,
+                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
+            k_store_idx_k_dpos_f16<<<1, 128, 0, st_idx>>>(idx_k, idx_cache, d_pos, (int) hp.idx_head_dim);
+
+            k_rope_yarn_dpos_f32<<<(int) hp.idx_n_head, 32, 0, st_idx>>>(
+                idx_q, (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos, 1,
+                hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
+            k_f32_to_f16<<<((int) (hp.idx_n_head * hp.idx_head_dim) + 255) / 256, 256, 0, st_idx>>>(
+                idx_q, idx_q_f16, (int) (hp.idx_n_head * hp.idx_head_dim));
+            const float iw_scale = 1.0f / std::sqrt((float) (hp.idx_head_dim * hp.idx_n_head));
+            k_scale_inplace_f32<<<1, 64, 0, st_idx>>>(idx_w, (int) hp.idx_n_head, iw_scale);
+
+            if (seq_cap > 32768) {
+                k_flash_indexer_wmma_dpos_128k_f16<8><<<(seq_cap + 511) / 512, 128, 0, st_idx>>>(
+                    idx_q_f16, idx_cache, idx_w, idx_scores, d_pos);
+            } else {
+                k_flash_indexer_wmma_dpos_128k_f16<2><<<(seq_cap + 127) / 128, 128, 0, st_idx>>>(
+                    idx_q_f16, idx_cache, idx_w, idx_scores, d_pos);
+            }
+
+            const int n_sel = (int) hp.idx_top_k;
+            static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
+            if (!no_gvr && seq_cap <= 131072) {
+                k_gvr_exact_topk_single_cta<<<1, 512, 0, st_idx>>>(idx_scores, 0, d_pos, n_sel, sel_idx);
+            } else {
+                const int r_blks = std::min(80, (seq_cap + 255) / 256);
+                dim3 g_rb(r_blks, 1);
+                k_radix2k_init_batch<<<1, 256, 0, st_idx>>>(pf_radix2k_st, n_sel);
+                const int r_shifts[3] = {21, 10, 0};
+                const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+                const int r_bins[3] = {2048, 2048, 1024};
+                for (int p = 0; p < 3; ++p) {
+                    k_radix2k_hist_batch_dpos<<<g_rb, 256, 0, st_idx>>>(
+                        idx_scores, seq_cap, d_pos, r_shifts[p], r_masks[p], pf_radix2k_st);
+                    k_radix2k_pick_batch<<<1, 256, 0, st_idx>>>(r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
+                }
+                k_radix2k_emit_gt_batch_dpos<<<g_rb, 256, 0, st_idx>>>(
+                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
+                k_radix2k_emit_eq_batch_dpos<<<g_rb, 256, 0, st_idx>>>(
+                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
+            }
+            CK(cudaEventRecord(ev_idx_done[0], st_idx));
+            d_sel = sel_idx;
+        }
+
+        // Main stream st: Q split, RoPE, kv_a_norm, store_kv, k_b absorb (all overlapping with st_idx!)
         k_split_q_mla_f32<<<(int) hp.n_head, 256, 0, st>>>(q_all, q_nope, q_pe, (int) hp.n_head, d_nope, d_rot);
 
         k_rope_yarn_dpos_f32<<<(int) hp.n_head, 32, 0, st>>>(
@@ -2471,62 +2549,14 @@ struct Runtime {
         k_mla_kb_absorb_concat_q5_0_f32<<<g_kb, 128, 0, st>>>(
             (const uint8_t*) L.k_b.d, q_nope, q_pe, Qcur, L.k_b_head_bytes);
 
-        k_rmsnorm_f32<<<1, 128, 0, st>>>(idx_k, L.idx_k_norm, idx_k, (int) hp.idx_head_dim, 1e-6f);
-        k_rope_yarn_dpos_f32<<<1, 32, 0, st>>>(
-            idx_k, 1, (int) hp.idx_head_dim, d_rot, d_pos, 1,
-            hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-        k_store_idx_k_dpos_f16<<<1, 128, 0, st>>>(idx_k, idx_cache, d_pos, (int) hp.idx_head_dim);
-
-        const int32_t* d_sel = nullptr;
         if (use_sparse) {
-            linear_q8_1(L.idx_q_b, qr, idx_q);
-            k_rope_yarn_dpos_f32<<<(int) hp.idx_n_head, 32, 0, st>>>(
-                idx_q, (int) hp.idx_n_head, (int) hp.idx_head_dim, d_rot, d_pos, 1,
+            CK(cudaStreamWaitEvent(st, ev_idx_done[0], 0));
+        } else {
+            k_rmsnorm_f32<<<1, 128, 0, st>>>(idx_k, L.idx_k_norm, idx_k, (int) hp.idx_head_dim, 1e-6f);
+            k_rope_yarn_dpos_f32<<<1, 32, 0, st>>>(
+                idx_k, 1, (int) hp.idx_head_dim, d_rot, d_pos, 1,
                 hp.rope_freq_base, rope_freq_scale, rope_ext_factor, rope_attn_factor, yarn_corr0, yarn_corr1);
-            k_f32_to_f16<<<((int) (hp.idx_n_head * hp.idx_head_dim) + 255) / 256, 256, 0, st>>>(
-                idx_q, idx_q_f16, (int) (hp.idx_n_head * hp.idx_head_dim));
-            const float iw_scale = 1.0f / std::sqrt((float) (hp.idx_head_dim * hp.idx_n_head));
-            k_scale_inplace_f32<<<1, 64, 0, st>>>(idx_w, (int) hp.idx_n_head, iw_scale);
-
-            // Phase 17: 128-Key 2-Tile Flash-Indexer WMMA + 3-Pass 2K Parallel Radix!
-            if (seq_cap > 32768) {
-                k_flash_indexer_wmma_dpos_128k_f16<8><<<(seq_cap + 511) / 512, 128, 0, st>>>(
-                    idx_q_f16, idx_cache, idx_w, idx_scores, d_pos);
-            } else {
-                k_flash_indexer_wmma_dpos_128k_f16<2><<<(seq_cap + 127) / 128, 128, 0, st>>>(
-                    idx_q_f16, idx_cache, idx_w, idx_scores, d_pos);
-            }
-
-            const int n_sel = (int) hp.idx_top_k;
-            static const bool no_gvr = (std::getenv("STRATA_NO_GVR") && std::getenv("STRATA_NO_GVR")[0] == '1');
-            if (!no_gvr && seq_cap <= 131072) {
-                if (coop_norm_ok) {
-                    const float* sc_p = idx_scores;
-                    int sl = 0, tk = n_sel;
-                    const int32_t* dp = d_pos;
-                    void* g_args[] = { &sc_p, &sl, &dp, &tk, &gvr_hist_buf, &sel_idx };
-                    CK(cudaLaunchCooperativeKernel((void*) k_gvr_exact_topk_coop, dim3(16), dim3(256), g_args, 0, st));
-                } else {
-                    k_gvr_exact_topk_single_cta<<<1, 512, 0, st>>>(idx_scores, 0, d_pos, n_sel, sel_idx);
-                }
-            } else {
-                const int r_blks = std::min(80, (seq_cap + 255) / 256);
-                dim3 g_rb(r_blks, 1);
-                k_radix2k_init_batch<<<1, 256, 0, st>>>(pf_radix2k_st, n_sel);
-                const int r_shifts[3] = {21, 10, 0};
-                const uint32_t r_masks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
-                const int r_bins[3] = {2048, 2048, 1024};
-                for (int p = 0; p < 3; ++p) {
-                    k_radix2k_hist_batch_dpos<<<g_rb, 256, 0, st>>>(
-                        idx_scores, seq_cap, d_pos, r_shifts[p], r_masks[p], pf_radix2k_st);
-                    k_radix2k_pick_batch<<<1, 256, 0, st>>>(r_shifts[p], r_masks[p], r_bins[p], pf_radix2k_st);
-                }
-                k_radix2k_emit_gt_batch_dpos<<<g_rb, 256, 0, st>>>(
-                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
-                k_radix2k_emit_eq_batch_dpos<<<g_rb, 256, 0, st>>>(
-                    idx_scores, seq_cap, d_pos, n_sel, pf_radix2k_st, sel_idx);
-            }
-            d_sel = sel_idx;
+            k_store_idx_k_dpos_f16<<<1, 128, 0, st>>>(idx_k, idx_cache, d_pos, (int) hp.idx_head_dim);
         }
 
         const int split_k = use_sparse ? 64 : 4;
