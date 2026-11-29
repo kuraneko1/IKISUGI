@@ -137,8 +137,21 @@ __global__ void k_softcap_f32(float* __restrict__ x, int n, float cap) {
 }
 
 __global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half_rn(src[i]);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((n & 3) == 0) {
+        const int n4 = n >> 2;
+        if (idx < n4) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(src) + idx);
+            const __half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+            const __half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+            uint2 out;
+            out.x = *reinterpret_cast<const uint32_t*>(&h0);
+            out.y = *reinterpret_cast<const uint32_t*>(&h1);
+            reinterpret_cast<uint2*>(dst)[idx] = out;
+        }
+    } else if (idx < n) {
+        dst[idx] = __float2half_rn(src[idx]);
+    }
 }
 
 // Split q_all [n_head, d_nope + d_rot] -> q_nope [n_head, d_nope] & q_pe [n_head, d_rot] in 1 launch
@@ -1371,6 +1384,7 @@ __global__ void k_mla_sparse_attn_merge_f32(const float* __restrict__ part_out, 
 
 // ==== Phase 5: Batched Prefill Kernels (V100 FP16 Tensor Core + Split-K + Batched __dp4a MoE) ====
 
+// Phase 42b: Vectorized float4 + Register-Cached Batch RMSNorm (zero 2nd read of x!)
 __global__ void k_rmsnorm_batch_f32(const float* __restrict__ x, // [T, dim]
                                     const float* __restrict__ w, // [dim]
                                     float* __restrict__ y,       // [T, dim]
@@ -1383,6 +1397,48 @@ __global__ void k_rmsnorm_batch_f32(const float* __restrict__ x, // [T, dim]
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+
+    if ((dim & 3) == 0 && (dim >> 2) <= blockDim.x * 3) {
+        const int n4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xt);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* y4 = reinterpret_cast<float4*>(yt);
+        float4 xr[3];
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = tid + k * blockDim.x;
+            if (i < n4) {
+                const float4 v = __ldg(&x4[i]);
+                xr[k] = v;
+                sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) smem[warp] = sum;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            if (lane == 0) smem[0] = rsqrtf(v / (float) dim + eps);
+        }
+        __syncthreads();
+        const float inv = smem[0];
+        #pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const int i = tid + k * blockDim.x;
+            if (i < n4) {
+                const float4 xv = xr[k];
+                const float4 wv = __ldg(&w4[i]);
+                y4[i] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y,
+                                    xv.z * inv * wv.z, xv.w * inv * wv.w);
+            }
+        }
+        return;
+    }
+
     float sum = 0.0f;
     for (int i = tid; i < dim; i += blockDim.x) {
         float v = xt[i];
@@ -1401,22 +1457,60 @@ __global__ void k_rmsnorm_batch_f32(const float* __restrict__ x, // [T, dim]
     for (int i = tid; i < dim; i += blockDim.x) yt[i] = xt[i] * inv * w[i];
 }
 
+// Phase 42b: Vectorized float4 + fast __expf Batch Gated-Norm Apply (128-bit coalesced HBM2!)
 __global__ void k_gated_norm_apply_batch_f32(const float* __restrict__ norm_x,   // [T, dim]
                                              const float* __restrict__ gate_raw, // [T, dim]
                                              float* __restrict__ out,            // [T, dim]
                                              float* __restrict__ residual_add,   // optional [T, dim]
                                              int total,
                                              float post_scale) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    float val = norm_x[i] * (2.0f / (1.0f + expf(-gate_raw[i]))) * post_scale;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = total >> 2;
+    if (idx >= n4) return;
+    const float4 nx = __ldg(reinterpret_cast<const float4*>(norm_x) + idx);
+    const float4 gr = __ldg(reinterpret_cast<const float4*>(gate_raw) + idx);
+    const float sc = 2.0f * post_scale;
+    const float4 val = make_float4(
+        nx.x * (sc / (1.0f + __expf(-gr.x))),
+        nx.y * (sc / (1.0f + __expf(-gr.y))),
+        nx.z * (sc / (1.0f + __expf(-gr.z))),
+        nx.w * (sc / (1.0f + __expf(-gr.w))));
     if (residual_add) {
-        float res = residual_add[i] + val;
-        residual_add[i] = res;
-        if (out && out != residual_add) out[i] = res;
+        float4* ra4 = reinterpret_cast<float4*>(residual_add);
+        const float4 r0 = ra4[idx];
+        const float4 res = make_float4(r0.x + val.x, r0.y + val.y, r0.z + val.z, r0.w + val.w);
+        ra4[idx] = res;
+        if (out && out != residual_add) reinterpret_cast<float4*>(out)[idx] = res;
     } else {
-        out[i] = val;
+        reinterpret_cast<float4*>(out)[idx] = val;
     }
+}
+
+// Phase 42c: Fused GDN Prefill Head RMSNorm + Sigmoid(z)*2 Gate (replaces k_rmsnorm_heads_f32 + k_mul_sigmoid_scale_f32!)
+// Grid: T * h_v, Block: 128 threads (head_dim == 128)
+__global__ void k_gdn_rmsnorm_gate_batch_f32(float* __restrict__ o,       // [T * h_v, 128] in-place
+                                             const float* __restrict__ w, // [128]
+                                             const float* __restrict__ z, // [T * h_v, 128]
+                                             float eps) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    float* oh = o + (size_t) row * 128;
+    const float x = oh[tid];
+    float ss = x * x;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    __shared__ float smem[4];
+    if ((tid & 31) == 0) smem[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 4) ? smem[tid] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (tid == 0) smem[0] = rsqrtf(v * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+    const float zv = __ldg(z + (size_t) row * 128 + tid);
+    oh[tid] = (x * smem[0] * __ldg(w + tid)) * (2.0f / (1.0f + __expf(-zv)));
 }
 
 __global__ void k_rope_yarn_batch_f32(float* __restrict__ x, // [T, n_heads, head_stride]
@@ -7269,34 +7363,42 @@ k_mla_sparse_attn_splitk_4h_q8(const float* __restrict__ Qcur,
     for (int k = 0; k < 16; ++k) acc[k] = 0.0f;
     float m_max = -1e30f, l_sum = 0.0f;
 
-    __shared__ int4  s_kv4[4][32];
-    __shared__ char2 s_kr2[4][32];
-    __shared__ float s_sc[4][18];
+    __shared__ int4  s_kv4[2][4][32];
+    __shared__ char2 s_kr2[2][4][32];
+    __shared__ float s_sc[2][4][18];
 
     const int tk  = tid >> 6; // 0..3
     const int sub = tid & 63; // 0..63
     const int blk_kv = lane >> 1;
     const int blk_pe = 16 + (lane >> 4);
 
-    for (int s = s0; s < s1; s += 4) {
-        if (s + tk < s1) {
-            const int pos = sel_idx ? sel_idx[s + tk] : (s + tk);
+    auto load_tile = [&](int buf, int s_base) {
+        if (s_base + tk < s1) {
+            const int pos = sel_idx ? __ldg(sel_idx + s_base + tk) : (s_base + tk);
             const int8_t* q_row = kv_q + (size_t) pos * 576;
             if (sub < 32) {
-                s_kv4[tk][sub] = __ldg(reinterpret_cast<const int4*>(q_row) + sub);
+                s_kv4[buf][tk][sub] = __ldg(reinterpret_cast<const int4*>(q_row) + sub);
             } else {
-                s_kr2[tk][sub - 32] = __ldg(reinterpret_cast<const char2*>(q_row + 512) + (sub - 32));
+                s_kr2[buf][tk][sub - 32] = __ldg(reinterpret_cast<const char2*>(q_row + 512) + (sub - 32));
             }
             if (sub < 18) {
-                s_sc[tk][sub] = __half2float(__ldg(kv_s + (size_t) pos * 18 + sub));
+                s_sc[buf][tk][sub] = __half2float(__ldg(kv_s + (size_t) pos * 18 + sub));
             }
         }
-        __syncthreads();
+    };
+
+    int cur = 0;
+    if (s0 < s1) load_tile(0, s0);
+    __syncthreads();
+
+    for (int s = s0; s < s1; s += 4) {
+        const int nxt = cur ^ 1;
+        if (s + 4 < s1) load_tile(nxt, s + 4);
 
         const int nb = min(4, s1 - s);
         #pragma unroll
         for (int bi = 0; bi < nb; ++bi) {
-            const int4 v4 = s_kv4[bi][lane];
+            const int4 v4 = s_kv4[cur][bi][lane];
             const float b0  = (float) ((v4.x << 24) >> 24), b1  = (float) ((v4.x << 16) >> 24);
             const float b2  = (float) ((v4.x << 8)  >> 24), b3  = (float) (v4.x >> 24);
             const float b4  = (float) ((v4.y << 24) >> 24), b5  = (float) ((v4.y << 16) >> 24);
@@ -7305,9 +7407,9 @@ k_mla_sparse_attn_splitk_4h_q8(const float* __restrict__ Qcur,
             const float b10 = (float) ((v4.z << 8)  >> 24), b11 = (float) (v4.z >> 24);
             const float b12 = (float) ((v4.w << 24) >> 24), b13 = (float) ((v4.w << 16) >> 24);
             const float b14 = (float) ((v4.w << 8)  >> 24), b15 = (float) (v4.w >> 24);
-            const float sc = s_sc[bi][blk_kv];
-            const char2 kr2 = s_kr2[bi][lane];
-            const float sc_pe = s_sc[bi][blk_pe];
+            const float sc = s_sc[cur][bi][blk_kv];
+            const char2 kr2 = s_kr2[cur][bi][lane];
+            const float sc_pe = s_sc[cur][bi][blk_pe];
 
             float dot_kv =
                 qv0.x * b0  + qv0.y * b1  + qv0.z * b2  + qv0.w * b3  +
@@ -7335,6 +7437,7 @@ k_mla_sparse_attn_splitk_4h_q8(const float* __restrict__ Qcur,
             acc[12] = acc[12] * alpha + p_sc * b12; acc[13] = acc[13] * alpha + p_sc * b13;
             acc[14] = acc[14] * alpha + p_sc * b14; acc[15] = acc[15] * alpha + p_sc * b15;
         }
+        cur = nxt;
         __syncthreads();
     }
 

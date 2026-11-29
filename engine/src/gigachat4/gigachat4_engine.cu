@@ -1138,7 +1138,7 @@ struct Runtime {
 
         if (track_prof) prof.begin();
         {
-            const int split_k = (n_sel >= 256) ? 20 : 4;
+            const int split_k = (n_sel >= 256) ? 32 : 4;
             dim3 g_sk((int) hp.n_head / 4, split_k);
             if (kv_q) {
                 dim3 g_sk8((int) hp.n_head / 8, split_k);
@@ -1200,7 +1200,7 @@ struct Runtime {
         CKB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, dim, T, r,
                         &alpha, g.gate_down, r, pf_gn_mid, r, &beta, pf_gn_raw, dim));
         const int tot = T * dim;
-        k_gated_norm_apply_batch_f32<<<(tot + 255) / 256, 256, 0, st>>>(
+        k_gated_norm_apply_batch_f32<<<((tot >> 2) + 255) / 256, 256, 0, st>>>(
             pf_gn_norm, pf_gn_raw, out, residual_add, tot, post_scale);
     }
 
@@ -1284,10 +1284,9 @@ struct Runtime {
                         ssm_states[il], pf_conv_out, pf_gdn_gate, pf_gdn_beta, pf_gdn_out,
                         conv_ch, (int) hp.ssm_n_group, (int) hp.ssm_dt_rank, T, gdn_scale);
                 }
-                pf_prof.end(2); pf_prof.begin(); k_rmsnorm_heads_f32<<<T * (int) hp.ssm_dt_rank, 128, 0, st>>>(
-                    pf_gdn_out, L.ssm_norm, pf_gdn_out, (int) hp.ssm_d_state, hp.rms_eps);
-                const int tot_v = T * (int) hp.ssm_d_inner;
-                k_mul_sigmoid_scale_f32<<<(tot_v + 255) / 256, 256, 0, st>>>(pf_gdn_out, pf_z_gate, tot_v, 2.0f);
+                pf_prof.end(2); pf_prof.begin();
+                k_gdn_rmsnorm_gate_batch_f32<<<T * (int) hp.ssm_dt_rank, 128, 0, st>>>(
+                    pf_gdn_out, L.ssm_norm, pf_z_gate, hp.rms_eps);
                 linear_batch(L.ssm_out, pf_gdn_out, pf_attn_out, T); pf_prof.end(1);
             } else {
                 const float alpha_q = std::sqrt((float) hp.n_embd / (float) hp.n_lora_q);
@@ -2458,7 +2457,7 @@ struct Runtime {
             d_sel = sel_idx;
         }
 
-        const int split_k = use_sparse ? 20 : 4;
+        const int split_k = use_sparse ? 32 : 4;
         dim3 g_sk((int) hp.n_head / 4, split_k);
         if (kv_q) {
             dim3 g_sk8((int) hp.n_head / 8, split_k);
