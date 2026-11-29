@@ -142,3 +142,21 @@
   - **1M (`--max-context 1048576 --kv-q8`)**: **`--no-mtp` (`141.05 tok/s`) および `--mtp-spec 4` (`142.69 tok/s`, MTP-1 100%, 16/16 一致) の両方で V100 32GB 100% VRAM 起動・推論成功**。
   - **10K (`--bench-ctx 10240 --no-mtp`)**: FP16 `4,094.6 / 117.68 tok/s` vs `--kv-q8` **`3,932.1 / 117.11 tok/s`**。
   - **`compute-sanitizer --tool memcheck` (`--bench-ctx 2200 --kv-q8 --mtp-spec 4`)**: **0 errors**。
+
+### Phase 30–31: Inkling2 技術移植 — Volta ネイティブ `HMMA.884` Fused Grouped MoE (`BM=128`) + 直接 PTX `HMMA.884` Flash-Indexer + `pf_phase_arena` + `--serve` Prefix Cache
+- **参考元**: `engine/src/kernels/cuda/iq_kernels.cu` (`wmma_grouped_128_kernel`, Round 7/9) および `engine/src/inkling2/inkling2_kernels.cuh` (Round 6 `mma.sync.aligned.m8n8k4.row.col` + `LDS.128`)
+- **実装**:
+  1. **Volta ネイティブ `HMMA.884` Fused Grouped MoE Prefill (`BM=128`, 0 D2H 同期, 0 FP16 重み書出)**:
+     - `k_moe_build_tiles_bm64`（`BM=128` タイルリストを GPU 上で生成し、30 層分の `cudaStreamSynchronize` + D2H コピーを完全撤廃）。
+     - `k_moe_prefill_gu_swiglu_hmma_q4k`: `Q4_K` Gate+Up のオンザフライデクアント＋`HMMA.884`＋レジスタ内 SwiGLU+Clamp→FP16 出力を **1 起動**に融合（SMEM `36.9 KB` → 2 blk/SM）。
+     - `k_moe_prefill_down_hmma<12|14>`: `Q4_K`/`Q6_K` Down のオンザフライデクアント＋`HMMA.884`＋重み付き `atomicAdd` 直接 `pf_ffn_out` 出力を **1 起動**に融合（`~70 GB/チャンク` の FP16 重み往復と 34,560 回の cuBLAS/dequant 起動を完全消滅）。
+  2. **直接 PTX `HMMA.884` + `LDS.128` Flash-Indexer (`k_flash_indexer_wmma_f16`)**:
+     - C++ `wmma::mma_sync` を `hmma_m8n8k4_rc` + `uint4` (`LDS.128`) へ置換。
+  3. **共有 `pf_phase_arena`（`-1.85 GiB` VRAM）+ `--serve` GDN/KV Prefix Cache**:
+     - 1M コンテキストのまま `pf_chunk_cap` を `1920 → 4096` へ引き上げ、Host RAM `~50 MiB` の GDN 状態チェックポイントによりマルチターン Prefix Cache を実現。
+- **実測結果（Z170 Pc / V100 32GB / 100% GPU）**:
+  - **実コード 10K (`10,240 tok`, 192 エキスパート全活性, `--kv-q8`)**: `pf_moe_routed_tc` **`3,232.3 → 937.3 ms` (3.45×)**、全体 **`2,016.2 → 3,674.8 tok/s` (+82.3%)**（トークン完全一致）。
+  - **1M サーバー HTTP API 実コード (`18,042 tok`, コールド初回)**: **`3,358.8 tok/s`**（`5.37 s`、当初 1M 時の `~1,046 tok/s` から **3.21×**、Inkling-2-Mini V100 実文 `2,950–3,195 tok/s` を超過）。
+  - **1M サーバー Turn 2 Prefix Cache (`18,084 tok`)**: **`cached_tokens = 18,042` (99.8% 再利用)**、差分 42 tok を **`170.5 ms`（0.17 秒）** で処理。
+  - **合成 10K (`--bench-ctx 10240`, 無劣化 FP16)**: **`4,120.2 tok/s`**（自己ベスト更新、8/8 完全一致）。
+  - **64K `pf_mla_indexer`**: `6,141 → 5,842.9 ms` (`-298 ms`)。
