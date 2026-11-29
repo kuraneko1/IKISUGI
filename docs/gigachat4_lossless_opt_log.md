@@ -106,3 +106,19 @@
   - **1K `MTP-4`**: **`221.5 tok/s`**（受理率 `100.0%`）
   - **10K `MTP-4`**: `58.5 → 117.1 tok/s`（**2.00倍**、`B=1` 120.8 の 97%を維持）
   - **32K `MTP-4`**: `49.6 → 113.5 tok/s`（**2.29倍**、`B=1` 116.5 の 97%を維持）
+
+### Phase 28: Prefill 時 MTP 経路完全スキップ + 長コンテキスト `mla_part_out` 範囲外書込修正
+- **観測した問題**:
+  1. MTP 有効時の Prefill で全トークンに対し `pf_h_nextn` の `output_norm` と `forward_mtp_prefill_chunk`（射影 + RoPE + `mtp_kv_cache`/`mtp_idx_cache` 書込）が走っており、`10K` で `+9 ms`、`64K` で `+45 ms` のオーバーヘッドに加え、Decode 時の MTP 層も `pos > 2048` の重い DSA（64-head Indexer + Radix Top-2048）を実行していた。
+  2. `compute-sanitizer --tool memcheck` により、`mla_part_out`/`mla_part_m`/`mla_part_l` が `16` スプリット分しか確保されていないのに `run_mla_dsa`/`run_mla_dsa_dpos` が `split_k = 20` で書き込み（256 KB 範囲外書込）していたバグを検出。
+- **実施した修正・最適化**:
+  - `mla_part_out`/`mla_part_m`/`mla_part_l` の確保サイズを `16 → 32` スプリット分に修正（`compute-sanitizer` `memcheck` 0 errors / `initcheck` 0 errors 確認）。
+  - `STRATA_MTP_SKIP_PREFILL`（デフォルト `1`）を導入。Prefill 時は `forward_prefill_chunk(..., store_h_nextn=false)` として `--no-mtp` と 100% 同一の最終トークンのみ `output_norm` 経路に切り替え、`forward_mtp_prefill_chunk` を完全にスキップ。
+  - Decode 側の MTP 位置カウンタ `mtp_pos` を連続管理（スキップ時は `0` 開始、クールダウン時は進めない）することで、未初期化スロット読込を防ぎつつ長コンテキストでも MTP 層を超軽量な Dense Attention で動作させた。
+- **実測結果（100% GPU / 100% 無劣化）**:
+  - **10K Prefill**: `NO-MTP 2,499.6 ms (4,096.7 tok/s)` / `SKIP=0 2,508.8 ms (4,081.7 tok/s)` → **`SKIP=1 2,498.7 ms (4,098.2 tok/s)`**（Prefill オーバーヘッド完全ゼロ）
+  - **64K Prefill & Decode (`--max-new 32`)**:
+    - `NO-MTP`: Prefill `20,318.1 ms (3,225.5 tok/s)` / Decode `113.96 tok/s`
+    - `MTP-4 SKIP=0`: Prefill `20,363.1 ms (3,218.4 tok/s)` / Decode `125.33 tok/s` (`draft 25.7 ms`, acc `89.5%`)
+    - **`MTP-4 SKIP=1`**: Prefill **`20,305.6 ms (3,227.5 tok/s)`** / Decode **`126.39 tok/s`**（`draft 12.9 ms` へ **2.0× 高速化**、acc `88.2%`、**32/32 トークン完全一致**）
+  - **Short (`6 tok`, 256 生成)**: `SKIP=0 224.8 tok/s` (`99.0%` acc) / `SKIP=1 198.0 tok/s` (`91.7%` acc) — 短文プロンプトで先頭から最大受理率を優先したい場合は `STRATA_MTP_SKIP_PREFILL=0` で切替可能。

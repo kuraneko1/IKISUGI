@@ -696,9 +696,9 @@ struct Runtime {
         sel_idx = alloc<int32_t>(hp.idx_top_k);
         mla_ctx = alloc<float>(hp.n_head * hp.n_lora_kv);
         mla_vout = alloc<float>(hp.n_head * hp.head_v_mla);
-        mla_part_out = alloc<float>(hp.n_head * 16 * hp.n_lora_kv);
-        mla_part_m = alloc<float>(hp.n_head * 16);
-        mla_part_l = alloc<float>(hp.n_head * 16);
+        mla_part_out = alloc<float>(hp.n_head * 32 * hp.n_lora_kv);
+        mla_part_m = alloc<float>(hp.n_head * 32);
+        mla_part_l = alloc<float>(hp.n_head * 32);
 
         ffn_gate = alloc<float>(hp.n_ff_dense);
         ffn_up = alloc<float>(hp.n_ff_dense);
@@ -1014,7 +1014,7 @@ struct Runtime {
             pf_gn_norm, pf_gn_raw, out, residual_add, tot, post_scale);
     }
 
-    void forward_prefill_chunk(const int32_t* toks, int pos0, int T, bool compute_last_logits) {
+    void forward_prefill_chunk(const int32_t* toks, int pos0, int T, bool compute_last_logits, bool store_h_nextn = false) {
         const auto& hp = m->hp;
         const int conv_ch = (int) (hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state);
         const int d_nope = (int) (hp.head_k_mla - hp.n_rot);
@@ -1334,12 +1334,12 @@ struct Runtime {
             pf_prof.begin(); gated_rmsnorm_batch(pf_ffn_out, L.post_ffn_norm, pf_x, T, pf_res, 1.0f); pf_prof.end(0);
         }
 
-        if (m->mtp.present && pf_h_nextn) {
+        if (store_h_nextn && m->mtp.present && pf_h_nextn) {
             gated_rmsnorm_batch(pf_x, m->output_norm, pf_h_nextn, T);
         }
 
         if (compute_last_logits) {
-            if (m->mtp.present && pf_h_nextn) {
+            if (store_h_nextn && m->mtp.present && pf_h_nextn) {
                 CK(cudaMemcpyAsync(h_nextn, pf_h_nextn + (size_t) (T - 1) * hp.n_embd,
                                    (size_t) hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st));
             } else {
@@ -2706,14 +2706,16 @@ int run(int argc, char** argv) {
     // Prefill prompt (disable per-op sync profiling during prefill)
     rt.prof.enabled = false;
     rt.pf_prof.enabled = enable_pf_prof;
+    const bool skip_mtp_prefill = !(std::getenv("STRATA_MTP_SKIP_PREFILL") && std::getenv("STRATA_MTP_SKIP_PREFILL")[0] == '0');
     auto t_pp0 = Clock::now();
     if ((int) prompt_tokens.size() > 1) {
         const int n_p = (int) prompt_tokens.size();
         for (int pos0 = 0; pos0 < n_p; pos0 += Runtime::PF_CHUNK) {
             const int T = std::min(Runtime::PF_CHUNK, n_p - pos0);
             const bool is_last = (pos0 + T == n_p);
-            rt.forward_prefill_chunk(prompt_tokens.data() + pos0, pos0, T, is_last);
-            if (model.mtp.present) {
+            rt.forward_prefill_chunk(prompt_tokens.data() + pos0, pos0, T, is_last,
+                                     model.mtp.present && !skip_mtp_prefill);
+            if (model.mtp.present && !skip_mtp_prefill) {
                 const int T_mtp = is_last ? (T - 1) : T;
                 if (T_mtp > 0) {
                     rt.forward_mtp_prefill_chunk(prompt_tokens.data() + pos0 + 1, rt.pf_h_nextn, pos0, T_mtp);
@@ -2738,6 +2740,7 @@ int run(int argc, char** argv) {
     auto t_dec0 = Clock::now();
     int pos = (int) prompt_tokens.size();
     const int spec_k = (model.mtp.present && mtp_spec_k > 0) ? std::min(mtp_spec_k, Runtime::MAX_SPEC_K) : 0;
+    int mtp_pos = skip_mtp_prefill ? 0 : (pos - 1);
     int spec_steps = 0;
     double s_draft_ms = 0.0, s_ver_ms = 0.0;
     int s_b1_fallbacks = 0;
@@ -2779,7 +2782,7 @@ int run(int argc, char** argv) {
             float cum_p = 1.0f;
             for (int k = 0; k < k_lim; ++k) {
                 float pmax = 1.0f;
-                int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, pos - 1 + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
+                int32_t d_tok = rt.forward_mtp_step_graphed(cand[k], h_cur, mtp_pos + k, rt.mtp_h, conf_gate ? &pmax : nullptr);
                 h_cur = rt.mtp_h;
                 if (conf_gate) {
                     if (k == 0 && pmax < tau_min0) break;
@@ -2795,6 +2798,7 @@ int run(int argc, char** argv) {
                 // Early abort on low-confidence draft 0 -> run fast B=1 without wasting verify!
                 next_tok = rt.forward_token_graphed(next_tok, pos++);
                 gen.push_back(next_tok);
+                mtp_pos++;
                 s_b1_fallbacks++;
                 consec_abort++;
                 if (consec_abort >= 3) {
@@ -2852,12 +2856,13 @@ int run(int argc, char** argv) {
             CK(cudaMemcpyAsync(rt.h_nextn, rt.verify_h_nextn + (size_t) n_acc * model.hp.n_embd,
                                (size_t) model.hp.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, rt.st));
             pos += (n_acc + 1);
+            mtp_pos += (n_acc + 1);
         }
     } else {
         for (int step = 1; step < max_new; ++step) {
             int32_t mtp_pred = -1;
             if (model.mtp.present) {
-                mtp_pred = rt.forward_mtp_step(next_tok, rt.h_nextn, pos - 1, rt.mtp_h);
+                mtp_pred = rt.forward_mtp_step(next_tok, rt.h_nextn, mtp_pos++, rt.mtp_h);
                 mtp_total++;
             }
             if (!enable_prof) {
