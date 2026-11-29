@@ -260,3 +260,12 @@
   - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `136.32 → 137.83 tok/s` (`469.5 → 464.3 ms`, **+19.04 tok/s (+16.0%)** vs Baseline `118.79 tok/s`)
   - **Short `p2` Decode B=1 (`--no-mtp`)**: `154.40 → 157.01 tok/s` (`822.5 → 808.9 ms`)
   - **Short 16-tok Decode B=1**: `156.12 → 158.72 tok/s` (`96.1 → 94.5 ms`)
+
+## Phase 41 (2026-11-30) — Hardware-Coop MoE Router+Top8 (zero local-mem spill) + 9-Exp MoE Direct Q8_1 (-62 launches/tok, 142.1 tok/s @10K)
+- **Phase 41a (Lossless)**: Added `k_moe_router_topk_coop_f32` (`<<<64, 256>>>` hardware-cooperative kernel: 3 experts/CTA = 3× fewer `x` reads + Block-0 192-thread zero-spill SMEM 6-warp Top-8), replacing `k_moe_router_gemv_192b_f32` (`5.0 μs`) + `k_moe_sigmoid_topk_warp_f32` (`9.2 μs` local-mem spill) (`-31 launches/tok`).
+- **Phase 41b (Lossless)**: Upgraded `k_moe_q4k_gate_up_swiglu_9exp_f32` to 256 threads/CTA (32 rows/CTA = 1 exact `Q81BlockDev`, 2× fewer `s_xq_u32` SMEM loads) and fused `Q8_1` emission directly into `moe_act_q8_1`, eliminating `k_quantize_q8_1_batch_f32` (`-31 launches/tok`, `-0.080 ms/tok`, zero `moe_act` HBM traffic).
+- **Measured Results (100% GPU, FP16 16/16 exact parity, `compute-sanitizer --tool memcheck` 0 errors)**:
+  - **Decode launches/tok**: `615.0 → 553.0 launches/tok` (**`-62 launches/tok`**, **`-488 launches/tok` (-46.9%)** since Baseline `1,041.0`)
+  - **10K Decode B=1 (`--kv-q8 --no-mtp`, CUDA Graph)**: `137.83 → 142.10 tok/s` (`464.3 → 450.4 ms`, **+23.31 tok/s (+19.6%)** vs Baseline `118.79 tok/s`)
+  - **Short `p2` Decode B=1 (`--no-mtp`)**: `157.01 → 162.20 tok/s` (`808.9 → 783.0 ms`)
+  - **Short 16-tok Decode B=1**: `158.72 → 164.48 tok/s` (`94.5 → 91.2 ms`)

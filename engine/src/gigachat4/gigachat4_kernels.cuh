@@ -4654,6 +4654,127 @@ __global__ void k_moe_router_gemv_192b_f32(const float* __restrict__ W,
     }
 }
 
+// Phase 41a: Single-Launch Hardware-Cooperative MoE Router GEMV + Sigmoid + Top-8 (64 CTAs x 256 threads)
+// Replaces k_moe_router_gemv_192b_f32 (5.0 us) + k_moe_sigmoid_topk_warp_f32 (9.2 us, local-mem spill!)
+// with 1 launch (-31 launches/tok): 3 experts/CTA (3x fewer x reads) + zero-spill 6-warp SMEM Top-8!
+__global__ void __launch_bounds__(256, 2)
+k_moe_router_topk_coop_f32(const float* __restrict__ W,        // [192, n_in]
+                           const float* __restrict__ x,        // [n_in]
+                           const float* __restrict__ bias,     // [192] or nullptr
+                           float* __restrict__ logits_scratch, // [192]
+                           int32_t* __restrict__ out_ids,      // [top_k]
+                           float* __restrict__ out_w,          // [top_k]
+                           int n_in,
+                           int n_expert,
+                           int top_k,
+                           float scale) {
+    cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+    const int bid  = blockIdx.x;   // 0..63
+    const int tid  = threadIdx.x;  // 0..255
+    const int warp = tid >> 5;     // 0..7
+    const int lane = tid & 31;
+    const int n4   = n_in >> 2;
+    const int e0   = bid * 3;
+
+    const float4* x4  = reinterpret_cast<const float4*>(x);
+    const float4* w0  = reinterpret_cast<const float4*>(W + (size_t) (e0 + 0) * n_in);
+    const float4* w1  = reinterpret_cast<const float4*>(W + (size_t) (e0 + 1) * n_in);
+    const float4* w2  = reinterpret_cast<const float4*>(W + (size_t) (e0 + 2) * n_in);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        const float4 xv = __ldg(&x4[i]);
+        const float4 v0 = __ldg(&w0[i]);
+        const float4 v1 = __ldg(&w1[i]);
+        const float4 v2 = __ldg(&w2[i]);
+        a0 += v0.x * xv.x + v0.y * xv.y + v0.z * xv.z + v0.w * xv.w;
+        a1 += v1.x * xv.x + v1.y * xv.y + v1.z * xv.z + v1.w * xv.w;
+        a2 += v2.x * xv.x + v2.y * xv.y + v2.z * xv.z + v2.w * xv.w;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a0 += __shfl_down_sync(0xffffffffu, a0, off);
+        a1 += __shfl_down_sync(0xffffffffu, a1, off);
+        a2 += __shfl_down_sync(0xffffffffu, a2, off);
+    }
+    __shared__ float s_red[3][8];
+    if (lane == 0) { s_red[0][warp] = a0; s_red[1][warp] = a1; s_red[2][warp] = a2; }
+    __syncthreads();
+    if (warp < 3) {
+        float v = (lane < 8) ? s_red[warp][lane] : 0.0f;
+        v += __shfl_down_sync(0xffffffffu, v, 4);
+        v += __shfl_down_sync(0xffffffffu, v, 2);
+        v += __shfl_down_sync(0xffffffffu, v, 1);
+        if (lane == 0 && (e0 + warp) < n_expert) {
+            logits_scratch[e0 + warp] = v;
+        }
+    }
+
+    grid.sync();
+
+    // Block 0: 192-thread zero-spill SMEM Top-K (6 warps)
+    if (bid == 0) {
+        __shared__ float s_sc[256];
+        __shared__ float s_sig[256];
+        __shared__ float s_wsc[8];
+        __shared__ int   s_wid[8];
+        __shared__ int32_t s_sel_id[8];
+        __shared__ float   s_sel_w[8];
+
+        if (tid < n_expert) {
+            const float lg = logits_scratch[tid];
+            const float sg = 1.0f / (1.0f + __expf(-lg));
+            s_sig[tid] = sg;
+            s_sc[tid]  = sg + (bias ? __ldg(bias + tid) : 0.0f);
+        } else {
+            s_sig[tid] = 0.0f;
+            s_sc[tid]  = -1e30f;
+        }
+        __syncthreads();
+
+        float w_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float sc = s_sc[tid];
+            int   id = tid;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float o_sc = __shfl_down_sync(0xffffffffu, sc, off);
+                const int   o_id = __shfl_down_sync(0xffffffffu, id, off);
+                if (o_sc > sc || (o_sc == sc && o_id < id)) { sc = o_sc; id = o_id; }
+            }
+            if (lane == 0) { s_wsc[warp] = sc; s_wid[warp] = id; }
+            __syncthreads();
+            if (warp == 0) {
+                float b_sc = (lane < 6) ? s_wsc[lane] : -1e30f;
+                int   b_id = (lane < 6) ? s_wid[lane] : 999999;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    const float o_sc = __shfl_down_sync(0xffffffffu, b_sc, off);
+                    const int   o_id = __shfl_down_sync(0xffffffffu, b_id, off);
+                    if (o_sc > b_sc || (o_sc == b_sc && o_id < b_id)) { b_sc = o_sc; b_id = o_id; }
+                }
+                if (lane == 0) {
+                    const int win = (b_id >= 0 && b_id < n_expert) ? b_id : 0;
+                    s_sel_id[k] = win;
+                    s_sel_w[k]  = s_sig[win];
+                    s_sc[win]   = -1e30f;
+                    w_sum += s_sig[win];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid < top_k) {
+            // Broadcast w_sum from lane 0 via s_wsc[0]
+            if (tid == 0) s_wsc[0] = (w_sum > 1e-12f) ? (scale / w_sum) : 0.0f;
+        }
+        __syncthreads();
+        if (tid < top_k) {
+            out_ids[tid] = s_sel_id[tid];
+            out_w[tid]   = s_sel_w[tid] * s_wsc[0];
+        }
+    }
+}
+
 // 2. Zero-Register-Spill 8-Head Shared-KV Split-K Sparse MLA (stores Q in 9 KB __shared__ __half!)
 // Grid: (4 head-groups, split_k), Block: 256
 __global__ void __launch_bounds__(256, 2)
@@ -5379,28 +5500,30 @@ k_mla_sparse_attn_splitk_4h_batch_dpos_f16(const float* __restrict__ Qcur,
 // 1. Fused Gate+Up+SwiGLU for 8 Routed Experts (k=0..7) + 1 Shared Expert (k=8) in ONE launch!
 // Grid: ((n_ff_exp + 3) / 4, 9), Block: 128
 // Phase 34a: 128-bit uint4 coalesced Q4_K 9-Expert Gate+Up+SwiGLU (8 threads/row, 16 rows/CTA, block=128)
-__global__ void __launch_bounds__(128, 4)
+__global__ void __launch_bounds__(256, 2)
 k_moe_q4k_gate_up_swiglu_9exp_f32(const uint8_t* __restrict__ gate_exps,
                                   const uint8_t* __restrict__ up_exps,
                                   const uint8_t* __restrict__ gate_shexp,
                                   const uint8_t* __restrict__ up_shexp,
                                   const void* __restrict__ x_q8_1,
                                   const int32_t* __restrict__ moe_ids,
-                                  float* __restrict__ moe_act, // [9, n_ff_exp]
+                                  float* __restrict__ moe_act, // [9, n_ff_exp] (unused if out_q8_1 != nullptr)
                                   int n_embd,
                                   int n_ff_exp,
                                   size_t exp_bytes,
                                   float clamp_exp,
-                                  float clamp_sh) {
+                                  float clamp_sh,
+                                  Q81BlockDev* __restrict__ out_q8_1 = nullptr) {
     __shared__ uint32_t s_xq_u32[80 * 9];
+    __shared__ float    s_act[32];
     const int n_u32 = (n_embd / 32) * 9;
     const uint32_t* xq_u32 = reinterpret_cast<const uint32_t*>(x_q8_1);
-    for (int i = threadIdx.x; i < n_u32; i += 128) s_xq_u32[i] = xq_u32[i];
+    for (int i = threadIdx.x; i < n_u32; i += 256) s_xq_u32[i] = xq_u32[i];
     __syncthreads();
 
-    const int row_in_cta = threadIdx.x >> 3; // 0..15
+    const int row_in_cta = threadIdx.x >> 3; // 0..31
     const int t8         = threadIdx.x & 7;  // 0..7
-    const int row        = blockIdx.x * 16 + row_in_cta;
+    const int row        = blockIdx.x * 32 + row_in_cta;
     const int k          = blockIdx.y;       // 0..7 routed, 8 shared
     if (row >= n_ff_exp) return;
 
@@ -5495,7 +5618,30 @@ k_moe_q4k_gate_up_swiglu_9exp_f32(const uint8_t* __restrict__ gate_exps,
     if (t8 == 0) {
         float gc = fminf(ag, lim);
         float uc = fmaxf(-lim, fminf(lim, au));
-        moe_act[(size_t) k * n_ff_exp + row] = (gc / (1.0f + __expf(-gc))) * uc;
+        const float ov = (gc / (1.0f + __expf(-gc))) * uc;
+        if (out_q8_1) {
+            s_act[row_in_cta] = ov;
+        } else {
+            moe_act[(size_t) k * n_ff_exp + row] = ov;
+        }
+    }
+    if (out_q8_1) {
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            const float v = s_act[threadIdx.x];
+            float amax = fabsf(v);
+            float sum  = v;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                sum  += __shfl_xor_sync(0xffffffffu, sum, off);
+            }
+            const float d = amax / 127.0f;
+            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            Q81BlockDev& dst = out_q8_1[k * (n_ff_exp >> 5) + blockIdx.x];
+            dst.qs[threadIdx.x] = (int8_t) __float2int_rn(v * inv_d);
+            if (threadIdx.x == 0) dst.ds = __floats2half2_rn(d, sum);
+        }
     }
 }
 

@@ -2283,23 +2283,33 @@ struct Runtime {
                 prof.end(P_FFN_DENSE);
             } else {
                 prof.begin();
-                k_moe_router_gemv_192b_f32<<<(int) hp.n_expert, 256, 0, st>>>(
-                    L.ffn_gate_inp, norm_buf, moe_logits, (int) hp.n_embd);
-                k_moe_sigmoid_topk_warp_f32<<<1, 32, 0, st>>>(
-                    moe_logits, L.exp_probs_b, moe_ids, moe_w,
-                    (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
+                if (coop_norm_ok && hp.n_expert == 192 && hp.n_expert_used == 8) {
+                    const float* r_w = L.ffn_gate_inp;
+                    const float* r_x = norm_buf;
+                    const float* r_b = L.exp_probs_b;
+                    int r_in = (int) hp.n_embd, r_ne = (int) hp.n_expert, r_tk = (int) hp.n_expert_used;
+                    float r_sc = hp.expert_weights_scale;
+                    void* r_args[] = { &r_w, &r_x, &r_b, &moe_logits, &moe_ids, &moe_w, &r_in, &r_ne, &r_tk, &r_sc };
+                    CK(cudaLaunchCooperativeKernel((void*) k_moe_router_topk_coop_f32, dim3(64), dim3(256), r_args, 0, st));
+                } else {
+                    k_moe_router_gemv_192b_f32<<<(int) hp.n_expert, 256, 0, st>>>(
+                        L.ffn_gate_inp, norm_buf, moe_logits, (int) hp.n_embd);
+                    k_moe_sigmoid_topk_warp_f32<<<1, 32, 0, st>>>(
+                        moe_logits, L.exp_probs_b, moe_ids, moe_w,
+                        (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
+                }
                 prof.end(P_MOE_ROUTER);
 
                 // Phase 17 + 35c: Fused 9-Expert MoE (q8_1_scratch already quantized by ffn_norm!)
                 prof.begin();
-                dim3 g_gu(((int) hp.n_ff_exp + 15) / 16, (int) hp.n_expert_used + 1);
-                k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 128, 0, st>>>(
+                dim3 g_gu(((int) hp.n_ff_exp + 31) / 32, (int) hp.n_expert_used + 1);
+                k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 256, 0, st>>>(
                     (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                     (const uint8_t*) L.ffn_gate_shexp.d, (const uint8_t*) L.ffn_up_shexp.d,
                     q8_1_scratch, moe_ids, moe_act,
                     (int) hp.n_embd, (int) hp.n_ff_exp, L.gate_exp_bytes,
-                    hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp);
-                k_quantize_q8_1_batch_f32<<<((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32), 32, 0, st>>>(moe_act, reinterpret_cast<Q81BlockDev*>(moe_act_q8_1), ((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32));
+                    hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp,
+                    reinterpret_cast<Q81BlockDev*>(moe_act_q8_1));
                 dim3 g_dn(((int) hp.n_embd + 3) / 4);
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
@@ -2518,20 +2528,30 @@ struct Runtime {
                     ffn_gate, ffn_up, ffn_act, (int) hp.n_ff_dense, hp.swiglu_clamp_shexp);
                 linear(L.ffn_down, ffn_act, ffn_out);
             } else {
-                k_moe_router_gemv_192b_f32<<<(int) hp.n_expert, 256, 0, st>>>(
-                    L.ffn_gate_inp, norm_buf, moe_logits, (int) hp.n_embd);
-                k_moe_sigmoid_topk_warp_f32<<<1, 32, 0, st>>>(
-                    moe_logits, L.exp_probs_b, moe_ids, moe_w,
-                    (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
+                if (coop_norm_ok && hp.n_expert == 192 && hp.n_expert_used == 8) {
+                    const float* r_w = L.ffn_gate_inp;
+                    const float* r_x = norm_buf;
+                    const float* r_b = L.exp_probs_b;
+                    int r_in = (int) hp.n_embd, r_ne = (int) hp.n_expert, r_tk = (int) hp.n_expert_used;
+                    float r_sc = hp.expert_weights_scale;
+                    void* r_args[] = { &r_w, &r_x, &r_b, &moe_logits, &moe_ids, &moe_w, &r_in, &r_ne, &r_tk, &r_sc };
+                    CK(cudaLaunchCooperativeKernel((void*) k_moe_router_topk_coop_f32, dim3(64), dim3(256), r_args, 0, st));
+                } else {
+                    k_moe_router_gemv_192b_f32<<<(int) hp.n_expert, 256, 0, st>>>(
+                        L.ffn_gate_inp, norm_buf, moe_logits, (int) hp.n_embd);
+                    k_moe_sigmoid_topk_warp_f32<<<1, 32, 0, st>>>(
+                        moe_logits, L.exp_probs_b, moe_ids, moe_w,
+                        (int) hp.n_expert, (int) hp.n_expert_used, hp.expert_weights_scale);
+                }
 
-                dim3 g_gu(((int) hp.n_ff_exp + 15) / 16, (int) hp.n_expert_used + 1);
-                k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 128, 0, st>>>(
+                dim3 g_gu(((int) hp.n_ff_exp + 31) / 32, (int) hp.n_expert_used + 1);
+                k_moe_q4k_gate_up_swiglu_9exp_f32<<<g_gu, 256, 0, st>>>(
                     (const uint8_t*) L.ffn_gate_exps.d, (const uint8_t*) L.ffn_up_exps.d,
                     (const uint8_t*) L.ffn_gate_shexp.d, (const uint8_t*) L.ffn_up_shexp.d,
                     q8_1_scratch, moe_ids, moe_act,
                     (int) hp.n_embd, (int) hp.n_ff_exp, L.gate_exp_bytes,
-                    hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp);
-                k_quantize_q8_1_batch_f32<<<((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32), 32, 0, st>>>(moe_act, reinterpret_cast<Q81BlockDev*>(moe_act_q8_1), ((int) hp.n_expert_used + 1) * ((int) hp.n_ff_exp / 32));
+                    hp.swiglu_clamp_exp, hp.swiglu_clamp_shexp,
+                    reinterpret_cast<Q81BlockDev*>(moe_act_q8_1));
                 dim3 g_dn(((int) hp.n_embd + 3) / 4);
                 const int et = L.ffn_down_exps.type;
                 const int st_t = L.ffn_down_shexp.type;
