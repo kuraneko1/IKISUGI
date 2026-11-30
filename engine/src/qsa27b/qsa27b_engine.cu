@@ -68,6 +68,12 @@ struct Layer {
     const float* q_norm = nullptr;  // [256] f32
     const float* k_norm = nullptr;  // [256] f32
 
+    // QSA-MLA weights (Milestone 14)
+    Mat w_dkv, w_kr;                       // [5120, 384], [5120, 256]
+    const __half* w_kb_f16 = nullptr;      // [4, 384, 192] fused w_uk_gamma^T
+    const __half* w_uk_raw_f16 = nullptr;  // [4, 192, 384] unfused w_uk (for pre-quant inv_rms)
+    const __half* w_vb_f16 = nullptr;      // [4, 256, 384] w_uv
+
     // QSA v2 Indexer weights (f32)
     const float* idx_q_proj = nullptr;      // [512, N]
     const float* idx_k_proj = nullptr;      // [128, N]
@@ -102,6 +108,10 @@ struct Model {
     int idx_heads = 4;
     int idx_dim = 128;
     int idx_top_k = 2048;
+
+    bool is_mla = false;
+    int mla_rank = 0;
+    int mla_rope_heads = 0;
 
     float eps = 1e-6f;
     float rope_base = 1e7f;
@@ -160,6 +170,34 @@ struct Model {
         }
     }
 };
+
+static std::vector<float> dequant_to_host_f32(const strata::TensorInfo& t, const uint8_t* src) {
+    const size_t n = (size_t) t.elements();
+    std::vector<float> h(n);
+    if (t.type == 0) {
+        std::memcpy(h.data(), src, n * 4);
+    } else if (t.type == 1) {
+        for (size_t i = 0; i < n; ++i) h[i] = strata::fp16_to_fp32(strata::read_u16(src + 2 * i));
+    } else if (t.type == 30) {
+        for (size_t i = 0; i < n; ++i) h[i] = strata::bf16_to_fp32(strata::read_u16(src + 2 * i));
+    } else if (t.type == 8 && n % 32 == 0) {
+        for (size_t b = 0; b < n / 32; ++b) strata::dequantize_q8_0(src + b * 34, h.data() + b * 32);
+    } else {
+        std::fprintf(stderr, "strata-qsa27b: unsupported dequant type %u for %s\n", t.type, t.name.c_str());
+        std::exit(1);
+    }
+    return h;
+}
+
+static __half* upload_f16_vec(Model& m, const std::vector<float>& h) {
+    std::vector<__half> h16(h.size());
+    for (size_t i = 0; i < h.size(); ++i) h16[i] = __float2half(h[i]);
+    __half* d = nullptr;
+    CK(cudaMalloc(&d, h16.size() * 2));
+    CK(cudaMemcpy(d, h16.data(), h16.size() * 2, cudaMemcpyHostToDevice));
+    m.device_allocs.push_back(d);
+    return d;
+}
 
 static float* upload_f32(Model& m, const strata::TensorInfo& t, const uint8_t* src) {
     const size_t n = (size_t) t.elements();
@@ -228,6 +266,15 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
     m.idx_top_k = get_u("attention.indexer.top_k", 2048);
     m.eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
     m.rope_base = get_f("rope.freq_base", 1e7f);
+    m.mla_rank = get_u("attention.mla_kv_lora_rank", 0);
+    if (m.mla_rank > 0) {
+        m.is_mla = true;
+        m.mla_rope_heads = get_u("attention.mla_num_rope_heads", m.n_head_kv);
+        if (m.mla_rank != kMlaRank || m.mla_rope_heads != m.n_head_kv) {
+            err = "unsupported MLA config (expected rank=384, rope_heads=n_head_kv)";
+            return false;
+        }
+    }
 
     uint64_t vram_bytes = 0;
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
@@ -306,11 +353,40 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
         } else {
             y.qsa_idx = qi++;
             y.wq = mat(L("attn_q.weight"));
-            y.wk = mat(L("attn_k.weight"));
-            y.wv = mat(L("attn_v.weight"));
             y.wo = mat(L("attn_output.weight"));
             y.q_norm = f32(L("attn_q_norm.weight"));
             y.k_norm = f32(L("attn_k_norm.weight"));
+            if (!m.is_mla) {
+                y.wk = mat(L("attn_k.weight"));
+                y.wv = mat(L("attn_v.weight"));
+            } else {
+                y.w_dkv = mat(L("attn_kv_a_mqa.weight"));
+                y.w_kr = mat(L("attn_k_rope.weight"));
+                size_t skb = 0, svb = 0, skn = 0;
+                const auto* tkb = find(L("attn_k_b.weight"), skb);
+                const auto* tvb = find(L("attn_v_b.weight"), svb);
+                const auto* tkn = find(L("attn_k_norm.weight"), skn);
+                if (!tkb || !tvb || !tkn) return false;
+                auto h_kb = dequant_to_host_f32(*tkb, gm.shard(skb).tensor_data(*tkb));
+                auto h_vb = dequant_to_host_f32(*tvb, gm.shard(svb).tensor_data(*tvb));
+                auto h_kn = dequant_to_host_f32(*tkn, gm.shard(skn).tensor_data(*tkn));
+                y.w_kb_f16 = upload_f16_vec(m, h_kb);
+                y.w_vb_f16 = upload_f16_vec(m, h_vb);
+                // Reconstruct unfused w_uk_raw [4, 192, 384] from fused w_kb [4, 384, 192] / gamma_nope
+                const int nope_dim = m.head_dim - m.n_rot;
+                std::vector<float> h_uk_raw((size_t) m.n_head_kv * nope_dim * m.mla_rank);
+                for (int g = 0; g < m.n_head_kv; ++g) {
+                    for (int c = 0; c < m.mla_rank; ++c) {
+                        for (int d = 0; d < nope_dim; ++d) {
+                            const float gn = h_kn[m.n_rot + d];
+                            h_uk_raw[((size_t) g * nope_dim + d) * m.mla_rank + c] =
+                                h_kb[((size_t) g * m.mla_rank + c) * nope_dim + d] / gn;
+                        }
+                    }
+                }
+                y.w_uk_raw_f16 = upload_f16_vec(m, h_uk_raw);
+                vram_bytes += (h_kb.size() + h_vb.size() + h_uk_raw.size()) * 2;
+            }
             y.idx_q_proj = f32(L("indexer.q_proj.weight"));
             y.idx_k_proj = f32(L("indexer.k_proj.weight"));
             y.idx_q_norm = f32(L("indexer.q_norm.weight"));
@@ -393,6 +469,14 @@ public:
 
     // QSA FP16 KV cache + Indexer state
     std::vector<__half*> kc, vc;
+    // QSA-MLA compressed 3-buffer KV cache (Milestone 14: 744 B/tok/layer Q4_0, 936 B Q8_0)
+    bool mla_kv_q8 = false;
+    std::vector<uint8_t*> mla_c_kv;
+    std::vector<__half*> mla_k_rope;
+    std::vector<float*> mla_k_inv_rms;
+    float *mla_c_raw = nullptr, *mla_kr_raw = nullptr, *mla_u_f32 = nullptr;
+    float *mla_q_rope = nullptr, *mla_q_lat_f32 = nullptr, *mla_pacc = nullptr, *mla_ctx_f32 = nullptr;
+    __half *mla_c_f16 = nullptr, *mla_q_nope_f16 = nullptr, *mla_out_lat_f16 = nullptr;
     std::vector<__half*> idx_k_pre;
     std::vector<__half*> idx_pooled;
 
@@ -494,11 +578,39 @@ public:
         vc.resize((size_t) m->n_qsa);
         idx_k_pre.resize((size_t) m->n_qsa);
         idx_pooled.resize((size_t) m->n_qsa);
-        for (int i = 0; i < m->n_qsa; ++i) {
-            kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-            vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-            idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
-            idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+        if (m->is_mla) {
+            mla_c_kv.resize((size_t) m->n_qsa);
+            mla_k_rope.resize((size_t) m->n_qsa);
+            mla_k_inv_rms.resize((size_t) m->n_qsa);
+            const size_t c_row_bytes = mla_kv_q8 ? (size_t) kMlaQ8RowBytes : (size_t) kMlaQ4RowBytes;
+            for (int i = 0; i < m->n_qsa; ++i) {
+                mla_c_kv[i] = (uint8_t*) dalloc((size_t) ctx * c_row_bytes);
+                mla_k_rope[i] = (__half*) dalloc((size_t) HKV * ctx * m->n_rot * 2);
+                mla_k_inv_rms[i] = (float*) dalloc((size_t) HKV * ctx * 4);
+                idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
+                idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+            }
+            const int nope_dim = HD - m->n_rot;
+            mla_c_raw       = (float*) dalloc((size_t) T * kMlaRank * 4);
+            mla_c_f16       = (__half*) dalloc((size_t) T * kMlaRank * 2);
+            mla_kr_raw      = (float*) dalloc((size_t) T * HKV * m->n_rot * 4);
+            mla_u_f32       = (float*) dalloc((size_t) HKV * T * nope_dim * 4);
+            mla_q_rope      = (float*) dalloc((size_t) T * H * m->n_rot * 4);
+            mla_q_nope_f16  = (__half*) dalloc((size_t) H * T * nope_dim * 2);
+            mla_q_lat_f32   = (float*) dalloc((size_t) H * T * kMlaRank * 4);
+            mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * kMlaRank * 4);
+            mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
+            mla_ctx_f32     = (float*) dalloc((size_t) H * T * HD * 4);
+            const double kv_gib = (double) m->n_qsa * ctx * (c_row_bytes + HKV * m->n_rot * 2 + HKV * 4) / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (rank=%d, dr=%d, kv=%s, ctx=%d -> %.2f GiB KV)\n",
+                         m->mla_rank, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", ctx, kv_gib);
+        } else {
+            for (int i = 0; i < m->n_qsa; ++i) {
+                kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+                vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+                idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
+                idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+            }
         }
         for (int k = 0; k < 3; ++k) {
             snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaTopBlocks * sizeof(int32_t));
@@ -710,11 +822,37 @@ public:
         } else {
             const int qi = L.qsa_idx;
             apply(L.wq, qg, T);
-            apply(L.wk, kx, T);
-            apply(L.wv, vx, T);
-            k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
-                qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
-                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+            if (!m->is_mla) {
+                apply(L.wk, kx, T);
+                apply(L.wv, vx, T);
+                k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
+                    qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
+                    H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+            } else {
+                const int nope_dim = HD - m->n_rot;
+                const float one = 1.0f, zero = 0.0f;
+                apply(L.w_dkv, mla_c_raw, T);
+                apply(L.w_kr, mla_kr_raw, T);
+                k_mla_q_prep<<<dim3(H, T), kThreads, 0, st>>>(
+                    qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
+                    H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps);
+                k_f32_to_f16_flat<<<grid1((int64_t) T * kMlaRank), kThreads, 0, st>>>(
+                    mla_c_raw, mla_c_f16, (int64_t) T * kMlaRank);
+                // Pre-quant u_raw = w_uk_raw_f16 @ c_raw for Exact KNorm inv_rms
+                if (cublasGemmStridedBatchedEx(
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, nope_dim, T, kMlaRank,
+                        &one, L.w_uk_raw_f16, CUDA_R_16F, kMlaRank, (long long) nope_dim * kMlaRank,
+                        mla_c_f16, CUDA_R_16F, kMlaRank, 0LL,
+                        &zero, mla_u_f32, CUDA_R_32F, nope_dim, (long long) T * nope_dim,
+                        HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "strata-qsa27b: MLA cublas u_raw failed\n");
+                    std::exit(1);
+                }
+                k_mla_kv_write<<<T, kMlaRank, 0, st>>>(
+                    mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
+                    mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8);
+            }
 
             // QSA v2 Indexer
             f32mm(L.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
@@ -765,7 +903,40 @@ public:
                 }
             }
 
-            if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+            if (m->is_mla) {
+                const int G = H / HKV;
+                const int nope_dim = HD - m->n_rot;
+                const float one = 1.0f, zero = 0.0f;
+                // 1. Query absorption: q_lat = w_kb_f16 @ q_nope_f16
+                if (cublasGemmStridedBatchedEx(
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G * T, nope_dim,
+                        &one, L.w_kb_f16, CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                        mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * T) * nope_dim,
+                        &zero, mla_q_lat_f32, CUDA_R_32F, kMlaRank, (long long) (G * T) * kMlaRank,
+                        HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "strata-qsa27b: MLA cublas q_lat failed\n");
+                    std::exit(1);
+                }
+                // 2. Split-K Sparse Absorbed MLA Attention (Q4_0 / Q8_0)
+                k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), kMlaRank, 0, st>>>(
+                    mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                    1.0f / sqrtf((float) HD), mla_kv_q8);
+                k_qsa_mla_sparse_attn_merge<<<H * T, kMlaRank, 0, st>>>(
+                    mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T);
+                // 3. Value reconstruction: ctx = w_vb_f16 @ out_lat_f16
+                if (cublasGemmStridedBatchedEx(
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * T, kMlaRank,
+                        &one, L.w_vb_f16, CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
+                        mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                        &zero, mla_ctx_f32, CUDA_R_32F, HD, (long long) (G * T) * HD,
+                        HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "strata-qsa27b: MLA cublas v_proj failed\n");
+                    std::exit(1);
+                }
+                // 4. Unpack & apply sigmoid(gate)
+                k_mla_v_gate_unpack<<<dim3(H, T), HD, 0, st>>>(mla_ctx_f32, gate, att, H, HKV, T, HD);
+            } else if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
                 // Milestone 9: Volta HMMA.884 Tensor Core Dense Causal Prefill Attention
                 const int G = H / HKV;
                 const int L_cur = p0 + T;
@@ -1239,6 +1410,7 @@ int run(int argc, char** argv) {
     bool adaptive_spec = true;
     bool use_mtp = false;
     bool dfly2_q8 = false;
+    bool mla_kv_q8 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1249,6 +1421,7 @@ int run(int argc, char** argv) {
         if (a == "-m" || a == "--model") model_path = need();
         else if (a == "--dfly2") dfly2_path = need();
         else if (a == "--dfly2-q8") dfly2_q8 = true;
+        else if (a == "--mla-kv-q8") mla_kv_q8 = true;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
@@ -1285,7 +1458,7 @@ int run(int argc, char** argv) {
     Engine eng;
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
-    eng.gemm_t = gemm_t; eng.do_profile = do_profile;
+    eng.gemm_t = gemm_t; eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");

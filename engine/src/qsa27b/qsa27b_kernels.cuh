@@ -1490,4 +1490,299 @@ __global__ void k_qsa_v2_trivial_topk(int32_t* __restrict__ top_blocks,
     if (threadIdx.x == 0) n_sel[t] = k;
 }
 
+
+// ---- Milestone 14: Native QSA-MLA (384 Q4_0/Q8_0 + dr=4 + Exact KNorm) Kernels ----
+
+static constexpr int kMlaRank = 384;
+static constexpr int kMlaQ4RowBytes = (kMlaRank / 32) * 18;  // 216 B
+static constexpr int kMlaQ8RowBytes = (kMlaRank / 32) * 34;  // 408 B
+
+// Pack & prepare Q for MLA: applies q_norm, extracts gate, applies RoPE to [:64],
+// outputs q_rope [T, H, 64] (F32) and q_nope_f16 [HKV, G*T, 192] (F16, grouped by KV head).
+__global__ void k_mla_q_prep(const float* __restrict__ qg, const float* __restrict__ qw,
+                             float* __restrict__ q_rope, __half* __restrict__ q_nope_f16,
+                             float* __restrict__ gate, int H, int HKV, int HD, int n_rot,
+                             const int32_t* __restrict__ d_pos, int T, float base, float eps) {
+    const int pos0 = *d_pos;
+    __shared__ float sh[32];
+    __shared__ float buf[256];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    const int i = threadIdx.x;
+    const float* src = qg + ((size_t) t * H + h) * 2 * HD;
+    const float v0 = (i < HD) ? src[i] : 0.0f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * qw[i];
+    __syncthreads();
+    if (i >= HD) return;
+
+    gate[((size_t) t * H + h) * HD + i] = src[HD + i];
+
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = (i < half) ? i : (i - half);
+        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        const float v = (i < half) ? (buf[i] * cs - buf[i + half] * sn) : (buf[i - half] * sn + buf[i] * cs);
+        q_rope[((size_t) t * H + h) * n_rot + i] = v;
+    } else {
+        const int G = H / HKV;
+        const int g = h / G;
+        const int gh = h % G;
+        const int nope_dim = HD - n_rot;
+        q_nope_f16[(((size_t) g * (G * T)) + (size_t) t * G + gh) * nope_dim + (i - n_rot)] = __float2half(buf[i]);
+    }
+}
+
+// Convert F32 [T, 384] -> F16 [T, 384] for batched cuBLAS u_raw = w_uk_raw @ c_raw
+__global__ void k_f32_to_f16_flat(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = __float2half(src[idx]);
+}
+
+// Write compressed MLA KV cache:
+//  - Quantizes c_raw [T, 384] -> Q4_0 (216 B/tok) or Q8_0 (408 B/tok) into mla_c_kv
+//  - Computes exact pre-quant FP32 inv_rms[g] from (kr_raw[t,g,:64], u_raw[g,t,:192]) -> mla_k_inv_rms
+//  - Applies k_norm[:64] + RoPE to kr_raw -> F16 into mla_k_rope [HKV, ctx, 64]
+__global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __restrict__ kr_raw,
+                               const float* __restrict__ u_raw, const float* __restrict__ kw,
+                               uint8_t* __restrict__ c_kv_cache, __half* __restrict__ k_rope_cache,
+                               float* __restrict__ k_inv_rms_cache,
+                               const int32_t* __restrict__ d_pos, int T, int ctx, int HKV, int HD, int n_rot,
+                               float base, float eps, bool use_q8) {
+    const int pos0 = *d_pos;
+    const int t = blockIdx.x;
+    const int pos = pos0 + t;
+    if (pos >= ctx) return;
+
+    const int tid = threadIdx.x;   // 0..383 (12 warps)
+    const int warp = tid >> 5;     // 0..11
+    const int lane = tid & 31;     // 0..31
+
+    // Step A: Quantize c_raw[t, 0..383] (1 warp per 32-element block)
+    const float x = c_raw[(size_t) t * kMlaRank + tid];
+    if (!use_q8) {
+        // GGML Q4_0: 18 B/block (2B fp16 d + 16B nibbles)
+        float mx = x;
+        float amx = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ox = __shfl_xor_sync(0xffffffffu, mx, o);
+            const float oa = __shfl_xor_sync(0xffffffffu, amx, o);
+            if (oa > amx) { amx = oa; mx = ox; }
+        }
+        const __half d_h = __float2half(mx / -8.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = (int) floorf(x * inv_d + 8.5f);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        uint8_t* dst = c_kv_cache + (size_t) pos * kMlaQ4RowBytes + (size_t) warp * 18;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        if (lane < 16) {
+            dst[2 + lane] = (uint8_t) ((q & 0xF) | ((q_hi & 0xF) << 4));
+        }
+    } else {
+        // GGML Q8_0: 34 B/block (2B fp16 d + 32B int8)
+        float amx = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, o));
+        const __half d_h = __float2half(amx / 127.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = (int) rintf(x * inv_d);
+        q = q < -128 ? -128 : (q > 127 ? 127 : q);
+        uint8_t* dst = c_kv_cache + (size_t) pos * kMlaQ8RowBytes + (size_t) warp * 34;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        dst[2 + lane] = (uint8_t) ((int8_t) q);
+    }
+
+    // Step B: First 4 warps handle the 4 KV heads (Exact pre-quant FP32 inv_rms + RoPE k_rope F16)
+    if (warp < HKV) {
+        const int g = warp;
+        const int nope_dim = HD - n_rot;  // 192
+        const float* kr_g = kr_raw + ((size_t) t * HKV + g) * n_rot;
+        const float* u_g  = u_raw  + ((size_t) g * T + t) * nope_dim;
+
+        // Sum of squares over 64 rope + 192 nope = 256 dims (each lane handles 2 rope + 6 nope)
+        const float r0 = kr_g[lane];
+        const float r1 = kr_g[lane + 32];
+        float ss = r0 * r0 + r1 * r1;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const float uv = u_g[k * 32 + lane];
+            ss = fmaf(uv, uv, ss);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if (lane == 0) {
+            k_inv_rms_cache[(size_t) g * ctx + pos] = rsqrtf(ss / (float) HD + eps);
+        }
+
+        // Apply effective k_norm[:64] (already +1.0 in GGUF!) + RoPE (half = 32 == warp size!)
+        const float g0 = r0 * kw[lane];
+        const float g1 = r1 * kw[lane + 32];
+        const float theta = (float) pos * powf(base, -2.0f * (float) lane / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        __half* kr_dst = k_rope_cache + ((size_t) g * ctx + pos) * n_rot;
+        kr_dst[lane]      = __float2half(g0 * cs - g1 * sn);
+        kr_dst[lane + 32] = __float2half(g0 * sn + g1 * cs);
+    }
+}
+
+// Split-K Sparse Absorbed MLA Attention (384 threads = 12 warps, 1 warp per Q4_0/Q8_0 block!)
+// Zero register spill (1 acc reg/thread), zero 4-byte misalignment, FP32 inv_rms.
+__global__ void k_qsa_mla_sparse_attn_part(
+    const float* __restrict__ q_rope,         // [T, H, 64]
+    const float* __restrict__ q_lat,          // [HKV, G*T, 384]
+    const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
+    const __half* __restrict__ k_rope_cache,  // [HKV, ctx, 64]
+    const float* __restrict__ k_inv_rms,      // [HKV, ctx]
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    float* __restrict__ pacc,                 // [H*T*splits, 384]
+    float* __restrict__ pm,                   // [H*T*splits]
+    float* __restrict__ pl,                   // [H*T*splits]
+    const int32_t* __restrict__ d_pos,
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8) {
+    const int pos0 = *d_pos;
+    __shared__ float sh[32];
+    const int sp = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = row / H;
+    const int h = row % H;
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const int pos = pos0 + t;
+
+    const int i = threadIdx.x;  // 0..383
+    const int warp = i >> 5;    // 0..11
+    const int lane = i & 31;    // 0..31
+
+    const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * kMlaRank + i];
+    const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
+
+    const __half* KR_h = k_rope_cache + (size_t) kvh * ctx * 64;
+    const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
+    const int32_t* blks = top_blocks + (size_t) t * top_k;
+    const int n_sel = n_sel_arr[t];
+
+    const int b_per_sp = (n_sel + kQsaAttnSplits - 1) / kQsaAttnSplits;
+    const int b0 = sp * b_per_sp;
+    const int b1 = min(n_sel, b0 + b_per_sp);
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+
+    auto attend_token = [&](int p) {
+        float c_val;
+        if (!use_q8) {
+            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+            const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const float d = __half2float(__ushort_as_half(raw));
+            const uint8_t qb = blk[2 + (lane & 15)];
+            const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+            c_val = (float) (q - 8) * d;
+        } else {
+            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+            const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const float d = __half2float(__ushort_as_half(raw));
+            c_val = (float) ((int8_t) blk[2 + lane]) * d;
+        }
+        float term = ql_i * c_val;
+        if (i < 64) {
+            term = fmaf(qr_i, __half2float(KR_h[(size_t) p * 64 + i]), term);
+        }
+        const float dot = block_sum(term, sh);
+        const float score = dot * IR_h[p] * scale;
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = __expf(m_max - m_new);
+        const float w = __expf(score - m_new);
+        acc = acc * alpha + w * c_val;
+        l_sum = l_sum * alpha + w;
+        m_max = m_new;
+    };
+
+    for (int bi = b0; bi < b1; ++bi) {
+        const int p0 = blks[bi] * kQsaBlock;
+        attend_token(p0);
+        attend_token(p0 + 1);
+        attend_token(p0 + 2);
+        attend_token(p0 + 3);
+    }
+
+    if (sp == 0) {
+        const int tail_start = (pos / kQsaBlock) * kQsaBlock;
+        for (int p = tail_start; p <= pos; ++p) attend_token(p);
+    }
+
+    const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
+    pacc[pidx * kMlaRank + i] = acc;
+    if (i == 0) {
+        pm[pidx] = m_max;
+        pl[pidx] = l_sum;
+    }
+}
+
+// Merge Split-K MLA latent outputs into F16 [HKV, G*T, 384] (grouped by KV head for cuBLAS W_uv)
+__global__ void k_qsa_mla_sparse_attn_merge(const float* __restrict__ pacc, const float* __restrict__ pm,
+                                            const float* __restrict__ pl, __half* __restrict__ out_lat_f16,
+                                            int H, int HKV, int T) {
+    const int row = blockIdx.x;
+    const int i = threadIdx.x;  // 0..383
+    const int t = row / H;
+    const int h = row % H;
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const size_t base = (size_t) row * kQsaAttnSplits;
+
+    float m_all = -1e30f;
+#pragma unroll
+    for (int sp = 0; sp < kQsaAttnSplits; ++sp) {
+        if (pl[base + sp] > 0.0f) m_all = fmaxf(m_all, pm[base + sp]);
+    }
+    float l_all = 0.0f;
+    float acc = 0.0f;
+#pragma unroll
+    for (int sp = 0; sp < kQsaAttnSplits; ++sp) {
+        const float lsp = pl[base + sp];
+        if (lsp > 0.0f) {
+            const float w = __expf(pm[base + sp] - m_all);
+            l_all += lsp * w;
+            acc += pacc[(base + sp) * kMlaRank + i] * w;
+        }
+    }
+    const float o = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+    out_lat_f16[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * kMlaRank + i] = __float2half(o);
+}
+
+// Unpack cuBLAS ctx [HKV, G*T, 256] -> multiply sigmoid(gate) -> att [T, H, 256]
+__global__ void k_mla_v_gate_unpack(const float* __restrict__ ctx_f32, const float* __restrict__ gate,
+                                    float* __restrict__ att, int H, int HKV, int T, int HD) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;  // 0..255
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const float v = ctx_f32[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * HD + i];
+    const float g = d_sigm(gate[((size_t) t * H + h) * HD + i]);
+    att[((size_t) t * H + h) * HD + i] = v * g;
+}
+
 }  // namespace strata::qsa27b
