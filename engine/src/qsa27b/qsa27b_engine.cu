@@ -2,6 +2,7 @@
 // Built on Strata's sm_70 native MMVQ & prefill GEMM primitives.
 #include "strata/qsa27b/engine.hpp"
 #include "dfly2_drafter.cuh"
+#include "qsa27b_hmma.cuh"
 #include "qsa27b_kernels.cuh"
 
 #include "strata/artifact/dequant.hpp"
@@ -358,6 +359,7 @@ public:
     int32_t* d_ver_n_sel[3] = {nullptr, nullptr, nullptr};
     int32_t* d_pos = nullptr;
     bool use_cuda_graph = true;
+    bool use_hmma_verify = false;
     cudaGraphExec_t graph_dec = nullptr;
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
@@ -529,18 +531,25 @@ public:
         if (T > gemm_t) {
             k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
             q8_il_cols = 0;
-        } else if (T >= 2 && T <= 4) {
-            K::native_quantize_q8_1_il(xin, q8, q8_il, n_in, T, st);
-            q8_il_cols = T;
         } else {
-            K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
-            q8_il_cols = 0;
+            if (use_hmma_verify && T >= 2 && T <= kMaxVerify) {
+                k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
+            }
+            if (T >= 2 && T <= 4) {
+                K::native_quantize_q8_1_il(xin, q8, q8_il, n_in, T, st);
+                q8_il_cols = T;
+            } else {
+                K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
+                q8_il_cols = 0;
+            }
         }
     }
 
     void apply(const Mat& w, float* out, int T) {
         if (T > gemm_t) {
             gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+        } else if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(w.type, w.n_in)) {
+            launch_hmma_verify_gemm(w.type, w.d, x16, out, w.n_in, w.n_out, T, st);
         } else if (T >= 2 && T <= 4 && q8_il_cols == T && K::native_mmvq_il_supported(w.type, T, w.n_out)) {
             K::native_mmvq_il(w.type, w.d, q8, q8_il, out, w.n_in, w.n_out, T, st);
         } else {
@@ -668,7 +677,10 @@ public:
         prep(h, N, T);
         apply(L.ffn_gate, ff_g, T);
         apply(L.ffn_up, ff_u, T);
-        if (T <= gemm_t) {
+        if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(L.ffn_down.type, FF)) {
+            k_swiglu_f16<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, x16, (int64_t) T * FF);
+            launch_hmma_verify_gemm(L.ffn_down.type, L.ffn_down.d, x16, y, FF, N, T, st);
+        } else if (T <= gemm_t) {
             K::native_swiglu_quantize_q8_1(ff_g, ff_u, q8, FF, T, st);
             if (T >= 2 && T <= 4 && K::native_mmvq_il_supported(L.ffn_down.type, T, L.ffn_down.n_out)) {
                 K::native_q8_1_interleave(q8, q8_il, FF, T, st);
@@ -922,6 +934,7 @@ int run(int argc, char** argv) {
     bool fast_multi = false;
     int max_drafts = kDfly2Gamma;
     float draft_thresh = 0.55f;
+    bool use_hmma = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -939,6 +952,7 @@ int run(int argc, char** argv) {
         else if (a == "--bench-tg") bench_tg = std::stoi(need());
         else if (a == "--gemm-t") gemm_t = std::stoi(need());
         else if (a == "--profile") do_profile = true;
+        else if (a == "--hmma") use_hmma = true;
         else if (a == "--fast-multi") fast_multi = true;
         else if (a == "--max-drafts") max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma);
         else if (a == "--draft-thresh") draft_thresh = std::stof(need());
@@ -963,7 +977,8 @@ int run(int argc, char** argv) {
     Engine eng;
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
-    eng.gemm_t = gemm_t; eng.do_profile = do_profile; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh;
+    eng.gemm_t = gemm_t; eng.do_profile = do_profile;
+    eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
