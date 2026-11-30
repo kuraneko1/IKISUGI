@@ -192,7 +192,7 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r) s[r] = __ldcs(&base[r * row_stride]);
     for (int t = 0; t < T; ++t) {
         const float* ht = h + (size_t) t * C;
         if (tid < S) {
@@ -208,29 +208,37 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
         __syncthreads();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (ht[2 * h_k * S + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
-        float o = 0.0f;
+        if (y == nullptr) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            }
+            if (t + 1 < T) __syncthreads();
+        } else {
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+                o = fmaf(s[r], sq[rg * RPG + r], o);
+            }
+            red_o[rg][col] = o;
+            __syncthreads();
+            float oc = 0.0f, sq_part = 0.0f;
+            if (rg == 0) {
+                oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+                sq_part = oc * oc;
+            }
+            for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+            if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+            __syncthreads();
+            if (rg == 0) {
+                const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+                const float scale = rsqrtf(ss / (float) S + eps);
+                const float zz = z[(size_t) t * ZV + head * S + col];
+                y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * d_silu(zz);
+            }
+            __syncthreads();
         }
-        red_o[rg][col] = o;
-        __syncthreads();
-        float oc = 0.0f, sq_part = 0.0f;
-        if (rg == 0) {
-            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
-            sq_part = oc * oc;
-        }
-        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
-        __syncthreads();
-        if (rg == 0 && y != nullptr) {
-            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-            const float scale = rsqrtf(ss / (float) S + eps);
-            const float zz = z[(size_t) t * ZV + head * S + col];
-            y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * d_silu(zz);
-        }
-        __syncthreads();
     }
     if (!write) return;
 #pragma unroll

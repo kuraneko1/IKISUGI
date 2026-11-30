@@ -332,6 +332,10 @@ public:
     int pos = 0;
 
     cudaStream_t st = nullptr;
+    cudaStream_t st_gdn = nullptr;
+    cudaEvent_t ev_ver_done = nullptr;
+    cudaEvent_t ev_gdn_done = nullptr;
+    bool gdn_async_pending = false;
     cublasHandle_t blas = nullptr;
     strata::prefill::Gemm gemm;
 
@@ -373,7 +377,7 @@ public:
     void* q8_il = nullptr;
     int q8_il_cols = 0;
 
-    std::vector<float> h_embd;
+    float* h_embd_pin = nullptr;
     std::vector<void*> allocs;
 
     void* dalloc(size_t bytes) {
@@ -390,6 +394,9 @@ public:
         max_blks = (ctx + kQsaBlock - 1) / kQsaBlock;
 
         CK(cudaStreamCreate(&st));
+        CK(cudaStreamCreateWithFlags(&st_gdn, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_ver_done, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_gdn_done, cudaEventDisableTiming));
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetStream(blas, st);
         std::string gerr;
@@ -480,7 +487,7 @@ public:
         q8 = dalloc(K::native_q8_1_bytes(max_in, kMaxMmvqT));
         q8_il = dalloc(K::native_q8_1_il_bytes(max_in, 4));
 
-        h_embd.resize((size_t) T * N);
+        CK(cudaHostAlloc(&h_embd_pin, (size_t) T * N * sizeof(float), cudaHostAllocDefault));
         reset();
 
         size_t fr = 0, tot = 0;
@@ -493,6 +500,10 @@ public:
     ~Engine() {
         for (void* p : allocs) cudaFree(p);
         if (blas) cublasDestroy(blas);
+        if (h_embd_pin) cudaFreeHost(h_embd_pin);
+        if (ev_ver_done) cudaEventDestroy(ev_ver_done);
+        if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
+        if (st_gdn) cudaStreamDestroy(st_gdn);
         if (st) cudaStreamDestroy(st);
     }
 
@@ -654,10 +665,18 @@ public:
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }
 
+    void wait_async_gdn() {
+        if (gdn_async_pending) {
+            CK(cudaStreamWaitEvent(st, ev_gdn_done, 0));
+            gdn_async_pending = false;
+        }
+    }
+
     void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
+        wait_async_gdn();
         const int N = m->n_embd;
-        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd.data() + (size_t) t * N);
-        CK(cudaMemcpyAsync(x, h_embd.data(), (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
+        CK(cudaMemcpyAsync(x, h_embd_pin, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
 
         static bool did_vprof = false;
         const bool vp = do_profile && verify && !did_vprof;
@@ -697,15 +716,20 @@ public:
 
     void commit_verify(int n_kept) {
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
+        // Overlap 48-layer GDN state commit asynchronously on st_gdn behind next round DFly2 drafting (ninfer-volta pattern)!
+        CK(cudaEventRecord(ev_ver_done, st));
+        CK(cudaStreamWaitEvent(st_gdn, ev_ver_done, 0));
         for (int i = 0; i < m->n_gdn; ++i) {
             const Layer* lp = nullptr;
             for (const auto& L : m->layers) {
                 if (!L.is_qsa && L.gdn_idx == i) { lp = &L; break; }
             }
-            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
-            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
-                                                   nullptr, HK, HV, n_kept, true);
+            k_conv_seq<<<C / 128, 128, 0, st_gdn>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
+            k_gdn_seq<<<HV, dim3(128, 4), 0, st_gdn>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
+                                                       nullptr, HK, HV, n_kept, true);
         }
+        CK(cudaEventRecord(ev_gdn_done, st_gdn));
+        gdn_async_pending = true;
         // Save last_hidden & paired top_blocks from accepted row (n_kept - 1)
         const int row = n_kept - 1;
         CK(cudaMemcpyAsync(d_last_h, x + (size_t) row * m->n_embd, (size_t) m->n_embd * 4, cudaMemcpyDeviceToDevice, st));
@@ -753,8 +777,8 @@ public:
         __half* vc_p[3] = {vc[12], vc[13], vc[14]};
 
         // 1. Upload anchor embedding
-        m->dequant_embd(anchor_tok, h_embd.data());
-        CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
+        m->dequant_embd(anchor_tok, h_embd_pin);
+        CK(cudaMemcpyAsync(d_tok_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
 
         const auto tp0 = Clock::now();
         df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
@@ -767,8 +791,8 @@ public:
         int n_draft = 0;
         for (int s = 1; s <= max_drafts; ++s) {
             if (s > 1) {
-                m->dequant_embd(cand[s - 1], h_embd.data());
-                CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
+                m->dequant_embd(cand[s - 1], h_embd_pin);
+                CK(cudaMemcpyAsync(d_tok_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
             }
             const auto tc0 = Clock::now();
             const float* dh = df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
