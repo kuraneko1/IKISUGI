@@ -323,6 +323,11 @@ class Engine {
 public:
     int gemm_t = 8;
     bool do_profile = false;
+    bool adaptive_spec = true;
+    // Strata hy4_spec.hip.h-style online cost model (ms)
+    double ema_bb_ms = 5.1;
+    double ema_slot_ms = 1.0;
+    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 26.8, 30.8, 33.2, 35.6, 38.2, 41.0};
      static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
@@ -908,6 +913,7 @@ public:
         cand[0] = anchor_tok;
         double c_ms = 0, h_ms = 0;
         int n_draft = 0;
+        double surv = 1.0, exp_acc = 0.0;
         for (int s = 1; s <= max_drafts; ++s) {
             if (s > 1) {
                 m->dequant_embd(cand[s - 1], h_embd_pin);
@@ -939,8 +945,19 @@ public:
             c_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             h_ms += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
             if (draft_thresh > 0.0f && d_p < draft_thresh) {
-                // Early-stop drafting when drafter confidence drops below threshold!
                 break;
+            }
+            if (adaptive_spec) {
+                const double surv_next = surv * (double) d_p;
+                const double E_cur = 1.0 + exp_acc;
+                const double E_nxt = 1.0 + exp_acc + surv_next;
+                const double cost_cur = ema_bb_ms + (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
+                const double cost_nxt = ema_bb_ms + (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+                if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
+                    break;
+                }
+                surv = surv_next;
+                exp_acc += surv_next;
             }
             cand[s] = d_tok;
             n_draft = s;
@@ -974,6 +991,11 @@ public:
         prof_head_ms += h_ms;
         prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        const double bb_cur = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        ema_bb_ms = 0.8 * ema_bb_ms + 0.2 * bb_cur;
+        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
+        if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) n_draft);
         ++prof_rounds;
         return next_anchor;
     }
@@ -996,7 +1018,7 @@ int run(int argc, char** argv) {
     std::string dump_logits;
     int n_gen = 16;
     int ctx = 32768;
-    int chunk = 512;
+    int chunk = 1024;
     int bench_pp = 0;
     int bench_tg = 0;
     int gemm_t = 8;
@@ -1005,6 +1027,7 @@ int run(int argc, char** argv) {
     int max_drafts = kDfly2Gamma;
     float draft_thresh = 0.55f;
     bool use_hmma = false;
+    bool adaptive_spec = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1023,6 +1046,7 @@ int run(int argc, char** argv) {
         else if (a == "--gemm-t") gemm_t = std::stoi(need());
         else if (a == "--profile") do_profile = true;
         else if (a == "--hmma") use_hmma = true;
+        else if (a == "--no-adaptive-spec") adaptive_spec = false;
         else if (a == "--fast-multi") fast_multi = true;
         else if (a == "--max-drafts") max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma);
         else if (a == "--draft-thresh") draft_thresh = std::stof(need());
@@ -1048,7 +1072,7 @@ int run(int argc, char** argv) {
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
     eng.gemm_t = gemm_t; eng.do_profile = do_profile;
-    eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh;
+    eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
@@ -1120,11 +1144,46 @@ int run(int argc, char** argv) {
     if (dfly2.loaded) {
         int rounds = 0;
         int total_accept = 0;
+        int plain_fallback_toks = 0;
+        // Strata hy4_spec.hip.h-style outer exponential back-off against plain decode
+        double plain_ms_tok = 26.8;
+        int bad_streak = 0;
+        int backoff_steps = 8;
+        int plain_rem = 0;
         while ((int) gen.size() < n_gen) {
+            if (adaptive_spec && plain_rem > 0) {
+                const auto tp0 = Clock::now();
+                next_tok = eng.decode_one(next_tok);
+                const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                plain_ms_tok = 0.85 * plain_ms_tok + 0.15 * pms;
+                gen.push_back(next_tok);
+                ++plain_fallback_toks;
+                --plain_rem;
+                continue;
+            }
+            const auto tr0 = Clock::now();
             int n_acc = 0;
             next_tok = eng.dfly2_round(dfly2, next_tok, gen, n_acc);
+            const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
             ++rounds;
             total_accept += n_acc;
+            if (adaptive_spec) {
+                const double spec_ms_tok = rms / (double) (1 + n_acc);
+                if (spec_ms_tok > plain_ms_tok * 1.03) {
+                    if (++bad_streak >= 3) {
+                        plain_rem = backoff_steps;
+                        backoff_steps = std::min(backoff_steps * 2, 256);
+                        bad_streak = 0;
+                    }
+                } else {
+                    bad_streak = 0;
+                    backoff_steps = 8;
+                }
+            }
+        }
+        if (plain_fallback_toks > 0) {
+            std::fprintf(stderr, "strata-qsa27b: adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
+                         plain_fallback_toks, plain_ms_tok);
         }
         if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
         const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
