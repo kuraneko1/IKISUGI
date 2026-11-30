@@ -368,6 +368,8 @@ public:
     // Scratch buffers
     float *x = nullptr, *h = nullptr, *y = nullptr;
     float *qkv = nullptr, *hc = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr, *gdn_y = nullptr;
+    __half *gdn_W = nullptr, *gdn_Qsc = nullptr, *gdn_Ksc = nullptr;
+    float *gdn_U = nullptr, *gdn_L = nullptr, *gdn_Gend = nullptr, *gdn_oraw = nullptr;
     float *qg = nullptr, *kx = nullptr, *vx = nullptr, *q = nullptr, *gate = nullptr, *att = nullptr;
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
     static constexpr int kMaxDenseL = (kQsaTopBlocks + 1) * kQsaBlock;
@@ -462,6 +464,14 @@ public:
         alpha = (float*) dalloc((size_t) T * HV * 4);
         beta = (float*) dalloc((size_t) T * HV * 4);
         gdn_y = (float*) dalloc((size_t) T * HV * Sdim * 4);
+        const int max_gdn_chunks = (T + kGdnChunk - 1) / kGdnChunk;
+        gdn_W    = (__half*) dalloc((size_t) HV * max_gdn_chunks * kGdnChunk * Sdim * 2);
+        gdn_U    = (float*) dalloc((size_t) HV * max_gdn_chunks * kGdnChunk * Sdim * 4);
+        gdn_Qsc  = (__half*) dalloc((size_t) HV * max_gdn_chunks * kGdnChunk * Sdim * 2);
+        gdn_Ksc  = (__half*) dalloc((size_t) HV * max_gdn_chunks * kGdnChunk * Sdim * 2);
+        gdn_L    = (float*) dalloc((size_t) HV * max_gdn_chunks * kGdnChunk * kGdnChunk * 4);
+        gdn_Gend = (float*) dalloc((size_t) HV * max_gdn_chunks * 4);
+        gdn_oraw = (float*) dalloc((size_t) T * HV * Sdim * 4);
 
         qg = (float*) dalloc((size_t) T * H * 2 * HD * 4);
         kx = (float*) dalloc((size_t) T * HKV * HD * 4);
@@ -615,7 +625,26 @@ public:
             } else {
                 k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
             }
-            k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+            if (T >= kGdnChunk && !verify) {
+                const int n_chk = T / kGdnChunk;
+                const int t_chk = n_chk * kGdnChunk;
+                k_gdn_wy_prep<<<dim3(HV, n_chk), 128, 0, st>>>(
+                    hc_b, al_b, be_b, gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, C, HK, HV, n_chk);
+                k_gdn_wy_recur<<<dim3(HV, 4), 128, 0, st>>>(
+                    S[gi], gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, gdn_oraw, HV, n_chk);
+                k_gdn_rmsnorm_gate<<<dim3(HV, t_chk), 128, 0, st>>>(
+                    gdn_oraw, z, L.ssm_norm, gdn_y, HV, m->eps);
+                if (t_chk < T) {
+                    const int rem = T - t_chk;
+                    k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(
+                        S[gi], hc_b + (size_t) t_chk * C, C,
+                        al_b + (size_t) t_chk * HV, be_b + (size_t) t_chk * HV,
+                        z + (size_t) t_chk * HV * 128, L.ssm_norm, m->eps,
+                        gdn_y + (size_t) t_chk * HV * 128, HK, HV, rem, true);
+                }
+            } else {
+                k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+            }
             mm(L.ssm_out, gdn_y, y, T);
         } else {
             const int qi = L.qsa_idx;
