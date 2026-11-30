@@ -1317,6 +1317,71 @@ __global__ void k_argmax_prob(const float* logits, int32_t* out_id, float* out_p
 // ============================================================================
 static constexpr int kArgmaxSplits = 64;
 
+
+// Native Qwen3.8 MTP (blk.64) helpers: eh_proj RMSNorm+concat & Split-K dense causal FP16 attention
+__global__ void k_mtp_eh_concat_rms(const float* emb, const float* hid,
+                                    const float* enorm, const float* hnorm,
+                                    float* out_cat, int N, float eps) {
+    const int which = blockIdx.x; // 0 = emb, 1 = hid
+    const int t = blockIdx.y;
+    const float* src = (which == 0 ? emb : hid) + (size_t) t * N;
+    const float* w   = (which == 0 ? enorm : hnorm);
+    float* dst       = out_cat + (size_t) t * (2 * N) + (size_t) which * N;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float v = src[i];
+        ss += v * v;
+    }
+    __shared__ float sh[32];
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        dst[i] = src[i] * inv * w[i];
+    }
+}
+
+__global__ void k_mtp_dense_attn_part_f16(const float* q, const __half* kc, const __half* vc,
+                                          float* pacc, float* pm, float* pl,
+                                          const int32_t* d_pos, int H, int HKV, int ctx, float scale) {
+    const int pos0 = *d_pos;
+    constexpr int HD = 256;
+    __shared__ float qs[HD];
+    __shared__ float sh[32];
+    const int sp = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = row / H, h = row % H;
+    const int kvh = h / (H / HKV);
+    const int pos = pos0 + t;
+    const int i = threadIdx.x;
+
+    qs[i] = q[((size_t) t * H + h) * HD + i];
+    __syncthreads();
+
+    const __half* Kh = kc + (size_t) kvh * ctx * HD;
+    const __half* Vh = vc + (size_t) kvh * ctx * HD;
+
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (int j = sp; j <= pos; j += kQsaAttnSplits) {
+        const __half* kj = Kh + (size_t) j * HD;
+        const __half* vj = Vh + (size_t) j * HD;
+        float dot = qs[i] * __half2float(kj[i]);
+        dot = block_sum(dot, sh) * scale;
+        float mn = fmaxf(m, dot);
+        float e1 = (m == -INFINITY) ? 0.0f : expf(m - mn);
+        float e2 = expf(dot - mn);
+        acc = acc * e1 + e2 * __half2float(vj[i]);
+        l = l * e1 + e2;
+        m = mn;
+    }
+
+    const int out_idx = row * kQsaAttnSplits + sp;
+    pacc[(size_t) out_idx * HD + i] = acc;
+    if (i == 0) {
+        pm[out_idx] = m;
+        pl[out_idx] = l;
+    }
+}
+
 __global__ void k_argmax_part(const float* __restrict__ logits,
                               float* __restrict__ pmax,
                               int32_t* __restrict__ pidx,

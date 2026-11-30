@@ -113,6 +113,20 @@ struct Model {
     const float* out_norm = nullptr;
     Mat lm_head;
 
+    struct MtpLayer {
+        bool loaded = false;
+        const float* enorm = nullptr;            // [N] f32
+        const float* hnorm = nullptr;            // [N] f32
+        const float* shared_head_norm = nullptr; // [N] f32
+        const float* attn_norm = nullptr;        // [N] f32
+        const float* post_norm = nullptr;        // [N] f32
+        const float* q_norm = nullptr;           // [256] f32
+        const float* k_norm = nullptr;           // [256] f32
+        Mat eh_proj;                             // [2*N, N]
+        Mat wq, wk, wv, wo;
+        Mat ffn_gate, ffn_up, ffn_down;
+    } mtp;
+
     std::vector<Layer> layers;
     std::vector<void*> device_allocs;
 
@@ -179,7 +193,7 @@ static float* upload_f32(Model& m, const strata::TensorInfo& t, const uint8_t* s
     return d;
 }
 
-static bool load_model(const std::string& path, Model& m, std::string& err) {
+static bool load_model(const std::string& path, Model& m, std::string& err, bool want_mtp = false) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
@@ -310,6 +324,33 @@ static bool load_model(const std::string& path, Model& m, std::string& err) {
     m.n_qsa = qi;
     m.n_gdn = gi;
 
+    if (want_mtp && n_mtp > 0) {
+        size_t s_chk = 0;
+        const std::string mp = "blk." + std::to_string(m.n_layers) + ".";
+        if (gm.find(mp + "nextn.eh_proj.weight", &s_chk)) {
+            auto ML = [&](const char* suf) { return mp + suf; };
+            m.mtp.enorm = f32(ML("nextn.enorm.weight"));
+            m.mtp.hnorm = f32(ML("nextn.hnorm.weight"));
+            m.mtp.shared_head_norm = f32(ML("nextn.shared_head_norm.weight"));
+            m.mtp.eh_proj = mat(ML("nextn.eh_proj.weight"));
+            m.mtp.attn_norm = f32(ML("attn_norm.weight"));
+            m.mtp.post_norm = f32(ML("post_attention_norm.weight"));
+            m.mtp.wq = mat(ML("attn_q.weight"));
+            m.mtp.wk = mat(ML("attn_k.weight"));
+            m.mtp.wv = mat(ML("attn_v.weight"));
+            m.mtp.wo = mat(ML("attn_output.weight"));
+            m.mtp.q_norm = f32(ML("attn_q_norm.weight"));
+            m.mtp.k_norm = f32(ML("attn_k_norm.weight"));
+            m.mtp.ffn_gate = mat(ML("ffn_gate.weight"));
+            m.mtp.ffn_up = mat(ML("ffn_up.weight"));
+            m.mtp.ffn_down = mat(ML("ffn_down.weight"));
+            m.mtp.loaded = true;
+            std::fprintf(stderr, "strata-qsa27b: loaded native MTP layer blk.%d (Q6_K/Q8_0)\n", m.n_layers);
+        } else {
+            std::fprintf(stderr, "strata-qsa27b: WARNING --mtp requested but blk.%d.nextn.eh_proj.weight not found in GGUF\n", m.n_layers);
+        }
+    }
+
     const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
     size_t fr = 0, tot = 0;
     cudaMemGetInfo(&fr, &tot);
@@ -369,6 +410,13 @@ public:
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
+    // Native MTP (blk.64) 1-layer FP16 KV cache + scratch buffers (allocated only when m->mtp.loaded)
+    __half* kc_mtp = nullptr;
+    __half* vc_mtp = nullptr;
+    float* d_mtp_emb = nullptr;
+    float* d_mtp_cat = nullptr;
+    float* d_mtp_x = nullptr;
+    float* d_mtp_h_save = nullptr;
 
     // Scratch buffers
     float *x = nullptr, *h = nullptr, *y = nullptr;
@@ -458,6 +506,14 @@ public:
         }
         d_last_h = (float*) dalloc((size_t) N * 4);
         d_tok_emb = (float*) dalloc((size_t) N * 4);
+        if (m->mtp.loaded) {
+            kc_mtp = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+            vc_mtp = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+            d_mtp_emb = (float*) dalloc((size_t) T * N * 4);
+            d_mtp_cat = (float*) dalloc((size_t) T * 2 * N * 4);
+            d_mtp_x = (float*) dalloc((size_t) T * N * 4);
+            d_mtp_h_save = (float*) dalloc((size_t) kMaxVerify * N * 4);
+        }
 
         x = (float*) dalloc((size_t) T * N * 4);
         h = (float*) dalloc((size_t) T * N * 4);
@@ -865,12 +921,36 @@ public:
         pos += n_kept;
     }
 
+    void mtp_kv_only(const int32_t* toks, const float* h_in_dev, int T_mtp, int p0) {
+        if (!m->mtp.loaded || T_mtp <= 0) return;
+        const int N = m->n_embd, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        for (int t = 0; t < T_mtp; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
+        CK(cudaMemcpyAsync(d_mtp_emb, h_embd_pin, (size_t) T_mtp * N * 4, cudaMemcpyHostToDevice, st));
+        const int32_t p0_val = (int32_t) p0;
+        CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        k_mtp_eh_concat_rms<<<dim3(2, T_mtp), kThreads, 0, st>>>(
+            d_mtp_emb, h_in_dev, m->mtp.enorm, m->mtp.hnorm, d_mtp_cat, N, m->eps);
+        mm(m->mtp.eh_proj, d_mtp_cat, d_mtp_x, T_mtp);
+        k_rms<<<T_mtp, kThreads, 0, st>>>(d_mtp_x, m->mtp.attn_norm, h, N, m->eps);
+        prep(h, N, T_mtp);
+        apply(m->mtp.wq, qg, T_mtp);
+        apply(m->mtp.wk, kx, T_mtp);
+        apply(m->mtp.wv, vx, T_mtp);
+        k_attn_prep_f16<<<dim3(H + HKV, T_mtp), kThreads, 0, st>>>(
+            qg, kx, vx, m->mtp.q_norm, m->mtp.k_norm, q, gate, kc_mtp, vc_mtp,
+            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+    }
+
     int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
         const int n = (int) prompt.size();
         for (int i = 0; i < n; i += max_chunk) {
             const int nt = std::min(max_chunk, n - i);
             const bool last = (i + nt == n);
             forward_tokens(prompt.data() + i, nt, last, false);
+            if (m->mtp.loaded) {
+                const int n_pairs = std::min(nt, n - 1 - i);
+                if (n_pairs > 0) mtp_kv_only(prompt.data() + i + 1, x, n_pairs, i);
+            }
         }
         int32_t pick = 0;
         CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
@@ -999,6 +1079,135 @@ public:
         ++prof_rounds;
         return next_anchor;
     }
+
+    // Run 1 native Qwen3.8 MTP speculative round (draft 1..max_drafts via chained blk.64 + batched target verify + commit).
+    int32_t mtp_round(int32_t anchor_tok, std::vector<int32_t>& out_tokens, int& n_accept_out) {
+        const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        const auto& M = m->mtp;
+
+        int32_t cand[kDfly2BlockLen];
+        cand[0] = anchor_tok;
+        double d_ms = 0.0, h_ms = 0.0;
+        int n_draft = 0;
+        double surv = 1.0, exp_acc = 0.0;
+
+        for (int s = 1; s <= max_drafts; ++s) {
+            const auto td0 = Clock::now();
+            m->dequant_embd(cand[s - 1], h_embd_pin);
+            CK(cudaMemcpyAsync(d_mtp_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+            const int32_t mtp_p = (int32_t) (pos - 1 + (s - 1));
+            CK(cudaMemcpyAsync(d_pos, &mtp_p, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+            const float* h_in = (s == 1) ? d_last_h : d_mtp_x;
+            k_mtp_eh_concat_rms<<<dim3(2, 1), kThreads, 0, st>>>(
+                d_mtp_emb, h_in, M.enorm, M.hnorm, d_mtp_cat, N, m->eps);
+            mm(M.eh_proj, d_mtp_cat, d_mtp_x, 1);
+
+            k_rms<<<1, kThreads, 0, st>>>(d_mtp_x, M.attn_norm, h, N, m->eps);
+            prep(h, N, 1);
+            apply(M.wq, qg, 1);
+            apply(M.wk, kx, 1);
+            apply(M.wv, vx, 1);
+            k_attn_prep_f16<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
+                qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
+                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+            k_mtp_dense_attn_part_f16<<<dim3(kQsaAttnSplits, H), HD, 0, st>>>(
+                q, kc_mtp, vc_mtp, pacc, pm, pl, d_pos, H, HKV, ctx, 1.0f / sqrtf((float) HD));
+            k_qsa_sparse_attn_merge_f16<<<H, HD, 0, st>>>(pacc, pm, pl, gate, att);
+            mm(M.wo, att, y, 1);
+
+            k_add_rms<<<1, kThreads, 0, st>>>(d_mtp_x, y, M.post_norm, h, N, m->eps);
+            prep(h, N, 1);
+            apply(M.ffn_gate, ff_g, 1);
+            apply(M.ffn_up, ff_u, 1);
+            K::native_swiglu_quantize_q8_1(ff_g, ff_u, q8, FF, 1, st);
+            q8_il_cols = 0;
+            apply(M.ffn_down, y, 1);
+            k_add<<<grid1(N), kThreads, 0, st>>>(d_mtp_x, y, N);
+
+            if (do_profile) CK(cudaStreamSynchronize(st));
+            const auto td1 = Clock::now();
+
+            k_rms<<<1, kThreads, 0, st>>>(d_mtp_x, M.shared_head_norm, h, N, m->eps);
+            mm(m->lm_head, h, logits, 1);
+            int32_t d_tok = 0;
+            float d_p = 1.0f;
+            if (draft_thresh > 0.0f) {
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
+                k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, m->vocab_size);
+                k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
+                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+            } else {
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
+                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            }
+            CK(cudaStreamSynchronize(st));
+            const auto td2 = Clock::now();
+            d_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+            h_ms += std::chrono::duration<double, std::milli>(td2 - td1).count();
+
+            if (draft_thresh > 0.0f && d_p < draft_thresh) {
+                break;
+            }
+            if (adaptive_spec) {
+                const double surv_next = surv * (double) d_p;
+                const double E_cur = 1.0 + exp_acc;
+                const double E_nxt = 1.0 + exp_acc + surv_next;
+                const double cost_cur = (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
+                const double cost_nxt = (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+                if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
+                    break;
+                }
+                surv = surv_next;
+                exp_acc += surv_next;
+            }
+            cand[s] = d_tok;
+            n_draft = s;
+        }
+        total_drafted += n_draft;
+        const int T_ver = 1 + n_draft;
+        const int pos_before = pos;
+
+        const auto tv0 = Clock::now();
+        forward_tokens(cand, T_ver, true, true);
+        int32_t target_picks[kDfly2BlockLen];
+        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        const auto tv1 = Clock::now();
+
+        int n_acc = 0;
+        while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) {
+            out_tokens.push_back(cand[n_acc + 1]);
+            ++n_acc;
+        }
+        const int32_t next_anchor = target_picks[n_acc];
+        out_tokens.push_back(next_anchor);
+        n_accept_out = n_acc;
+
+        const auto tm0 = Clock::now();
+        if (n_acc >= 1) {
+            CK(cudaMemcpyAsync(d_mtp_h_save, x, (size_t) n_acc * N * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        commit_verify(n_acc + 1);
+        if (n_acc >= 1) {
+            mtp_kv_only(cand + 1, d_mtp_h_save, n_acc, pos_before);
+        }
+        if (do_profile) CK(cudaStreamSynchronize(st));
+        const auto tm1 = Clock::now();
+
+        prof_bb_ms += d_ms;
+        prof_head_ms += h_ms;
+        prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
+        if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((d_ms + h_ms) / (double) n_draft);
+        ++prof_rounds;
+        return next_anchor;
+    }
 };
 
 static std::vector<int32_t> parse_ids(const std::string& s) {
@@ -1028,6 +1237,7 @@ int run(int argc, char** argv) {
     float draft_thresh = 0.55f;
     bool use_hmma = false;
     bool adaptive_spec = true;
+    bool use_mtp = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1037,6 +1247,8 @@ int run(int argc, char** argv) {
         };
         if (a == "-m" || a == "--model") model_path = need();
         else if (a == "--dfly2") dfly2_path = need();
+        else if (a == "--mtp") use_mtp = true;
+        else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
         else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
         else if (a == "--ctx") ctx = std::stoi(need());
@@ -1063,7 +1275,7 @@ int run(int argc, char** argv) {
 
     Model model;
     std::string err;
-    if (!load_model(model_path, model, err)) {
+    if (!load_model(model_path, model, err, use_mtp)) {
         std::fprintf(stderr, "strata-qsa27b: load failed: %s\n", err.c_str());
         return 1;
     }
@@ -1141,7 +1353,67 @@ int run(int argc, char** argv) {
     gen.push_back(next_tok);
     const auto t1 = Clock::now();
 
-    if (dfly2.loaded) {
+    if (use_mtp && model.mtp.loaded) {
+        int rounds = 0;
+        int total_accept = 0;
+        int plain_fallback_toks = 0;
+        double plain_ms_tok = 26.8;
+        int bad_streak = 0;
+        int backoff_steps = 8;
+        int plain_rem = 0;
+        while ((int) gen.size() < n_gen) {
+            if (adaptive_spec && plain_rem > 0) {
+                const auto tp0 = Clock::now();
+                const int32_t prev_tok = next_tok;
+                const int prev_pos = eng.pos;
+                CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4, cudaMemcpyDeviceToDevice, eng.st));
+                next_tok = eng.decode_one(next_tok);
+                eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                plain_ms_tok = 0.85 * plain_ms_tok + 0.15 * pms;
+                gen.push_back(next_tok);
+                ++plain_fallback_toks;
+                --plain_rem;
+                continue;
+            }
+            const auto tr0 = Clock::now();
+            int n_acc = 0;
+            next_tok = eng.mtp_round(next_tok, gen, n_acc);
+            const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            ++rounds;
+            total_accept += n_acc;
+            if (adaptive_spec) {
+                const double spec_ms_tok = rms / (double) (1 + n_acc);
+                if (spec_ms_tok > plain_ms_tok * 1.03) {
+                    if (++bad_streak >= 3) {
+                        plain_rem = backoff_steps;
+                        backoff_steps = std::min(backoff_steps * 2, 256);
+                        bad_streak = 0;
+                    }
+                } else {
+                    bad_streak = 0;
+                    backoff_steps = 8;
+                }
+            }
+        }
+        if (plain_fallback_toks > 0) {
+            std::fprintf(stderr, "strata-qsa27b: MTP adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
+                         plain_fallback_toks, plain_ms_tok);
+        }
+        if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
+        const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
+        const double mean_tau = rounds > 0 ? (double) (total_accept + rounds) / rounds : 1.0;
+        if (eng.do_profile && eng.prof_rounds > 0) {
+            const double R = (double) eng.prof_rounds;
+            std::fprintf(stderr, "PROFILE/MTP-round: mtp_layer=%.2f ms | head=%.2f ms | verify=%.2f ms | commit+kv=%.2f ms | sum=%.2f ms\n",
+                         eng.prof_bb_ms/R, eng.prof_head_ms/R, eng.prof_ver_ms/R, eng.prof_com_ms/R,
+                         (eng.prof_bb_ms + eng.prof_head_ms + eng.prof_ver_ms + eng.prof_com_ms)/R);
+        }
+        std::printf("prompt=%zu (%.1f ms) | MTP(k=%d) gen=%zu (%.1f ms, %.2f tok/s) | rounds=%d accepted=%d/%d mean_tau=%.3f\n",
+                    prompt.size(), pp_ms, eng.max_drafts, gen.size(), tg_ms,
+                    (gen.size() > 1) ? ((double) (gen.size() - 1) / (tg_ms * 1e-3)) : 0.0,
+                    rounds, total_accept, eng.total_drafted, mean_tau);
+    } else if (dfly2.loaded) {
         int rounds = 0;
         int total_accept = 0;
         int plain_fallback_toks = 0;
