@@ -1238,6 +1238,7 @@ int run(int argc, char** argv) {
     bool use_hmma = false;
     bool adaptive_spec = true;
     bool use_mtp = false;
+    bool dfly2_q8 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1247,6 +1248,7 @@ int run(int argc, char** argv) {
         };
         if (a == "-m" || a == "--model") model_path = need();
         else if (a == "--dfly2") dfly2_path = need();
+        else if (a == "--dfly2-q8") dfly2_q8 = true;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
@@ -1292,7 +1294,7 @@ int run(int argc, char** argv) {
 
     DFly2Runtime dfly2;
     if (!dfly2_path.empty()) {
-        if (!dfly2.load(dfly2_path, err)) {
+        if (!dfly2.load(dfly2_path, err, dfly2_q8)) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }

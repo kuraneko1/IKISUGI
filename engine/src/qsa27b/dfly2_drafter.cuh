@@ -3,6 +3,7 @@
 // Exact mathematical parity with src/qsa_dfly2/model.py (ZeroCenteredRMSNorm +1 baked on upload).
 
 #include "qsa27b_kernels.cuh"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/artifact/dequant.hpp"
 
 #include <cublas_v2.h>
@@ -195,6 +196,8 @@ struct DFly2Runtime {
     float *corr_q_raw = nullptr, *corr_q = nullptr, *corr_gate_lin = nullptr, *corr_att = nullptr;
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
     __half* x16 = nullptr;
+    void* q8_buf = nullptr;
+    bool use_q8 = false;
 
     std::vector<void*> allocs;
 
@@ -255,8 +258,58 @@ struct DFly2Runtime {
         const SfTensor& t = it->second;
         size_t n = 1;
         for (auto d : t.shape) n *= (size_t) d;
-        std::vector<__half> h(n);
         const uint8_t* raw = buf.data() + t.off_begin;
+        if (use_q8 && (n % 32 == 0)) {
+            const size_t nb = n / 32;
+            const size_t qbytes = nb * 34;
+            std::vector<uint8_t> q(qbytes);
+            for (size_t b = 0; b < nb; ++b) {
+                float vals[32];
+                float amax = 0.0f;
+                const size_t base = b * 32;
+                if (t.dtype == "BF16") {
+                    for (int i = 0; i < 32; ++i) {
+                        float v = strata::bf16_to_fp32(strata::read_u16(raw + 2 * (base + i)));
+                        vals[i] = v;
+                        float av = fabsf(v);
+                        if (av > amax) amax = av;
+                    }
+                } else if (t.dtype == "F16") {
+                    for (int i = 0; i < 32; ++i) {
+                        float v = strata::fp16_to_fp32(strata::read_u16(raw + 2 * (base + i)));
+                        vals[i] = v;
+                        float av = fabsf(v);
+                        if (av > amax) amax = av;
+                    }
+                } else {
+                    const float* f = (const float*) raw;
+                    for (int i = 0; i < 32; ++i) {
+                        float v = f[base + i];
+                        vals[i] = v;
+                        float av = fabsf(v);
+                        if (av > amax) amax = av;
+                    }
+                }
+                const float d = amax / 127.0f;
+                const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                const uint16_t d16 = __half_as_ushort(__float2half(d));
+                uint8_t* dst = q.data() + b * 34;
+                dst[0] = (uint8_t) (d16 & 0xFF);
+                dst[1] = (uint8_t) (d16 >> 8);
+                int8_t* qs = (int8_t*) (dst + 2);
+                for (int i = 0; i < 32; ++i) {
+                    int qi = (int) lrintf(vals[i] * inv_d);
+                    if (qi > 127) qi = 127;
+                    if (qi < -127) qi = -127;
+                    qs[i] = (int8_t) qi;
+                }
+            }
+            void* dev = dalloc(qbytes);
+            cudaMemcpy(dev, q.data(), qbytes, cudaMemcpyHostToDevice);
+            vram_bytes += qbytes;
+            return (const __half*) dev;
+        }
+        std::vector<__half> h(n);
         if (t.dtype == "F16") {
             std::memcpy(h.data(), raw, n * 2);
         } else if (t.dtype == "BF16") {
@@ -271,7 +324,8 @@ struct DFly2Runtime {
         return d;
     }
 
-    bool load(const std::string& path, std::string& err) {
+    bool load(const std::string& path, std::string& err, bool quant_q8 = false) {
+        use_q8 = quant_q8;
         std::vector<uint8_t> buf;
         std::map<std::string, SfTensor> ts;
         size_t data_base = 0;
@@ -354,16 +408,25 @@ struct DFly2Runtime {
         pm = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
         pl = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
         x16 = (__half*) dalloc((size_t) B * FF * 2);
+        if (use_q8) {
+            q8_buf = dalloc(strata::kernels::native_q8_1_bytes(FF, B));
+        }
 
         loaded = true;
-        std::fprintf(stderr, "strata-qsa27b: loaded DFly2 drafter (%s, %.2f GiB FP16, inj=%d, corr=%d, corr_ctx=%d)\n",
-                     path.c_str(), (double) vb / (1 << 30), (int) has_inj, (int) corr.present, (int) corr.has_ctx_attn);
+        std::fprintf(stderr, "strata-qsa27b: loaded DFly2 drafter (%s, %.2f GiB %s, inj=%d, corr=%d, corr_ctx=%d)\n",
+                     path.c_str(), (double) vb / (1 << 30), use_q8 ? "Q8_0" : "FP16",
+                     (int) has_inj, (int) corr.present, (int) corr.has_ctx_attn);
         return true;
     }
 
     // Y [rows, n_out] (f32) = X [rows, n_in] (f32 -> f16) @ W^T [n_out, n_in] (f16)
     void gemm_f16(cublasHandle_t blas, cudaStream_t st, const __half* W, const float* xin, float* out,
                   int n_in, int n_out, int rows) {
+        if (use_q8) {
+            strata::kernels::native_quantize_q8_1(xin, q8_buf, n_in * rows, 1, st);
+            strata::kernels::native_mmvq(8, (const void*) W, q8_buf, out, n_in, n_out, rows, st);
+            return;
+        }
         k_to_f16<<<grid1((int64_t) rows * n_in), kThreads, 0, st>>>(xin, x16, (int64_t) rows * n_in);
         const float one = 1.0f, zero = 0.0f;
         cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in,
