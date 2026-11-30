@@ -442,9 +442,9 @@ public:
     bool do_profile = false;
     bool adaptive_spec = true;
     // Strata hy4_spec.hip.h-style online cost model (ms)
-    double ema_bb_ms = 5.1;
-    double ema_slot_ms = 1.0;
-    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 26.8, 30.8, 33.2, 35.6, 38.2, 41.0};
+    double ema_bb_ms = 3.5;
+    double ema_slot_ms = 1.8;
+    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 25.8, 31.8, 38.0, 46.0, 53.6, 60.4};
      static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
@@ -684,7 +684,7 @@ public:
         const int max_in = std::max({N, FF, H * HD});
         x16 = (__half*) dalloc((size_t) T * max_in * 2);
         q8 = dalloc(K::native_q8_1_bytes(max_in, kMaxMmvqT));
-        q8_il = dalloc(K::native_q8_1_il_bytes(max_in, 4));
+        q8_il = dalloc(K::native_q8_1_il_bytes(max_in, kMaxMmvqT));
 
         CK(cudaHostAlloc(&h_embd_pin, (size_t) T * N * sizeof(float), cudaHostAllocDefault));
         reset();
@@ -728,6 +728,10 @@ public:
             if (T >= 2 && T <= 4) {
                 K::native_quantize_q8_1_il(xin, q8, q8_il, n_in, T, st);
                 q8_il_cols = T;
+            } else if (T >= 5 && T <= kMaxMmvqT) {
+                K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
+                K::native_q8_1_interleave(q8, q8_il, n_in, T, st);
+                q8_il_cols = T;
             } else {
                 K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
                 q8_il_cols = 0;
@@ -740,7 +744,7 @@ public:
             gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         } else if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(w.type, w.n_in)) {
             launch_hmma_verify_gemm(w.type, w.d, x16, out, w.n_in, w.n_out, T, st);
-        } else if (T >= 2 && T <= 4 && q8_il_cols == T && K::native_mmvq_il_supported(w.type, T, w.n_out)) {
+        } else if (T >= 2 && T <= kMaxMmvqT && q8_il_cols == T && K::native_mmvq_il_supported(w.type, T, w.n_out)) {
             K::native_mmvq_il(w.type, w.d, q8, q8_il, out, w.n_in, w.n_out, T, st);
         } else {
             K::native_mmvq(w.type, w.d, q8, out, w.n_in, w.n_out, T, st);
@@ -984,7 +988,7 @@ public:
             launch_hmma_verify_gemm(L.ffn_down.type, L.ffn_down.d, x16, y, FF, N, T, st);
         } else if (T <= gemm_t) {
             K::native_swiglu_quantize_q8_1(ff_g, ff_u, q8, FF, T, st);
-            if (T >= 2 && T <= 4 && K::native_mmvq_il_supported(L.ffn_down.type, T, L.ffn_down.n_out)) {
+            if (T >= 2 && T <= kMaxMmvqT && K::native_mmvq_il_supported(L.ffn_down.type, T, L.ffn_down.n_out)) {
                 K::native_q8_1_interleave(q8, q8_il, FF, T, st);
                 q8_il_cols = T;
             } else {
@@ -1142,21 +1146,30 @@ public:
     double prof_bb_ms = 0, prof_corr_ms = 0, prof_head_ms = 0, prof_ver_ms = 0, prof_com_ms = 0;
     int prof_rounds = 0;
     int max_drafts = kDfly2Gamma;
-    float draft_thresh = 0.55f;
+    float draft_thresh = 0.30f;
     int total_drafted = 0;
 
     int32_t dfly2_round(DFly2Runtime& df, int32_t anchor_tok, std::vector<int32_t>& out_tokens,
                         int& n_accept_out) {
         const int N = m->n_embd;
-        __half* kc_p[3] = {kc[12], kc[13], kc[14]};
-        __half* vc_p[3] = {vc[12], vc[13], vc[14]};
-
         // 1. Upload anchor embedding
         m->dequant_embd(anchor_tok, h_embd_pin);
         CK(cudaMemcpyAsync(d_tok_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
 
         const auto tp0 = Clock::now();
-        df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
+        if (m->is_mla) {
+            uint8_t* c_p[3] = {mla_c_kv[12], mla_c_kv[13], mla_c_kv[14]};
+            __half* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
+            float* ir_p[3]  = {mla_k_inv_rms[12], mla_k_inv_rms[13], mla_k_inv_rms[14]};
+            const __half* wkb_p[3] = {m->layers[51].w_kb_f16, m->layers[55].w_kb_f16, m->layers[59].w_kb_f16};
+            const __half* wvb_p[3] = {m->layers[51].w_vb_f16, m->layers[55].w_vb_f16, m->layers[59].w_vb_f16};
+            df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p,
+                                    snap_top_blocks, snap_n_sel, pos, ctx, mla_kv_q8);
+        } else {
+            __half* kc_p[3] = {kc[12], kc[13], kc[14]};
+            __half* vc_p[3] = {vc[12], vc[13], vc[14]};
+            df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
+        }
         if (do_profile) CK(cudaStreamSynchronize(st));
         const auto tp1 = Clock::now();
 
@@ -1171,8 +1184,12 @@ public:
                 CK(cudaMemcpyAsync(d_tok_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
             }
             const auto tc0 = Clock::now();
-            const float* dh = df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
-                                             snap_top_blocks[2], snap_n_sel[2], pos, ctx);
+            const float* dh = m->is_mla
+                ? df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                     m->layers[59].w_kb_f16, m->layers[59].w_vb_f16,
+                                     snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8)
+                : df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
+                                 snap_top_blocks[2], snap_n_sel[2], pos, ctx);
             if (do_profile) CK(cudaStreamSynchronize(st));
             const auto tc1 = Clock::now();
             k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
@@ -1195,7 +1212,8 @@ public:
             const auto tc2 = Clock::now();
             c_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             h_ms += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
-            if (draft_thresh > 0.0f && d_p < draft_thresh) {
+            const float eff_thresh = (s == 1) ? std::min(draft_thresh, 0.25f) : draft_thresh;
+            if (draft_thresh > 0.0f && d_p < eff_thresh) {
                 break;
             }
             if (adaptive_spec) {
@@ -1405,7 +1423,7 @@ int run(int argc, char** argv) {
     bool do_profile = false;
     bool fast_multi = false;
     int max_drafts = kDfly2Gamma;
-    float draft_thresh = 0.55f;
+    float draft_thresh = 0.30f;
     bool use_hmma = false;
     bool adaptive_spec = true;
     bool use_mtp = false;

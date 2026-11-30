@@ -703,10 +703,10 @@ __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_no
     }
     v *= (1.0f / (float) kQsaBlock);
     const float inv = rsqrtf(block_sum(v * v, sh) / (float) kQsaIdxDim + eps);
-    buf[tid] = v * inv * (1.0f + k_norm_w[tid]);
+    buf[tid] = v * inv * k_norm_w[tid];
     __syncthreads();
     const int half_r = n_rot / 2;
-    const int rope_pos = b * kQsaBlock + (kQsaBlock - 1);
+    const int rope_pos = b * kQsaBlock;
     float out_v = buf[tid];
     if (tid < half_r) {
         const float ang = (float) rope_pos / powf(rope_base, (float) (2 * tid) / (float) n_rot);
@@ -1361,7 +1361,8 @@ __global__ void k_mtp_dense_attn_part_f16(const float* q, const __half* kc, cons
     const __half* Vh = vc + (size_t) kvh * ctx * HD;
 
     float m = -INFINITY, l = 0.0f, acc = 0.0f;
-    for (int j = sp; j <= pos; j += kQsaAttnSplits) {
+    const int j_max = (pos < ctx) ? pos : (ctx - 1);
+    for (int j = sp; j <= j_max; j += kQsaAttnSplits) {
         const __half* kj = Kh + (size_t) j * HD;
         const __half* vj = Vh + (size_t) j * HD;
         float dot = qs[i] * __half2float(kj[i]);
@@ -1783,6 +1784,243 @@ __global__ void k_mla_v_gate_unpack(const float* __restrict__ ctx_f32, const flo
     const float v = ctx_f32[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * HD + i];
     const float g = d_sigm(gate[((size_t) t * H + h) * HD + i]);
     att[((size_t) t * H + h) * HD + i] = v * g;
+}
+
+
+// ---- Milestone 14-3: DFly2 x QSA-MLA KV Share Kernels ----
+
+// Pack DFly2 query q [B, H, 256] -> q_rope [B, H, 64] (F32) + q_nope_f16 [HKV, G*B, 192] (F16)
+__global__ void k_dfly2_mla_pack_q(const float* __restrict__ q, float* __restrict__ q_rope,
+                                   __half* __restrict__ q_nope_f16, int H, int HKV, int HD, int n_rot, int B) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;  // 0..255
+    const float v = q[((size_t) t * H + h) * HD + i];
+    if (i < n_rot) {
+        q_rope[((size_t) t * H + h) * n_rot + i] = v;
+    } else {
+        const int G = H / HKV;
+        const int g = h / G;
+        const int gh = h % G;
+        const int nope_dim = HD - n_rot;
+        q_nope_f16[(((size_t) g * (G * B)) + (size_t) t * G + gh) * nope_dim + (i - n_rot)] = __float2half(v);
+    }
+}
+
+// DFly2 Context-Only Split-K MLA Attention over [0 .. anchor - 1] (used by both Backbone B=6 and Correction B=1)
+__global__ void k_dfly2_mla_ctx_part(
+    const float* __restrict__ q_rope,         // [B, H, 64]
+    const float* __restrict__ q_lat,          // [HKV, G*B, 384]
+    const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
+    const __half* __restrict__ k_rope_cache,  // [HKV, ctx, 64]
+    const float* __restrict__ k_inv_rms,      // [HKV, ctx]
+    const int32_t* __restrict__ snap_top,
+    int32_t snap_nsel, int anchor, int B,
+    float* __restrict__ pacc,                 // [B*H*splits, 384]
+    float* __restrict__ pm, float* __restrict__ pl,
+    int H, int HKV, int ctx, float scale, bool use_q8) {
+    __shared__ float sh[32];
+    const int sp = blockIdx.x;
+    const int row = blockIdx.y;
+    const int t = row / H;
+    const int h = row % H;
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+
+    const int i = threadIdx.x;  // 0..383
+    const int warp = i >> 5;
+    const int lane = i & 31;
+
+    const float ql_i = q_lat[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * kMlaRank + i];
+    const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
+
+    const __half* KR_h = k_rope_cache + (size_t) kvh * ctx * 64;
+    const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
+
+    const int b_per_sp = (snap_nsel + kQsaAttnSplits - 1) / kQsaAttnSplits;
+    const int b0 = sp * b_per_sp;
+    const int b1 = min(snap_nsel, b0 + b_per_sp);
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+
+    auto attend_token = [&](int p) {
+        if (p < 0 || p >= anchor) return;
+        float c_val;
+        if (!use_q8) {
+            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+            const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const float d = __half2float(__ushort_as_half(raw));
+            const uint8_t qb = blk[2 + (lane & 15)];
+            const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+            c_val = (float) (q - 8) * d;
+        } else {
+            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+            const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const float d = __half2float(__ushort_as_half(raw));
+            c_val = (float) ((int8_t) blk[2 + lane]) * d;
+        }
+        float term = ql_i * c_val;
+        if (i < 64) {
+            term = fmaf(qr_i, __half2float(KR_h[(size_t) p * 64 + i]), term);
+        }
+        const float dot = block_sum(term, sh);
+        const float score = dot * IR_h[p] * scale;
+        const float m_new = fmaxf(m_max, score);
+        const float alpha = __expf(m_max - m_new);
+        const float w = __expf(score - m_new);
+        acc = acc * alpha + w * c_val;
+        l_sum = l_sum * alpha + w;
+        m_max = m_new;
+    };
+
+    for (int bi = b0; bi < b1; ++bi) {
+        const int p0 = snap_top[bi] * kQsaBlock;
+        attend_token(p0);
+        attend_token(p0 + 1);
+        attend_token(p0 + 2);
+        attend_token(p0 + 3);
+    }
+
+    if (sp == 0 && anchor > 0) {
+        const int tail_start = ((anchor - 1) / kQsaBlock) * kQsaBlock;
+        for (int p = tail_start; p < anchor; ++p) attend_token(p);
+    }
+
+    const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
+    pacc[pidx * kMlaRank + i] = acc;
+    if (i == 0) {
+        pm[pidx] = m_max;
+        pl[pidx] = l_sum;
+    }
+}
+
+// Merge Split-K MLA context into F16 out_lat [HKV, G*B, 384] + FP32 lse_ctx [B*H] (-INFINITY if empty!)
+__global__ void k_dfly2_mla_ctx_merge_lse(const float* __restrict__ pacc, const float* __restrict__ pm,
+                                          const float* __restrict__ pl, __half* __restrict__ out_lat_f16,
+                                          float* __restrict__ lse_ctx, int H, int HKV, int B) {
+    const int row = blockIdx.x;
+    const int i = threadIdx.x;  // 0..383
+    const int t = row / H;
+    const int h = row % H;
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const size_t base = (size_t) row * kQsaAttnSplits;
+
+    float m_all = -1e30f;
+#pragma unroll
+    for (int sp = 0; sp < kQsaAttnSplits; ++sp) {
+        if (pl[base + sp] > 0.0f) m_all = fmaxf(m_all, pm[base + sp]);
+    }
+    float l_all = 0.0f;
+    float acc = 0.0f;
+#pragma unroll
+    for (int sp = 0; sp < kQsaAttnSplits; ++sp) {
+        const float lsp = pl[base + sp];
+        if (lsp > 0.0f) {
+            const float w = __expf(pm[base + sp] - m_all);
+            l_all += lsp * w;
+            acc += pacc[(base + sp) * kMlaRank + i] * w;
+        }
+    }
+    // P0-6 empty-context guard: output 0.0f and -INFINITY to prevent 0 * NaN
+    const float o = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+    out_lat_f16[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * kMlaRank + i] = __float2half(o);
+    if (i == 0 && lse_ctx != nullptr) {
+        lse_ctx[row] = (l_all > 0.0f) ? (m_all + logf(l_all)) : (-INFINITY);
+    }
+}
+
+// Backbone 2-part LSE merge: combines reconstructed out_ctx [HKV, G*B, 256] + lse_ctx [B*H]
+// with non-causal intra-block attention over k_blk/v_blk [B, HKV, 256], then applies sigmoid(gate).
+__global__ void k_dfly2_mla_lse_merge_blk_gate(
+    const float* __restrict__ out_ctx_f32, const float* __restrict__ lse_ctx,
+    const float* __restrict__ q, const float* __restrict__ k_blk, const float* __restrict__ v_blk,
+    const float* __restrict__ gate, float* __restrict__ out,
+    int H, int HKV, int B, float scale) {
+    constexpr int HD = 256;
+    __shared__ float qs[HD];
+    __shared__ float sh[32];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;  // 0..255
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const int row = t * H + h;
+
+    qs[i] = q[(size_t) row * HD + i];
+    __syncthreads();
+
+    float mb = -1e30f, lb = 0.0f, acc_b = 0.0f;
+    for (int j = 0; j < B; ++j) {
+        const float* kj = k_blk + ((size_t) j * HKV + kvh) * HD;
+        const float* vj = v_blk + ((size_t) j * HKV + kvh) * HD;
+        const float score = block_sum(qs[i] * kj[i], sh) * scale;
+        const float m_new = fmaxf(mb, score);
+        const float alpha = __expf(mb - m_new);
+        const float w = __expf(score - m_new);
+        acc_b = acc_b * alpha + w * vj[i];
+        lb = lb * alpha + w;
+        mb = m_new;
+    }
+    const float o_blk = (lb > 0.0f) ? (acc_b / lb) : 0.0f;
+    const float lse_b = (lb > 0.0f) ? (mb + logf(lb)) : (-INFINITY);
+    const float lse_c = lse_ctx[row];
+    const float o_ctx = out_ctx_f32[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * HD + i];
+
+    float o_merged;
+    if (!isfinite(lse_c)) {
+        o_merged = o_blk;
+    } else if (!isfinite(lse_b)) {
+        o_merged = o_ctx;
+    } else {
+        const float z_max = fmaxf(lse_c, lse_b);
+        const float wc = __expf(lse_c - z_max);
+        const float wb = __expf(lse_b - z_max);
+        o_merged = (wc * o_ctx + wb * o_blk) / (wc + wb);
+    }
+    const float g = d_sigm(gate[(size_t) row * HD + i]);
+    out[(size_t) row * HD + i] = o_merged * g;
+}
+
+// IntraBlockCorrection (Layer 59, B=1): independent softmax over prefix 0..slot_idx, then o_ctx + tanh(g) * o_pre
+__global__ void k_dfly2_mla_corr_add_pre(
+    const float* __restrict__ out_ctx_f32, const float* __restrict__ q,
+    const float* __restrict__ k_pre, const float* __restrict__ v_pre,
+    const float* __restrict__ gate_lin, const float* __restrict__ gate_bias,
+    int max_slots, int slot_idx, int H, int HKV, float scale, float* __restrict__ out) {
+    constexpr int HD = 256;
+    __shared__ float qs[HD];
+    __shared__ float sh[32];
+    const int h = blockIdx.x;
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const int i = threadIdx.x;  // 0..255
+
+    qs[i] = q[(size_t) h * HD + i];
+    __syncthreads();
+
+    float pm_max = -1e30f, pl_sum = 0.0f, pre_acc = 0.0f;
+    for (int j = 0; j <= slot_idx; ++j) {
+        const float* kj = k_pre + ((size_t) j * HKV + kvh) * HD;
+        const float* vj = v_pre + ((size_t) j * HKV + kvh) * HD;
+        const float score = block_sum(qs[i] * kj[i], sh) * scale;
+        const float m_new = fmaxf(pm_max, score);
+        const float alpha = __expf(pm_max - m_new);
+        const float w = __expf(score - m_new);
+        pre_acc = pre_acc * alpha + w * vj[i];
+        pl_sum = pl_sum * alpha + w;
+        pm_max = m_new;
+    }
+    const float pre_o = (pl_sum > 0.0f) ? (pre_acc / pl_sum) : 0.0f;
+    const float ctx_o = out_ctx_f32[((size_t) kvh * G + gh) * HD + i];
+    const float g = tanhf(gate_lin[h] + gate_bias[h * max_slots + slot_idx]);
+    out[(size_t) h * HD + i] = ctx_o + g * pre_o;
 }
 
 }  // namespace strata::qsa27b

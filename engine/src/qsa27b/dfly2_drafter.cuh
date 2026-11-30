@@ -195,6 +195,9 @@ struct DFly2Runtime {
     float *corr_z = nullptr, *corr_g = nullptr, *corr_u = nullptr, *corr_h = nullptr, *corr_out = nullptr;
     float *corr_q_raw = nullptr, *corr_q = nullptr, *corr_gate_lin = nullptr, *corr_att = nullptr;
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
+    // MLA KV Share scratch (Milestone 14-3)
+    float *mla_q_rope = nullptr, *mla_q_lat = nullptr, *mla_pacc = nullptr, *mla_lse = nullptr, *mla_ctx = nullptr;
+    __half *mla_q_nope_f16 = nullptr, *mla_out_lat_f16 = nullptr;
     __half* x16 = nullptr;
     void* q8_buf = nullptr;
     bool use_q8 = false;
@@ -407,6 +410,13 @@ struct DFly2Runtime {
         pacc = (float*) dalloc((size_t) B * H * kQsaAttnSplits * HD * 4);
         pm = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
         pl = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
+        mla_q_rope      = (float*) dalloc((size_t) B * H * n_rot * 4);
+        mla_q_nope_f16  = (__half*) dalloc((size_t) B * H * (HD - n_rot) * 2);
+        mla_q_lat       = (float*) dalloc((size_t) B * H * kMlaRank * 4);
+        mla_pacc        = (float*) dalloc((size_t) B * H * kQsaAttnSplits * kMlaRank * 4);
+        mla_out_lat_f16 = (__half*) dalloc((size_t) B * H * kMlaRank * 2);
+        mla_lse         = (float*) dalloc((size_t) B * H * 4);
+        mla_ctx         = (float*) dalloc((size_t) B * H * HD * 4);
         x16 = (__half*) dalloc((size_t) B * FF * 2);
         if (use_q8) {
             q8_buf = dalloc(strata::kernels::native_q8_1_bytes(FF, B));
@@ -420,14 +430,25 @@ struct DFly2Runtime {
     }
 
     // Y [rows, n_out] (f32) = X [rows, n_in] (f32 -> f16) @ W^T [n_out, n_in] (f16)
+    const float* last_prep_ptr = nullptr;
+    int last_prep_elems = 0;
+
     void gemm_f16(cublasHandle_t blas, cudaStream_t st, const __half* W, const float* xin, float* out,
-                  int n_in, int n_out, int rows) {
+                  int n_in, int n_out, int rows, bool reuse_in = false) {
         if (use_q8) {
-            strata::kernels::native_quantize_q8_1(xin, q8_buf, n_in * rows, 1, st);
+            if (!(reuse_in && last_prep_ptr == xin && last_prep_elems == n_in * rows)) {
+                strata::kernels::native_quantize_q8_1(xin, q8_buf, n_in * rows, 1, st);
+                last_prep_ptr = xin;
+                last_prep_elems = n_in * rows;
+            }
             strata::kernels::native_mmvq(8, (const void*) W, q8_buf, out, n_in, n_out, rows, st);
             return;
         }
-        k_to_f16<<<grid1((int64_t) rows * n_in), kThreads, 0, st>>>(xin, x16, (int64_t) rows * n_in);
+        if (!(reuse_in && last_prep_ptr == xin && last_prep_elems == n_in * rows)) {
+            k_to_f16<<<grid1((int64_t) rows * n_in), kThreads, 0, st>>>(xin, x16, (int64_t) rows * n_in);
+            last_prep_ptr = xin;
+            last_prep_elems = n_in * rows;
+        }
         const float one = 1.0f, zero = 0.0f;
         cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, rows, n_in,
                      &one, W, CUDA_R_16F, n_in, x16, CUDA_R_16F, n_in,
@@ -459,8 +480,8 @@ struct DFly2Runtime {
             const DFly2LayerWeights& L = layers[i];
             k_rms<<<B, kThreads, 0, st>>>(h_blk, L.in_norm, h_norm, N, eps);
             gemm_f16(blas, st, L.q_proj, h_norm, qg, N, H * 2 * HD, B);
-            gemm_f16(blas, st, L.k_proj, h_norm, kx, N, HKV * HD, B);
-            gemm_f16(blas, st, L.v_proj, h_norm, vx, N, HKV * HD, B);
+            gemm_f16(blas, st, L.k_proj, h_norm, kx, N, HKV * HD, B, true);
+            gemm_f16(blas, st, L.v_proj, h_norm, vx, N, HKV * HD, B, true);
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
@@ -475,7 +496,7 @@ struct DFly2Runtime {
             k_add_rms<<<B, kThreads, 0, st>>>(h_blk, y, L.post_norm, h_norm, N, eps);
 
             gemm_f16(blas, st, L.gate_proj, h_norm, ff_g, N, FF, B);
-            gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B);
+            gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B, true);
             k_swiglu<<<grid1((int64_t) B * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) B * FF);
             gemm_f16(blas, st, L.down_proj, ff_h, y, FF, N, B);
             k_add<<<grid1((int64_t) B * N), kThreads, 0, st>>>(h_blk, y, (int64_t) B * N);
@@ -484,7 +505,7 @@ struct DFly2Runtime {
         // Precompute IntraBlockCorrection k_pre, v_pre once from h_blk
         if (corr.present && corr.has_ctx_attn) {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
-            gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B);
+            gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B, true);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
                 kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
         }
@@ -503,14 +524,14 @@ struct DFly2Runtime {
         k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
 
         gemm_f16(blas, st, corr.swiglu_gate, corr_z, corr_g, 2 * N, N, 1);
-        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1);
+        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1, true);
         k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
         gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
         k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
 
         if (corr.has_ctx_attn) {
             const float scale = 1.0f / sqrtf((float) HD);
-            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1);
+            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
             k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
                 corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
 
@@ -528,6 +549,145 @@ struct DFly2Runtime {
         }
         return corr_out;
     }
+
+    // Milestone 14-3: MLA KV Share backbone (2-part LSE merge with target compressed KV)
+    void forward_backbone_mla(cublasHandle_t blas, cudaStream_t st,
+                              const float* d_anchor_emb, const float* d_last_hidden,
+                              uint8_t* const c_kv_paired[3], __half* const kr_paired[3],
+                              float* const ir_paired[3],
+                              const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
+                              int32_t* const snap_top[3], const int32_t snap_nsel[3],
+                              int anchor, int ctx, bool kv_q8) {
+        if (has_inj && d_last_hidden != nullptr) {
+            k_rms<<<1, kThreads, 0, st>>>(d_anchor_emb, inj_norm_emb, z_cat, N, eps);
+            k_rms<<<1, kThreads, 0, st>>>(d_last_hidden, inj_norm_hid, z_cat + N, N, eps);
+            gemm_f16(blas, st, inj_proj, z_cat, y, 2 * N, N, 1);
+            k_add_gated<<<grid1(N), kThreads, 0, st>>>(h_blk, d_anchor_emb, inj_gate, y, N);
+        } else {
+            cudaMemcpyAsync(h_blk, d_anchor_emb, (size_t) N * 4, cudaMemcpyDeviceToDevice, st);
+        }
+        cudaMemcpyAsync(h_blk + N, mask_emb, (size_t) gamma * N * 4, cudaMemcpyDeviceToDevice, st);
+
+        const float scale = 1.0f / sqrtf((float) HD);
+        const int G = H / HKV;
+        const int nope_dim = HD - n_rot;
+        const float one = 1.0f, zero = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            const DFly2LayerWeights& L = layers[i];
+            k_rms<<<B, kThreads, 0, st>>>(h_blk, L.in_norm, h_norm, N, eps);
+            gemm_f16(blas, st, L.q_proj, h_norm, qg, N, H * 2 * HD, B);
+            gemm_f16(blas, st, L.k_proj, h_norm, kx, N, HKV * HD, B);
+            gemm_f16(blas, st, L.v_proj, h_norm, vx, N, HKV * HD, B);
+
+            k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
+                qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
+                H, HKV, HD, n_rot, anchor, rope_base, eps);
+
+            // 1. Pack Q -> Absorb via target w_kb_paired[i]
+            k_dfly2_mla_pack_q<<<dim3(H, B), HD, 0, st>>>(q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, B);
+            cublasGemmStridedBatchedEx(
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G * B, nope_dim,
+                &one, w_kb_paired[i], CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * B) * nope_dim,
+                &zero, mla_q_lat, CUDA_R_32F, kMlaRank, (long long) (G * B) * kMlaRank,
+                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+            // 2. Context-only Split-K MLA attention -> out_lat + lse_ctx
+            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), kMlaRank, 0, st>>>(
+                mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
+                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8);
+            k_dfly2_mla_ctx_merge_lse<<<H * B, kMlaRank, 0, st>>>(
+                mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B);
+
+            // 3. Reconstruct 256-dim context values via target w_vb_paired[i], then 2-part LSE merge with k_blk/v_blk
+            cublasGemmStridedBatchedEx(
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * B, kMlaRank,
+                &one, w_vb_paired[i], CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
+                mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * B) * kMlaRank,
+                &zero, mla_ctx, CUDA_R_32F, HD, (long long) (G * B) * HD,
+                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            k_dfly2_mla_lse_merge_blk_gate<<<dim3(H, B), HD, 0, st>>>(
+                mla_ctx, mla_lse, q, k_blk, v_blk, gate, att, H, HKV, B, scale);
+
+            gemm_f16(blas, st, L.o_proj, att, y, H * HD, N, B);
+            k_add_rms<<<B, kThreads, 0, st>>>(h_blk, y, L.post_norm, h_norm, N, eps);
+
+            gemm_f16(blas, st, L.gate_proj, h_norm, ff_g, N, FF, B);
+            gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B);
+            k_swiglu<<<grid1((int64_t) B * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) B * FF);
+            gemm_f16(blas, st, L.down_proj, ff_h, y, FF, N, B);
+            k_add<<<grid1((int64_t) B * N), kThreads, 0, st>>>(h_blk, y, (int64_t) B * N);
+        }
+
+        if (corr.present && corr.has_ctx_attn) {
+            gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
+            gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B);
+            k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
+                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
+        }
+    }
+
+    // Milestone 14-3: MLA KV Share IntraBlockCorrection (Layer 59, independent softmax + tanh gate add)
+    const float* refine_slot_mla(cublasHandle_t blas, cudaStream_t st,
+                                 int slot_idx, const float* d_prev_emb,
+                                 uint8_t* c_kv_l59, __half* kr_l59, float* ir_l59,
+                                 const __half* w_kb_l59, const __half* w_vb_l59,
+                                 int32_t* snap_top_l59, int32_t snap_nsel_l59,
+                                 int anchor, int ctx, bool kv_q8) {
+        const float* h_k = h_blk + (size_t) slot_idx * N;
+        if (!corr.present) return h_k;
+
+        k_rms<<<1, kThreads, 0, st>>>(h_k, corr.norm_h, corr_z, N, eps);
+        k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
+
+        gemm_f16(blas, st, corr.swiglu_gate, corr_z, corr_g, 2 * N, N, 1);
+        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1);
+        k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
+        gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
+        k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
+
+        if (corr.has_ctx_attn) {
+            const float scale = 1.0f / sqrtf((float) HD);
+            const int G = H / HKV;
+            const int nope_dim = HD - n_rot;
+            const float one = 1.0f, zero = 0.0f;
+
+            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1);
+            k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
+                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
+            k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
+
+            k_dfly2_mla_pack_q<<<dim3(H, 1), HD, 0, st>>>(corr_q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, 1);
+            cublasGemmStridedBatchedEx(
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G, nope_dim,
+                &one, w_kb_l59, CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) G * nope_dim,
+                &zero, mla_q_lat, CUDA_R_32F, kMlaRank, (long long) G * kMlaRank,
+                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), kMlaRank, 0, st>>>(
+                mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
+                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8);
+            k_dfly2_mla_ctx_merge_lse<<<H, kMlaRank, 0, st>>>(
+                mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1);
+
+            cublasGemmStridedBatchedEx(
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G, kMlaRank,
+                &one, w_vb_l59, CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
+                mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) G * kMlaRank,
+                &zero, mla_ctx, CUDA_R_32F, HD, (long long) G * HD,
+                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+            k_dfly2_mla_corr_add_pre<<<H, HD, 0, st>>>(
+                mla_ctx, corr_q, k_pre, v_pre, corr_gate_lin, corr.block_gate_bias, 16,
+                slot_idx, H, HKV, scale, corr_att);
+
+            gemm_f16(blas, st, corr.o_proj, corr_att, y, H * HD, N, 1);
+            k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, y, N);
+        }
+        return corr_out;
+    }
+
 };
 
 }  // namespace strata::qsa27b
