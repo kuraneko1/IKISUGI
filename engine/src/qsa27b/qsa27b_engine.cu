@@ -370,6 +370,9 @@ public:
     float *qkv = nullptr, *hc = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr, *gdn_y = nullptr;
     float *qg = nullptr, *kx = nullptr, *vx = nullptr, *q = nullptr, *gate = nullptr, *att = nullptr;
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
+    static constexpr int kMaxDenseL = (kQsaTopBlocks + 1) * kQsaBlock;
+    __half *q_tc_f16 = nullptr, *attn_p_f16 = nullptr;
+    float *attn_s_f32 = nullptr, *attn_o_f32 = nullptr;
     float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
     int32_t *top_blocks = nullptr, *n_sel = nullptr;
     float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
@@ -470,6 +473,10 @@ public:
         pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
         pm = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
         pl = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
+        q_tc_f16 = (__half*) dalloc((size_t) H * T * HD * 2);
+        attn_s_f32 = (float*) dalloc((size_t) H * T * kMaxDenseL * 4);
+        attn_p_f16 = (__half*) dalloc((size_t) H * T * kMaxDenseL * 2);
+        attn_o_f32 = (float*) dalloc((size_t) H * T * HD * 4);
 
         idx_q_raw = (float*) dalloc((size_t) T * kQsaIdxHeads * kQsaIdxDim * 4);
         idx_k_raw = (float*) dalloc((size_t) T * kQsaIdxDim * 4);
@@ -602,7 +609,12 @@ public:
                 f32mm(L.beta, h, be_b, N, HV, T);
                 k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
             }
-            k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+            if (T > gemm_t && !verify && T >= 3) {
+                k_conv_prefill<<<dim3(C / 128, T), 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T);
+                k_conv_hist_update<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, C, T);
+            } else {
+                k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+            }
             k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
             mm(L.ssm_out, gdn_y, y, T);
         } else {
@@ -663,11 +675,40 @@ public:
                 }
             }
 
-            // Split-K Sparse QSA Attention (8x parallel on sm_70!)
-            k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
-                q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaTopBlocks,
-                1.0f / sqrtf((float) HD));
-            k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
+            if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                // Milestone 9: Volta HMMA.884 Tensor Core Dense Causal Prefill Attention
+                const int G = H / HKV;
+                const int L_cur = p0 + T;
+                const float sc = 1.0f / sqrtf((float) HD);
+                const float one = 1.0f, zero = 0.0f;
+                k_attn_tc_pack_q<<<dim3(H, T), HD, 0, st>>>(q, q_tc_f16, T, H, HKV, HD);
+                if (cublasGemmStridedBatchedEx(
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, HD,
+                        &sc, kc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
+                        q_tc_f16, CUDA_R_16F, HD, (long long) (G * T) * HD,
+                        &zero, attn_s_f32, CUDA_R_32F, L_cur, (long long) (G * T) * L_cur,
+                        HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "strata-qsa27b: cublasGemmStridedBatchedEx (QK) failed\n");
+                    std::exit(1);
+                }
+                k_attn_tc_causal_softmax<<<H * T, 256, 0, st>>>(attn_s_f32, attn_p_f16, T, G, L_cur, p0);
+                if (cublasGemmStridedBatchedEx(
+                        blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, G * T, L_cur,
+                        &one, vc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
+                        attn_p_f16, CUDA_R_16F, L_cur, (long long) (G * T) * L_cur,
+                        &zero, attn_o_f32, CUDA_R_32F, HD, (long long) (G * T) * HD,
+                        HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "strata-qsa27b: cublasGemmStridedBatchedEx (PV) failed\n");
+                    std::exit(1);
+                }
+                k_attn_tc_unpack_gate<<<dim3(H, T), HD, 0, st>>>(attn_o_f32, gate, att, T, H, HKV, HD);
+            } else {
+                // Split-K Sparse QSA Attention (8x parallel on sm_70!)
+                k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
+                    q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaTopBlocks,
+                    1.0f / sqrtf((float) HD));
+                k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
+            }
 
             mm(L.wo, att, y, T);
         }
@@ -690,8 +731,8 @@ public:
             }
             apply(L.ffn_down, y, T);
         } else {
-            k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
-            mm(L.ffn_down, ff_h, y, T);
+            k_swiglu_f16<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, x16, (int64_t) T * FF);
+            apply(L.ffn_down, y, T);
         }
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }

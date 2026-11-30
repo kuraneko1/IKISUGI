@@ -177,6 +177,107 @@ __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv,
     hist[c * 3 + 2] = v2;
 }
 
+// Milestone 9: Parallel Prefill Conv1D + SiLU + QK L2Norm (100% bitwise identical to k_conv_seq)
+__global__ void __launch_bounds__(128) k_conv_prefill(const float* __restrict__ hist,
+                                                      const float* __restrict__ qkv,
+                                                      const float* __restrict__ w,
+                                                      float* __restrict__ h,
+                                                      int C, int qk_heads, float eps, int T) {
+    __shared__ float part[4];
+    const int c = blockIdx.x * 128 + threadIdx.x;
+    const int t = blockIdx.y;
+    const float v0 = (t >= 3) ? qkv[(size_t) (t - 3) * C + c] : hist[c * 3 + t];
+    const float v1 = (t >= 2) ? qkv[(size_t) (t - 2) * C + c] : hist[c * 3 + t + 1];
+    const float v2 = (t >= 1) ? qkv[(size_t) (t - 1) * C + c] : hist[c * 3 + t + 2];
+    const float x  = qkv[(size_t) t * C + c];
+    const float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    float y = d_silu(sum);
+    if ((int) blockIdx.x < qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+        __syncthreads();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        __syncthreads();
+        y *= rsqrtf(ss + eps);
+    }
+    h[(size_t) t * C + c] = y;
+}
+
+__global__ void __launch_bounds__(128) k_conv_hist_update(float* __restrict__ hist,
+                                                          const float* __restrict__ qkv,
+                                                          int C, int T) {
+    const int c = blockIdx.x * 128 + threadIdx.x;
+    hist[c * 3]     = qkv[(size_t) (T - 3) * C + c];
+    hist[c * 3 + 1] = qkv[(size_t) (T - 2) * C + c];
+    hist[c * 3 + 2] = qkv[(size_t) (T - 1) * C + c];
+}
+
+// Milestone 9: Tensor Core Dense Causal Prefill Attention helpers (Volta HMMA.884 via cuBLAS)
+__global__ void k_attn_tc_pack_q(const float* __restrict__ q, __half* __restrict__ q_tc,
+                                 int T, int H, int HKV, int HD) {
+    const int G = H / HKV;
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= HD) return;
+    const int kh = head / G;
+    const int g  = head % G;
+    const size_t dst = ((size_t) kh * (G * T) + (size_t) g * T + t) * HD + d;
+    q_tc[dst] = __float2half(q[((size_t) t * H + head) * HD + d]);
+}
+
+__global__ void __launch_bounds__(256) k_attn_tc_causal_softmax(const float* __restrict__ S,
+                                                                __half* __restrict__ P,
+                                                                int T, int G, int L, int p0) {
+    __shared__ float sh[32];
+    const int row = blockIdx.x;          // 0 .. HKV * G * T - 1
+    const int t = row % T;
+    const int max_j = p0 + t;
+    const float* sr = S + (size_t) row * L;
+    __half* pr = P + (size_t) row * L;
+
+    float mx = -1e30f;
+    for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
+        mx = fmaxf(mx, sr[j]);
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = (threadIdx.x < (blockDim.x >> 5)) ? sh[threadIdx.x] : -1e30f;
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (threadIdx.x == 0) sh[0] = mx;
+    __syncthreads();
+    mx = sh[0];
+
+    float sm = 0.0f;
+    for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
+        sm += expf(sr[j] - mx);
+    }
+    sm = block_sum(sm, sh);
+    const float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+
+    for (int j = threadIdx.x; j < L; j += blockDim.x) {
+        pr[j] = (j <= max_j) ? __float2half(expf(sr[j] - mx) * inv) : __float2half(0.0f);
+    }
+}
+
+__global__ void k_attn_tc_unpack_gate(const float* __restrict__ o_tc,
+                                      const float* __restrict__ gate,
+                                      float* __restrict__ att,
+                                      int T, int H, int HKV, int HD) {
+    const int G = H / HKV;
+    const int head = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    if (d >= HD) return;
+    const int kh = head / G;
+    const int g  = head % G;
+    const size_t src = ((size_t) kh * (G * T) + (size_t) g * T + t) * HD + d;
+    const size_t dst = ((size_t) t * H + head) * HD + d;
+    att[dst] = o_tc[src] * (1.0f / (1.0f + expf(-gate[dst])));
+}
+
 __device__ __forceinline__ float qsa_bf16_to_f32(uint16_t b) {
     return __uint_as_float((uint32_t) b << 16);
 }
