@@ -266,6 +266,7 @@ static bool load_model(const std::string& path, Model& m, std::string& err) {
 
     m.out_norm = f32("output_norm.weight");
     m.lm_head = mat("output.weight");
+    if (m.lm_head.type == 14 && K::native_q6_k_packed_enabled()) K::native_q6_k_pack(m.lm_head.d, m.lm_head.n_in, m.lm_head.n_out, "lm_head");
 
     m.layers.resize((size_t) m.n_layers);
     int qi = 0, gi = 0;
@@ -319,7 +320,9 @@ static bool load_model(const std::string& path, Model& m, std::string& err) {
 
 class Engine {
 public:
-    static constexpr int kGemmT = 8;
+    int gemm_t = 8;
+    bool do_profile = false;
+     static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
     const Model* m = nullptr;
@@ -361,6 +364,7 @@ public:
     float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
     float *logits = nullptr;
     int32_t* d_pick = nullptr;
+    float* d_prob = nullptr;
     __half* x16 = nullptr;
     void* q8 = nullptr;
 
@@ -384,8 +388,7 @@ public:
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetStream(blas, st);
         std::string gerr;
-        const int64_t gemm_elems =
-            std::max<int64_t>((int64_t) m->n_ff * m->n_embd, (int64_t) m->n_head * 2 * m->head_dim * m->n_embd);
+        const int64_t gemm_elems = std::max<int64_t>((int64_t) m->vocab_size * m->n_embd, (int64_t) m->n_ff * m->n_embd);
         if (!gemm.init(st, gemm_elems, gerr)) {
             std::fprintf(stderr, "strata-qsa27b: gemm.init failed: %s\n", gerr.c_str());
             return false;
@@ -462,10 +465,11 @@ public:
 
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
         d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+        d_prob = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
 
         const int max_in = std::max({N, FF, H * HD});
         x16 = (__half*) dalloc((size_t) T * max_in * 2);
-        q8 = dalloc(K::native_q8_1_bytes(max_in, kGemmT));
+        q8 = dalloc(K::native_q8_1_bytes(max_in, kMaxMmvqT));
 
         h_embd.resize((size_t) T * N);
         reset();
@@ -493,7 +497,7 @@ public:
     }
 
     void prep(const float* xin, int n_in, int T) {
-        if (T > kGemmT) {
+        if (T > gemm_t) {
             k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
         } else {
             K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
@@ -501,7 +505,7 @@ public:
     }
 
     void apply(const Mat& w, float* out, int T) {
-        if (T > kGemmT) {
+        if (T > gemm_t) {
             gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         } else {
             K::native_mmvq(w.type, w.d, q8, out, w.n_in, w.n_out, T, st);
@@ -514,7 +518,7 @@ public:
     }
 
     void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
-        if (T <= kGemmT) {
+        if (T <= gemm_t) {
             k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
             return;
         }
@@ -542,7 +546,7 @@ public:
 
             apply(L.qkv, qkv_b, T);
             apply(L.zg, z, T);
-            if (T <= kGemmT) {
+            if (T <= gemm_t) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
             } else {
                 f32mm(L.alpha, h, al_b, N, HV, T);
@@ -623,10 +627,20 @@ public:
         for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd.data() + (size_t) t * N);
         CK(cudaMemcpyAsync(x, h_embd.data(), (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
 
+        static bool did_vprof = false;
+        const bool vp = do_profile && verify && !did_vprof;
+        double vp_gdn = 0, vp_qsa = 0;
         for (int l = 0; l < m->n_layers; ++l) {
+            if (vp) CK(cudaStreamSynchronize(st));
+            const auto tl0 = Clock::now();
             run_layer(m->layers[(size_t) l], T, pos, verify, compute_logits);
+            if (vp) {
+                CK(cudaStreamSynchronize(st));
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tl0).count();
+                if (m->layers[(size_t) l].is_qsa) vp_qsa += ms; else vp_gdn += ms;
+            }
         }
-
+        const auto th0 = Clock::now();
         if (compute_logits) {
             const int n_log = verify ? T : 1;
             const float* x_last = verify ? x : (x + (size_t) (T - 1) * N);
@@ -636,6 +650,13 @@ public:
             k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
             mm(m->lm_head, h, logits, n_log);
             k_argmax<<<n_log, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+            if (vp) {
+                CK(cudaStreamSynchronize(st));
+                const double vp_head = std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
+                std::fprintf(stderr, "VERIFY_BREAKDOWN (T=%d): 48xGDN_layers=%.2f ms | 16xQSA_layers=%.2f ms | lm_head=%.2f ms\n",
+                             T, vp_gdn, vp_qsa, vp_head);
+                did_vprof = true;
+            }
         }
         if (!verify) pos += T;
     }
@@ -685,6 +706,12 @@ public:
 
     // Run 1 DFly2 speculative round (draft 5 tokens + batched 6-token target verify + commit).
     // Appends 1..6 newly accepted tokens to `out_tokens`, returns next anchor token.
+    double prof_bb_ms = 0, prof_corr_ms = 0, prof_head_ms = 0, prof_ver_ms = 0, prof_com_ms = 0;
+    int prof_rounds = 0;
+    int max_drafts = kDfly2Gamma;
+    float draft_thresh = 0.55f;
+    int total_drafted = 0;
+
     int32_t dfly2_round(DFly2Runtime& df, int32_t anchor_tok, std::vector<int32_t>& out_tokens,
                         int& n_accept_out) {
         const int N = m->n_embd;
@@ -695,37 +722,60 @@ public:
         m->dequant_embd(anchor_tok, h_embd.data());
         CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
 
-        // 2. Parallel 3-layer DFly2 backbone (B=6)
+        const auto tp0 = Clock::now();
         df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
+        if (do_profile) CK(cudaStreamSynchronize(st));
+        const auto tp1 = Clock::now();
 
-        // 3. Slot-by-slot IntraBlockCorrection + shared target LM head (slots 1..5)
         int32_t cand[kDfly2BlockLen];
         cand[0] = anchor_tok;
-        for (int s = 1; s <= kDfly2Gamma; ++s) {
+        double c_ms = 0, h_ms = 0;
+        int n_draft = 0;
+        for (int s = 1; s <= max_drafts; ++s) {
             if (s > 1) {
                 m->dequant_embd(cand[s - 1], h_embd.data());
                 CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
             }
+            const auto tc0 = Clock::now();
             const float* dh = df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
                                              snap_top_blocks[2], snap_n_sel[2], pos, ctx);
+            if (do_profile) CK(cudaStreamSynchronize(st));
+            const auto tc1 = Clock::now();
             k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
             mm(m->lm_head, h, logits, 1);
-            k_argmax<<<1, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
             int32_t d_tok = 0;
-            CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            float d_p = 1.0f;
+            if (draft_thresh > 0.0f) {
+                k_argmax_prob<<<1, kThreads, 0, st>>>(logits, d_pick, d_prob, m->vocab_size);
+                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+            } else {
+                k_argmax<<<1, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            }
             CK(cudaStreamSynchronize(st));
+            const auto tc2 = Clock::now();
+            c_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            h_ms += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
+            if (draft_thresh > 0.0f && d_p < draft_thresh) {
+                // Early-stop drafting when drafter confidence drops below threshold!
+                break;
+            }
             cand[s] = d_tok;
+            n_draft = s;
         }
+        total_drafted += n_draft;
+        const int T_ver = 1 + n_draft;
 
-        // 4. Batched 6-token target verify (GDN non-destructive!)
-        forward_tokens(cand, kDfly2BlockLen, true, true);
+        const auto tv0 = Clock::now();
+        forward_tokens(cand, T_ver, true, true);
         int32_t target_picks[kDfly2BlockLen];
-        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) kDfly2BlockLen * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
+        const auto tv1 = Clock::now();
 
-        // 5. Greedy speculative acceptance check
         int n_acc = 0;
-        while (n_acc < kDfly2Gamma && target_picks[n_acc] == cand[n_acc + 1]) {
+        while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) {
             out_tokens.push_back(cand[n_acc + 1]);
             ++n_acc;
         }
@@ -733,9 +783,17 @@ public:
         out_tokens.push_back(next_anchor);
         n_accept_out = n_acc;
 
-        // 6. Commit accepted prefix (n_acc + 1 rows) into GDN + update last_h & snap_top_blocks
+        const auto tm0 = Clock::now();
         commit_verify(n_acc + 1);
-        CK(cudaStreamSynchronize(st));
+        if (do_profile) CK(cudaStreamSynchronize(st));
+        const auto tm1 = Clock::now();
+
+        prof_bb_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        prof_corr_ms += c_ms;
+        prof_head_ms += h_ms;
+        prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        ++prof_rounds;
         return next_anchor;
     }
 };
@@ -760,6 +818,11 @@ int run(int argc, char** argv) {
     int chunk = 64;
     int bench_pp = 0;
     int bench_tg = 0;
+    int gemm_t = 8;
+    bool do_profile = false;
+    bool fast_multi = false;
+    int max_drafts = kDfly2Gamma;
+    float draft_thresh = 0.55f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -775,6 +838,11 @@ int run(int argc, char** argv) {
         else if (a == "--chunk") chunk = std::stoi(need());
         else if (a == "--bench-pp") bench_pp = std::stoi(need());
         else if (a == "--bench-tg") bench_tg = std::stoi(need());
+        else if (a == "--gemm-t") gemm_t = std::stoi(need());
+        else if (a == "--profile") do_profile = true;
+        else if (a == "--fast-multi") fast_multi = true;
+        else if (a == "--max-drafts") max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma);
+        else if (a == "--draft-thresh") draft_thresh = std::stof(need());
         else if (a == "--dump-logits") dump_logits = need();
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: strata-qsa27b -m <model.gguf> [--dfly2 <best.safetensors>] [--tokens 1,2,3] [-n 32] [--ctx 32768]\n");
@@ -794,6 +862,9 @@ int run(int argc, char** argv) {
     }
 
     Engine eng;
+    K::native_mmvq_set_b6_rows(1);
+    if (fast_multi) K::native_mmvq_set_multi_exact(false);
+    eng.gemm_t = gemm_t; eng.do_profile = do_profile; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
@@ -814,6 +885,22 @@ int run(int argc, char** argv) {
             eng.prefill_and_sample(p);
             const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
             std::printf("PP %d: %.2f ms (%.1f tok/s)\n", bench_pp, sec * 1e3, (double) bench_pp / sec);
+        }
+        if (bench_tg == 999) {
+            // Measure forward_tokens(verify=true) latency for T = 1, 2, 3, 4, 5, 6
+            std::vector<int32_t> p(32, 9707);
+            eng.prefill_and_sample(p);
+            std::vector<int32_t> cand(6, 9707);
+            for (int T : {1, 2, 3, 4, 5, 6}) {
+                eng.forward_tokens(cand.data(), T, true, true);
+                CK(cudaStreamSynchronize(eng.st));
+                const auto t0 = Clock::now();
+                for (int r = 0; r < 10; ++r) eng.forward_tokens(cand.data(), T, true, true);
+                CK(cudaStreamSynchronize(eng.st));
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / 10.0;
+                std::printf("VERIFY_T=%d: %.2f ms (%.2f ms/tok if all accepted)\n", T, ms, ms / T);
+            }
+            return 0;
         }
         if (bench_tg > 0) {
             int32_t tok = 9707;
@@ -858,10 +945,16 @@ int run(int argc, char** argv) {
         if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
         const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
         const double mean_tau = rounds > 0 ? (double) (total_accept + rounds) / rounds : 1.0;
+        if (eng.do_profile && eng.prof_rounds > 0) {
+            const double R = (double) eng.prof_rounds;
+            std::fprintf(stderr, "PROFILE/round: backbone=%.2f ms | corr(5x)=%.2f ms | draft_head(5x)=%.2f ms | verify(T=6)=%.2f ms | commit=%.2f ms | sum=%.2f ms\n",
+                         eng.prof_bb_ms/R, eng.prof_corr_ms/R, eng.prof_head_ms/R, eng.prof_ver_ms/R, eng.prof_com_ms/R,
+                         (eng.prof_bb_ms + eng.prof_corr_ms + eng.prof_head_ms + eng.prof_ver_ms + eng.prof_com_ms)/R);
+        }
         std::printf("prompt=%zu (%.1f ms) | DFly2 gen=%zu (%.1f ms, %.2f tok/s) | rounds=%d accepted=%d/%d mean_tau=%.3f\n",
                     prompt.size(), pp_ms, gen.size(), tg_ms,
                     gen.size() > 1 ? (double) (gen.size() - 1) / (tg_ms * 1e-3) : 0.0,
-                    rounds, total_accept, rounds * kDfly2Gamma, mean_tau);
+                    rounds, total_accept, eng.total_drafted, mean_tau);
     } else {
         for (int i = 1; i < n_gen; ++i) {
             next_tok = eng.decode_one(next_tok);

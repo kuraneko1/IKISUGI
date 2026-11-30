@@ -832,4 +832,44 @@ __global__ void k_argmax(const float* logits, int32_t* out_id, int vocab) {
     }
 }
 
+
+// ---- Argmax + exact softmax probability (for DSpark-style confidence-scheduled drafting) ----
+__global__ void k_argmax_prob(const float* logits, int32_t* out_id, float* out_prob, int vocab) {
+    __shared__ float smax[8];
+    __shared__ int sidx[8];
+    __shared__ float ssum[32];
+    const float* row = logits + (size_t) blockIdx.x * vocab;
+    float bm = -1e30f;
+    int bi = 0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (v > bm) { bm = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (om > bm || (om == bm && oi < bi)) { bm = om; bi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { smax[threadIdx.x >> 5] = bm; sidx[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float fm = smax[0]; int fi = sidx[0];
+        for (int w = 1; w < 8; ++w) {
+            if (smax[w] > fm || (smax[w] == fm && sidx[w] < fi)) { fm = smax[w]; fi = sidx[w]; }
+        }
+        smax[0] = fm;
+        out_id[blockIdx.x] = fi;
+    }
+    __syncthreads();
+    const float max_v = smax[0];
+    float ls = 0.0f;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        ls += __expf(row[i] - max_v);
+    }
+    const float total = block_sum(ls, ssum);
+    if (threadIdx.x == 0) {
+        out_prob[blockIdx.x] = (total > 0.0f) ? (1.0f / total) : 0.0f;
+    }
+}
+
 }  // namespace strata::qsa27b
