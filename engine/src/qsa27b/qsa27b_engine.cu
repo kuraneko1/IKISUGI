@@ -1,6 +1,7 @@
 // src/qsa27b/qsa27b_engine.cu - strata-qsa27b: Qwen3.8-27B QSA v2 + DFly2 native CUDA engine.
 // Built on Strata's sm_70 native MMVQ & prefill GEMM primitives.
 #include "strata/qsa27b/engine.hpp"
+#include "dfly2_drafter.cuh"
 #include "qsa27b_kernels.cuh"
 
 #include "strata/artifact/dequant.hpp"
@@ -104,7 +105,6 @@ struct Model {
     float eps = 1e-6f;
     float rope_base = 1e7f;
 
-    // Host-side mmap pointer for token_embd.weight
     const uint8_t* embd_host = nullptr;
     int embd_type = 0;
     size_t embd_row_bytes = 0;
@@ -252,7 +252,6 @@ static bool load_model(const std::string& path, Model& m, std::string& err) {
         return w;
     };
 
-    // Token embeddings (kept in host mmap)
     {
         size_t s = 0;
         const auto* t = find("token_embd.weight", s);
@@ -333,26 +332,30 @@ public:
     cublasHandle_t blas = nullptr;
     strata::prefill::Gemm gemm;
 
-    // GDN states (per GDN layer)
-    std::vector<float*> S;      // [128 * HV * 128]
-    std::vector<float*> conv;   // [C * 3]
-
-    // Verify-window deferred GDN inputs (per GDN layer, up to kMaxVerify rows)
+    // GDN states
+    std::vector<float*> S;
+    std::vector<float*> conv;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
 
-    // QSA FP16 KV cache + Indexer state (per QSA layer)
-    std::vector<__half*> kc, vc;           // [HKV, ctx, HD]
-    std::vector<__half*> idx_k_pre;        // [ctx, 128]
-    std::vector<__half*> idx_pooled;       // [max_blks, 128]
+    // QSA FP16 KV cache + Indexer state
+    std::vector<__half*> kc, vc;
+    std::vector<__half*> idx_k_pre;
+    std::vector<__half*> idx_pooled;
 
     // DFly2 Index Share snapshots for paired layers L51 (qi=12), L55 (qi=13), L59 (qi=14)
     int32_t* snap_top_blocks[3] = {nullptr, nullptr, nullptr};
     int32_t snap_n_sel[3] = {0, 0, 0};
+    // Per-row verify snapshots (up to kMaxVerify rows) so we pick row `n_accept` after verify!
+    int32_t* ver_top_blocks[3] = {nullptr, nullptr, nullptr};
+    int32_t ver_n_sel[3][kMaxVerify] = {};
+    float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
+    float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
 
     // Scratch buffers
     float *x = nullptr, *h = nullptr, *y = nullptr;
     float *qkv = nullptr, *hc = nullptr, *z = nullptr, *alpha = nullptr, *beta = nullptr, *gdn_y = nullptr;
     float *qg = nullptr, *kx = nullptr, *vx = nullptr, *q = nullptr, *gate = nullptr, *att = nullptr;
+    float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
     float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
     int32_t *top_blocks = nullptr, *n_sel = nullptr;
     float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
@@ -381,7 +384,8 @@ public:
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetStream(blas, st);
         std::string gerr;
-        const int64_t gemm_elems = std::max<int64_t>((int64_t) m->n_ff * m->n_embd, (int64_t) m->n_head * 2 * m->head_dim * m->n_embd);
+        const int64_t gemm_elems =
+            std::max<int64_t>((int64_t) m->n_ff * m->n_embd, (int64_t) m->n_head * 2 * m->head_dim * m->n_embd);
         if (!gemm.init(st, gemm_elems, gerr)) {
             std::fprintf(stderr, "strata-qsa27b: gemm.init failed: %s\n", gerr.c_str());
             return false;
@@ -418,7 +422,10 @@ public:
         }
         for (int k = 0; k < 3; ++k) {
             snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaTopBlocks * sizeof(int32_t));
+            ver_top_blocks[k] = (int32_t*) dalloc((size_t) kMaxVerify * kQsaTopBlocks * sizeof(int32_t));
         }
+        d_last_h = (float*) dalloc((size_t) N * 4);
+        d_tok_emb = (float*) dalloc((size_t) N * 4);
 
         x = (float*) dalloc((size_t) T * N * 4);
         h = (float*) dalloc((size_t) T * N * 4);
@@ -437,6 +444,10 @@ public:
         q = (float*) dalloc((size_t) T * H * HD * 4);
         gate = (float*) dalloc((size_t) T * H * HD * 4);
         att = (float*) dalloc((size_t) T * H * HD * 4);
+
+        pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
+        pm = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
+        pl = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
 
         idx_q_raw = (float*) dalloc((size_t) T * kQsaIdxHeads * kQsaIdxDim * 4);
         idx_k_raw = (float*) dalloc((size_t) T * kQsaIdxDim * 4);
@@ -515,7 +526,7 @@ public:
         }
     }
 
-    void run_layer(const Layer& L, int T, int p0, bool verify) {
+    void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap) {
         const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
 
@@ -555,7 +566,7 @@ public:
             k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], p0, T, ctx, m->eps);
 
             const int blk_start = p0 / kQsaBlock;
-            const int blk_end = (p0 + T) / kQsaBlock;  // exclusive: blocks fully completed by p0 + T - 1
+            const int blk_end = (p0 + T) / kQsaBlock;
             if (blk_end > blk_start) {
                 k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
                     idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
@@ -575,16 +586,24 @@ public:
                 idx_scores, top_blocks, n_sel, p0, max_blks, kQsaTopBlocks);
 
             // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
-            if (T == 1 && qi >= 12 && qi <= 14) {
+            if (qi >= 12 && qi <= 14) {
                 const int k = qi - 12;
-                CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks, (size_t) kQsaTopBlocks * sizeof(int32_t),
-                                   cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpyAsync(&snap_n_sel[k], n_sel, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                if (verify) {
+                    CK(cudaMemcpyAsync(ver_top_blocks[k], top_blocks, (size_t) T * kQsaTopBlocks * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(ver_n_sel[k], n_sel, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                } else if (capture_last_snap) {
+                    CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks + (size_t) (T - 1) * kQsaTopBlocks,
+                                       (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(&snap_n_sel[k], n_sel + (T - 1), sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                }
             }
 
-            k_qsa_sparse_attn_f16<<<dim3(H, T), HD, 0, st>>>(
-                q, gate, kc[qi], vc[qi], top_blocks, n_sel, att, p0, H, HKV, ctx, kQsaTopBlocks,
+            // Split-K Sparse QSA Attention (8x parallel on sm_70!)
+            k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
+                q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, p0, H, HKV, ctx, kQsaTopBlocks,
                 1.0f / sqrtf((float) HD));
+            k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
 
             mm(L.wo, att, y, T);
         }
@@ -605,12 +624,15 @@ public:
         CK(cudaMemcpyAsync(x, h_embd.data(), (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
 
         for (int l = 0; l < m->n_layers; ++l) {
-            run_layer(m->layers[(size_t) l], T, pos, verify);
+            run_layer(m->layers[(size_t) l], T, pos, verify, compute_logits);
         }
 
         if (compute_logits) {
             const int n_log = verify ? T : 1;
             const float* x_last = verify ? x : (x + (size_t) (T - 1) * N);
+            if (!verify) {
+                CK(cudaMemcpyAsync(d_last_h, x_last, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            }
             k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
             mm(m->lm_head, h, logits, n_log);
             k_argmax<<<n_log, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
@@ -628,6 +650,14 @@ public:
             k_conv_seq<<<C / 128, 128, 0, st>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
             k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
                                                    nullptr, HK, HV, n_kept, true);
+        }
+        // Save last_hidden & paired top_blocks from accepted row (n_kept - 1)
+        const int row = n_kept - 1;
+        CK(cudaMemcpyAsync(d_last_h, x + (size_t) row * m->n_embd, (size_t) m->n_embd * 4, cudaMemcpyDeviceToDevice, st));
+        for (int k = 0; k < 3; ++k) {
+            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaTopBlocks,
+                               (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+            snap_n_sel[k] = ver_n_sel[k][row];
         }
         pos += n_kept;
     }
@@ -652,6 +682,62 @@ public:
         CK(cudaStreamSynchronize(st));
         return pick;
     }
+
+    // Run 1 DFly2 speculative round (draft 5 tokens + batched 6-token target verify + commit).
+    // Appends 1..6 newly accepted tokens to `out_tokens`, returns next anchor token.
+    int32_t dfly2_round(DFly2Runtime& df, int32_t anchor_tok, std::vector<int32_t>& out_tokens,
+                        int& n_accept_out) {
+        const int N = m->n_embd;
+        __half* kc_p[3] = {kc[12], kc[13], kc[14]};
+        __half* vc_p[3] = {vc[12], vc[13], vc[14]};
+
+        // 1. Upload anchor embedding
+        m->dequant_embd(anchor_tok, h_embd.data());
+        CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
+
+        // 2. Parallel 3-layer DFly2 backbone (B=6)
+        df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
+
+        // 3. Slot-by-slot IntraBlockCorrection + shared target LM head (slots 1..5)
+        int32_t cand[kDfly2BlockLen];
+        cand[0] = anchor_tok;
+        for (int s = 1; s <= kDfly2Gamma; ++s) {
+            if (s > 1) {
+                m->dequant_embd(cand[s - 1], h_embd.data());
+                CK(cudaMemcpyAsync(d_tok_emb, h_embd.data(), (size_t) N * 4, cudaMemcpyHostToDevice, st));
+            }
+            const float* dh = df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
+                                             snap_top_blocks[2], snap_n_sel[2], pos, ctx);
+            k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+            mm(m->lm_head, h, logits, 1);
+            k_argmax<<<1, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+            int32_t d_tok = 0;
+            CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            cand[s] = d_tok;
+        }
+
+        // 4. Batched 6-token target verify (GDN non-destructive!)
+        forward_tokens(cand, kDfly2BlockLen, true, true);
+        int32_t target_picks[kDfly2BlockLen];
+        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) kDfly2BlockLen * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+
+        // 5. Greedy speculative acceptance check
+        int n_acc = 0;
+        while (n_acc < kDfly2Gamma && target_picks[n_acc] == cand[n_acc + 1]) {
+            out_tokens.push_back(cand[n_acc + 1]);
+            ++n_acc;
+        }
+        const int32_t next_anchor = target_picks[n_acc];
+        out_tokens.push_back(next_anchor);
+        n_accept_out = n_acc;
+
+        // 6. Commit accepted prefix (n_acc + 1 rows) into GDN + update last_h & snap_top_blocks
+        commit_verify(n_acc + 1);
+        CK(cudaStreamSynchronize(st));
+        return next_anchor;
+    }
 };
 
 static std::vector<int32_t> parse_ids(const std::string& s) {
@@ -666,6 +752,7 @@ static std::vector<int32_t> parse_ids(const std::string& s) {
 
 int run(int argc, char** argv) {
     std::string model_path;
+    std::string dfly2_path;
     std::string tokens_str = "9707";
     std::string dump_logits;
     int n_gen = 16;
@@ -681,6 +768,7 @@ int run(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "-m" || a == "--model") model_path = need();
+        else if (a == "--dfly2") dfly2_path = need();
         else if (a == "--tokens") tokens_str = need();
         else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
         else if (a == "--ctx") ctx = std::stoi(need());
@@ -689,7 +777,7 @@ int run(int argc, char** argv) {
         else if (a == "--bench-tg") bench_tg = std::stoi(need());
         else if (a == "--dump-logits") dump_logits = need();
         else if (a == "-h" || a == "--help") {
-            std::printf("Usage: strata-qsa27b -m <model.gguf> [--tokens 1,2,3] [-n 16] [--ctx 32768] [--bench-pp N] [--bench-tg N]\n");
+            std::printf("Usage: strata-qsa27b -m <model.gguf> [--dfly2 <best.safetensors>] [--tokens 1,2,3] [-n 32] [--ctx 32768]\n");
             return 0;
         }
     }
@@ -709,6 +797,14 @@ int run(int argc, char** argv) {
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
+    }
+
+    DFly2Runtime dfly2;
+    if (!dfly2_path.empty()) {
+        if (!dfly2.load(dfly2_path, err)) {
+            std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     if (bench_pp > 0 || bench_tg > 0) {
@@ -749,14 +845,34 @@ int run(int argc, char** argv) {
     std::vector<int32_t> gen;
     gen.push_back(next_tok);
     const auto t1 = Clock::now();
-    for (int i = 1; i < n_gen; ++i) {
-        next_tok = eng.decode_one(next_tok);
-        gen.push_back(next_tok);
-    }
-    const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
 
-    std::printf("prompt=%zu (%.1f ms) | gen=%d (%.1f ms, %.2f tok/s)\n",
-                prompt.size(), pp_ms, n_gen, tg_ms, n_gen > 1 ? (double) (n_gen - 1) / (tg_ms * 1e-3) : 0.0);
+    if (dfly2.loaded) {
+        int rounds = 0;
+        int total_accept = 0;
+        while ((int) gen.size() < n_gen) {
+            int n_acc = 0;
+            next_tok = eng.dfly2_round(dfly2, next_tok, gen, n_acc);
+            ++rounds;
+            total_accept += n_acc;
+        }
+        if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
+        const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
+        const double mean_tau = rounds > 0 ? (double) (total_accept + rounds) / rounds : 1.0;
+        std::printf("prompt=%zu (%.1f ms) | DFly2 gen=%zu (%.1f ms, %.2f tok/s) | rounds=%d accepted=%d/%d mean_tau=%.3f\n",
+                    prompt.size(), pp_ms, gen.size(), tg_ms,
+                    gen.size() > 1 ? (double) (gen.size() - 1) / (tg_ms * 1e-3) : 0.0,
+                    rounds, total_accept, rounds * kDfly2Gamma, mean_tau);
+    } else {
+        for (int i = 1; i < n_gen; ++i) {
+            next_tok = eng.decode_one(next_tok);
+            gen.push_back(next_tok);
+        }
+        const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
+        std::printf("prompt=%zu (%.1f ms) | gen=%zu (%.1f ms, %.2f tok/s)\n",
+                    prompt.size(), pp_ms, gen.size(), tg_ms,
+                    gen.size() > 1 ? (double) (gen.size() - 1) / (tg_ms * 1e-3) : 0.0);
+    }
+
     std::printf("tokens:");
     for (int32_t id : gen) std::printf(" %d", id);
     std::printf("\n");
