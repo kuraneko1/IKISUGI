@@ -1476,7 +1476,7 @@ int run(int argc, char** argv) {
     Engine eng;
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
-    eng.gemm_t = gemm_t; eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8;
+    eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
