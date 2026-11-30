@@ -177,7 +177,15 @@ __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv,
     hist[c * 3 + 2] = v2;
 }
 
-__global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, int C, const float* gate,
+__device__ __forceinline__ float qsa_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t) b << 16);
+}
+__device__ __forceinline__ uint16_t qsa_f32_to_bf16(float x) {
+    uint32_t u = __float_as_uint(x);
+    uint32_t r = 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + r) >> 16);
+}
+__global__ void __launch_bounds__(512) k_gdn_seq(uint16_t* state, const float* h, int C, const float* gate,
                                                  const float* beta, const float* z, const float* gamma, float eps,
                                                  float* y, int h_k, int h_v, int T, bool write) {
     constexpr int S = 128, RG = 4, RPG = 32;
@@ -189,10 +197,10 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
     const int qh = head % h_k;
     const int ZV = h_v * S;
     float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    uint16_t* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = __ldcs(&base[r * row_stride]);
+    for (int r = 0; r < RPG; ++r) s[r] = qsa_bf16_to_f32(__ldcs(&base[r * row_stride]));
     for (int t = 0; t < T; ++t) {
         const float* ht = h + (size_t) t * C;
         if (tid < S) {
@@ -242,14 +250,15 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
     }
     if (!write) return;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = qsa_f32_to_bf16(s[r]);
 }
 
 // ---- Attention Prep (FP16 KV cache: [HKV, ctx, HD]) ----
 
 __global__ void k_attn_prep_f16(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                                 float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
-                                int pos0, int ctx, float base, float eps, bool write_kv) {
+                                const int32_t* d_pos, int ctx, float base, float eps, bool write_kv) {
+    const int pos0 = *d_pos;
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int head = blockIdx.x, t = blockIdx.y;
@@ -285,7 +294,8 @@ __global__ void k_attn_prep_f16(const float* qg, const float* kx, const float* v
 // ---- QSA v2 Indexer Kernels ----
 
 __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half* k_pre_cache,
-                                  int pos0, int T, int ctx, float eps) {
+                                  const int32_t* d_pos, int T, int ctx, float eps) {
+    const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int t = blockIdx.x;
     const int pos = pos0 + t;
@@ -295,6 +305,42 @@ __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half
     const float s = block_sum(v * v, sh);
     const float r = rsqrtf(s / (float) kQsaIdxDim + eps);
     k_pre_cache[(size_t) pos * kQsaIdxDim + i] = __float2half(v * r * pre_w[i]);
+}
+
+__global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
+                                    const int32_t* d_pos, int T, int n_rot, float rope_base, float eps) {
+    __shared__ float sh[32];
+    __shared__ float buf[kQsaIdxDim];
+    const int p0 = *d_pos;
+    const int blk0 = p0 / kQsaBlock;
+    const int n_blks = (p0 + T) / kQsaBlock - blk0;
+    if ((int) blockIdx.x >= n_blks) return;
+    const int b = blk0 + blockIdx.x;
+    const int tid = threadIdx.x;
+    float v = 0.0f;
+    for (int j = 0; j < kQsaBlock; ++j) {
+        v += __half2float(k_pre_cache[(size_t) (b * kQsaBlock + j) * kQsaIdxDim + tid]);
+    }
+    v *= (1.0f / (float) kQsaBlock);
+    const float inv = rsqrtf(block_sum(v * v, sh) / (float) kQsaIdxDim + eps);
+    buf[tid] = v * inv * (1.0f + k_norm_w[tid]);
+    __syncthreads();
+    const int half_r = n_rot / 2;
+    const int rope_pos = b * kQsaBlock + (kQsaBlock - 1);
+    float out_v = buf[tid];
+    if (tid < half_r) {
+        const float ang = (float) rope_pos / powf(rope_base, (float) (2 * tid) / (float) n_rot);
+        float s, c;
+        __sincosf(ang, &s, &c);
+        out_v = buf[tid] * c - buf[tid + half_r] * s;
+    } else if (tid < n_rot) {
+        const int j = tid - half_r;
+        const float ang = (float) rope_pos / powf(rope_base, (float) (2 * j) / (float) n_rot);
+        float s, c;
+        __sincosf(ang, &s, &c);
+        out_v = buf[j] * s + buf[tid] * c;
+    }
+    idx_pooled[(size_t) b * kQsaIdxDim + tid] = __float2half(out_v);
 }
 
 __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
@@ -327,7 +373,8 @@ __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w
 }
 
 __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float* q_out,
-                                int pos0, int n_rot, float rope_base, float eps) {
+                                const int32_t* d_pos, int n_rot, float rope_base, float eps) {
+    const int pos0 = *d_pos;
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
     const int h = blockIdx.x, t = blockIdx.y;
@@ -351,7 +398,8 @@ __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float
 }
 
 __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, float* scores,
-                               int pos0, int max_blks) {
+                               const int32_t* d_pos, int max_blks) {
+    const int pos0 = *d_pos;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int b = blockIdx.x * 8 + warp;
     const int t = blockIdx.y;
@@ -380,7 +428,8 @@ __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, flo
 }
 
 __global__ void k_qsa_v2_select_topk(const float* scores, int32_t* top_blocks, int32_t* n_sel_out,
-                                     int pos0, int max_blks, int top_k) {
+                                     const int32_t* d_pos, int max_blks, int top_k) {
+    const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
     const int n_completed = pos / kQsaBlock;
@@ -460,7 +509,8 @@ __global__ void k_qsa_v2_select_topk(const float* scores, int32_t* top_blocks, i
 __global__ void k_qsa_sparse_attn_part_f16(const float* q, const __half* kc, const __half* vc,
                                            const int32_t* top_blocks, const int32_t* n_sel_arr,
                                            float* pacc, float* pm, float* pl,
-                                           int pos0, int H, int HKV, int ctx, int top_k, float scale) {
+                                           const int32_t* d_pos, int H, int HKV, int ctx, int top_k, float scale) {
+    const int pos0 = *d_pos;
     constexpr int HD = 256;
     __shared__ float qs[HD];
     __shared__ float sh[32];
@@ -984,8 +1034,9 @@ __global__ void k_softmax_prob_merge(const float* __restrict__ psum, float* __re
 // every completed block [0 .. (p0 + t)/4 - 1] is selected, 100% identical to full score+topk!
 __global__ void k_qsa_v2_trivial_topk(int32_t* __restrict__ top_blocks,
                                       int32_t* __restrict__ n_sel,
-                                      int p0,
+                                      const int32_t* d_pos,
                                       int max_k) {
+    const int p0 = *d_pos;
     const int t = blockIdx.x;
     const int n_comp = (p0 + t) / kQsaBlock;
     const int k = n_comp < max_k ? n_comp : max_k;

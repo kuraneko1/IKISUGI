@@ -340,7 +340,7 @@ public:
     strata::prefill::Gemm gemm;
 
     // GDN states
-    std::vector<float*> S;
+    std::vector<uint16_t*> S;
     std::vector<float*> conv;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
 
@@ -355,6 +355,11 @@ public:
     // Per-row verify snapshots (up to kMaxVerify rows) so we pick row `n_accept` after verify!
     int32_t* ver_top_blocks[3] = {nullptr, nullptr, nullptr};
     int32_t ver_n_sel[3][kMaxVerify] = {};
+    int32_t* d_ver_n_sel[3] = {nullptr, nullptr, nullptr};
+    int32_t* d_pos = nullptr;
+    bool use_cuda_graph = true;
+    cudaGraphExec_t graph_dec = nullptr;
+    cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
 
@@ -417,7 +422,7 @@ public:
         v_alpha.resize((size_t) m->n_gdn);
         v_beta.resize((size_t) m->n_gdn);
         for (int i = 0; i < m->n_gdn; ++i) {
-            S[i] = (float*) dalloc((size_t) Sdim * HV * Sdim * 4);
+            S[i] = (uint16_t*) dalloc((size_t) Sdim * HV * Sdim * 2);
             conv[i] = (float*) dalloc((size_t) C * 3 * 4);
             v_qkv[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
             v_hc[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
@@ -477,6 +482,8 @@ public:
 
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
         d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+        d_pos = (int32_t*) dalloc(sizeof(int32_t));
+        for (int k = 0; k < 3; ++k) d_ver_n_sel[k] = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
         d_prob = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
         d_am_pmax = (float*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(float));
         d_am_pidx = (int32_t*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(int32_t));
@@ -500,6 +507,8 @@ public:
     ~Engine() {
         for (void* p : allocs) cudaFree(p);
         if (blas) cublasDestroy(blas);
+        if (graph_dec) cudaGraphExecDestroy(graph_dec);
+        for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver[i]) cudaGraphExecDestroy(graph_ver[i]);
         if (h_embd_pin) cudaFreeHost(h_embd_pin);
         if (ev_ver_done) cudaEventDestroy(ev_ver_done);
         if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
@@ -511,7 +520,7 @@ public:
         pos = 0;
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         for (int i = 0; i < m->n_gdn; ++i) {
-            CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 4, st));
+            CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 2, st));
             CK(cudaMemsetAsync(conv[i], 0, (size_t) C * 3 * 4, st));
         }
     }
@@ -594,50 +603,60 @@ public:
             apply(L.wv, vx, T);
             k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
-                H, HKV, HD, m->n_rot, p0, ctx, m->rope_base, m->eps, true);
+                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
 
             // QSA v2 Indexer
             f32mm(L.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
-            k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], p0, T, ctx, m->eps);
+            k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], d_pos, T, ctx, m->eps);
 
-            const int blk_start = p0 / kQsaBlock;
-            const int blk_end = (p0 + T) / kQsaBlock;
-            if (blk_end > blk_start) {
-                k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
-                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
+            if (T <= kMaxVerify) {
+                // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
+                k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T,
                     m->n_rot, m->rope_base, m->eps);
+            } else {
+                const int blk_start = p0 / kQsaBlock;
+                const int blk_end = (p0 + T) / kQsaBlock;
+                if (blk_end > blk_start) {
+                    k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
+                        idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
+                        m->n_rot, m->rope_base, m->eps);
+                }
             }
 
             const int max_completed = (p0 + T - 1) / kQsaBlock;
             if (max_completed <= kQsaTopBlocks) {
-                k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, p0, kQsaTopBlocks);
+                k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, d_pos, kQsaTopBlocks);
             } else {
                 f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
                 k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
-                    idx_q_raw, L.idx_q_norm, idx_q, p0, m->n_rot, m->rope_base, m->eps);
+                    idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
                 k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
-                    idx_q, idx_pooled[qi], idx_scores, p0, max_blks);
+                    idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
                 k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
-                    idx_scores, top_blocks, n_sel, p0, max_blks, kQsaTopBlocks);
+                    idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
             }
 
             // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
+            // Keep DtoD only inside run_layer so CUDA Graph capture has ZERO DtoH edges!
             if (qi >= 12 && qi <= 14) {
                 const int k = qi - 12;
                 if (verify) {
                     CK(cudaMemcpyAsync(ver_top_blocks[k], top_blocks, (size_t) T * kQsaTopBlocks * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, st));
-                    CK(cudaMemcpyAsync(ver_n_sel[k], n_sel, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(d_ver_n_sel[k], n_sel, (size_t) T * sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, st));
                 } else if (capture_last_snap) {
                     CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks + (size_t) (T - 1) * kQsaTopBlocks,
                                        (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
-                    CK(cudaMemcpyAsync(&snap_n_sel[k], n_sel + (T - 1), sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(d_ver_n_sel[k], n_sel + (T - 1), sizeof(int32_t),
+                                       cudaMemcpyDeviceToDevice, st));
                 }
             }
 
             // Split-K Sparse QSA Attention (8x parallel on sm_70!)
             k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
-                q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, p0, H, HKV, ctx, kQsaTopBlocks,
+                q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaTopBlocks,
                 1.0f / sqrtf((float) HD));
             k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
 
@@ -672,27 +691,12 @@ public:
         }
     }
 
-    void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
-        wait_async_gdn();
+    void run_forward_body(int T, int p0, bool compute_logits, bool verify) {
         const int N = m->n_embd;
-        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
-        CK(cudaMemcpyAsync(x, h_embd_pin, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
-
-        static bool did_vprof = false;
-        const bool vp = do_profile && verify && !did_vprof;
-        double vp_gdn = 0, vp_qsa = 0;
         for (int l = 0; l < m->n_layers; ++l) {
-            if (vp) CK(cudaStreamSynchronize(st));
-            const auto tl0 = Clock::now();
-            run_layer(m->layers[(size_t) l], T, pos, verify, compute_logits, l > 0);
-            if (vp) {
-                CK(cudaStreamSynchronize(st));
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tl0).count();
-                if (m->layers[(size_t) l].is_qsa) vp_qsa += ms; else vp_gdn += ms;
-            }
+            run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0);
         }
         k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
-        const auto th0 = Clock::now();
         if (compute_logits) {
             const int n_log = verify ? T : 1;
             const float* x_last = verify ? x : (x + (size_t) (T - 1) * N);
@@ -703,12 +707,45 @@ public:
             mm(m->lm_head, h, logits, n_log);
             k_argmax_part<<<dim3(kArgmaxSplits, n_log), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
             k_argmax_merge<<<n_log, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
-            if (vp) {
-                CK(cudaStreamSynchronize(st));
-                const double vp_head = std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
-                std::fprintf(stderr, "VERIFY_BREAKDOWN (T=%d): 48xGDN_layers=%.2f ms | 16xQSA_layers=%.2f ms | lm_head=%.2f ms\n",
-                             T, vp_gdn, vp_qsa, vp_head);
-                did_vprof = true;
+        }
+    }
+
+    void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
+        wait_async_gdn();
+        const int N = m->n_embd;
+        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
+        CK(cudaMemcpyAsync(x, h_embd_pin, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        const int32_t p0_val = (int32_t) pos;
+        CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        const bool can_graph = use_cuda_graph && compute_logits && (T <= kMaxVerify) &&
+                               ((pos + T - 1) / kQsaBlock <= kQsaTopBlocks) &&
+                               (verify || T == 1);
+        if (can_graph) {
+            cudaGraphExec_t& slot = verify ? graph_ver[T] : graph_dec;
+            if (!slot) {
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                run_forward_body(T, pos, compute_logits, verify);
+                CK(cudaStreamEndCapture(st, &g));
+                CK(cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(slot, st));
+        } else {
+            run_forward_body(T, pos, compute_logits, verify);
+        }
+
+        // Copy paired n_sel scalars to host once outside graph
+        if (verify) {
+            for (int k = 0; k < 3; ++k) {
+                CK(cudaMemcpyAsync(ver_n_sel[k], d_ver_n_sel[k], (size_t) T * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, st));
+            }
+        } else if (compute_logits) {
+            for (int k = 0; k < 3; ++k) {
+                CK(cudaMemcpyAsync(&snap_n_sel[k], d_ver_n_sel[k], sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, st));
             }
         }
         if (!verify) pos += T;
