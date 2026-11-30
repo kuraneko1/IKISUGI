@@ -365,8 +365,13 @@ public:
     float *logits = nullptr;
     int32_t* d_pick = nullptr;
     float* d_prob = nullptr;
+    float* d_am_pmax = nullptr;
+    int32_t* d_am_pidx = nullptr;
+    float* d_am_max = nullptr;
     __half* x16 = nullptr;
     void* q8 = nullptr;
+    void* q8_il = nullptr;
+    int q8_il_cols = 0;
 
     std::vector<float> h_embd;
     std::vector<void*> allocs;
@@ -466,10 +471,14 @@ public:
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
         d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
         d_prob = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
+        d_am_pmax = (float*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(float));
+        d_am_pidx = (int32_t*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(int32_t));
+        d_am_max = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
 
         const int max_in = std::max({N, FF, H * HD});
         x16 = (__half*) dalloc((size_t) T * max_in * 2);
         q8 = dalloc(K::native_q8_1_bytes(max_in, kMaxMmvqT));
+        q8_il = dalloc(K::native_q8_1_il_bytes(max_in, 4));
 
         h_embd.resize((size_t) T * N);
         reset();
@@ -499,14 +508,21 @@ public:
     void prep(const float* xin, int n_in, int T) {
         if (T > gemm_t) {
             k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
+            q8_il_cols = 0;
+        } else if (T >= 2 && T <= 4) {
+            K::native_quantize_q8_1_il(xin, q8, q8_il, n_in, T, st);
+            q8_il_cols = T;
         } else {
             K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
+            q8_il_cols = 0;
         }
     }
 
     void apply(const Mat& w, float* out, int T) {
         if (T > gemm_t) {
             gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+        } else if (T >= 2 && T <= 4 && q8_il_cols == T && K::native_mmvq_il_supported(w.type, T, w.n_out)) {
+            K::native_mmvq_il(w.type, w.d, q8, q8_il, out, w.n_in, w.n_out, T, st);
         } else {
             K::native_mmvq(w.type, w.d, q8, out, w.n_in, w.n_out, T, st);
         }
@@ -530,11 +546,15 @@ public:
         }
     }
 
-    void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap) {
+    void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap, bool fuse_prev_y) {
         const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
 
-        k_rms<<<T, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
+        if (fuse_prev_y) {
+            k_add_rms<<<T, kThreads, 0, st>>>(x, y, L.attn_norm, h, N, m->eps);
+        } else {
+            k_rms<<<T, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
+        }
         prep(h, N, T);
 
         if (!L.is_qsa) {
@@ -577,17 +597,18 @@ public:
                     m->n_rot, m->rope_base, m->eps);
             }
 
-            f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
-            k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
-                idx_q_raw, L.idx_q_norm, idx_q, p0, m->n_rot, m->rope_base, m->eps);
-
             const int max_completed = (p0 + T - 1) / kQsaBlock;
-            if (max_completed > 0) {
+            if (max_completed <= kQsaTopBlocks) {
+                k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, p0, kQsaTopBlocks);
+            } else {
+                f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
+                k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
+                    idx_q_raw, L.idx_q_norm, idx_q, p0, m->n_rot, m->rope_base, m->eps);
                 k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
                     idx_q, idx_pooled[qi], idx_scores, p0, max_blks);
+                k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
+                    idx_scores, top_blocks, n_sel, p0, max_blks, kQsaTopBlocks);
             }
-            k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
-                idx_scores, top_blocks, n_sel, p0, max_blks, kQsaTopBlocks);
 
             // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
             if (qi >= 12 && qi <= 14) {
@@ -617,9 +638,20 @@ public:
         prep(h, N, T);
         apply(L.ffn_gate, ff_g, T);
         apply(L.ffn_up, ff_u, T);
-        k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
-        mm(L.ffn_down, ff_h, y, T);
-        k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+        if (T <= gemm_t) {
+            K::native_swiglu_quantize_q8_1(ff_g, ff_u, q8, FF, T, st);
+            if (T >= 2 && T <= 4 && K::native_mmvq_il_supported(L.ffn_down.type, T, L.ffn_down.n_out)) {
+                K::native_q8_1_interleave(q8, q8_il, FF, T, st);
+                q8_il_cols = T;
+            } else {
+                q8_il_cols = 0;
+            }
+            apply(L.ffn_down, y, T);
+        } else {
+            k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
+            mm(L.ffn_down, ff_h, y, T);
+        }
+        // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }
 
     void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
@@ -633,13 +665,14 @@ public:
         for (int l = 0; l < m->n_layers; ++l) {
             if (vp) CK(cudaStreamSynchronize(st));
             const auto tl0 = Clock::now();
-            run_layer(m->layers[(size_t) l], T, pos, verify, compute_logits);
+            run_layer(m->layers[(size_t) l], T, pos, verify, compute_logits, l > 0);
             if (vp) {
                 CK(cudaStreamSynchronize(st));
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tl0).count();
                 if (m->layers[(size_t) l].is_qsa) vp_qsa += ms; else vp_gdn += ms;
             }
         }
+        k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
         const auto th0 = Clock::now();
         if (compute_logits) {
             const int n_log = verify ? T : 1;
@@ -649,7 +682,8 @@ public:
             }
             k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
             mm(m->lm_head, h, logits, n_log);
-            k_argmax<<<n_log, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+            k_argmax_part<<<dim3(kArgmaxSplits, n_log), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
+            k_argmax_merge<<<n_log, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
             if (vp) {
                 CK(cudaStreamSynchronize(st));
                 const double vp_head = std::chrono::duration<double, std::milli>(Clock::now() - th0).count();
@@ -746,11 +780,15 @@ public:
             int32_t d_tok = 0;
             float d_p = 1.0f;
             if (draft_thresh > 0.0f) {
-                k_argmax_prob<<<1, kThreads, 0, st>>>(logits, d_pick, d_prob, m->vocab_size);
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
+                k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, m->vocab_size);
+                k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
                 CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
                 CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
             } else {
-                k_argmax<<<1, kThreads, 0, st>>>(logits, d_pick, m->vocab_size);
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
                 CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
             }
             CK(cudaStreamSynchronize(st));

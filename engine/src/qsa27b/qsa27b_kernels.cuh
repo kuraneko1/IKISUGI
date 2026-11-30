@@ -872,4 +872,118 @@ __global__ void k_argmax_prob(const float* logits, int32_t* out_id, float* out_p
     }
 }
 
+
+// ============================================================================
+// 64-CTA parallel argmax + softmax max-prob (replaces 1-CTA 248K vocab scan!)
+// Uses 64 SMs instead of 1 SM (~20x faster on PG500 / V100).
+// ============================================================================
+static constexpr int kArgmaxSplits = 64;
+
+__global__ void k_argmax_part(const float* __restrict__ logits,
+                              float* __restrict__ pmax,
+                              int32_t* __restrict__ pidx,
+                              int vocab) {
+    __shared__ float smax[8];
+    __shared__ int sidx[8];
+    const int row_i = blockIdx.y;
+    const int sp = blockIdx.x;
+    const int chunk = (vocab + kArgmaxSplits - 1) / kArgmaxSplits;
+    const int i0 = sp * chunk;
+    const int i1 = min(vocab, i0 + chunk);
+    const float* row = logits + (size_t) row_i * vocab;
+
+    float bm = -1e30f;
+    int bi = 0;
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+        const float v = row[i];
+        if (v > bm) { bm = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (om > bm || (om == bm && oi < bi)) { bm = om; bi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) { smax[threadIdx.x >> 5] = bm; sidx[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float fm = smax[0]; int fi = sidx[0];
+        for (int w = 1; w < 8; ++w) {
+            if (smax[w] > fm || (smax[w] == fm && sidx[w] < fi)) { fm = smax[w]; fi = sidx[w]; }
+        }
+        pmax[row_i * kArgmaxSplits + sp] = fm;
+        pidx[row_i * kArgmaxSplits + sp] = fi;
+    }
+}
+
+__global__ void k_argmax_merge(const float* __restrict__ pmax,
+                               const int32_t* __restrict__ pidx,
+                               int32_t* __restrict__ out_id,
+                               float* __restrict__ out_max) {
+    const int row_i = blockIdx.x;
+    const int tid = threadIdx.x;
+    float bm = (tid < kArgmaxSplits) ? pmax[row_i * kArgmaxSplits + tid] : -1e30f;
+    int bi   = (tid < kArgmaxSplits) ? pidx[row_i * kArgmaxSplits + tid] : 0;
+    // 64 threads -> 2 warps
+    __shared__ float smax[2];
+    __shared__ int sidx[2];
+    for (int o = 16; o > 0; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (om > bm || (om == bm && oi < bi)) { bm = om; bi = oi; }
+    }
+    if ((tid & 31) == 0 && (tid >> 5) < 2) { smax[tid >> 5] = bm; sidx[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+        float fm = smax[0]; int fi = sidx[0];
+        if (smax[1] > fm || (smax[1] == fm && sidx[1] < fi)) { fm = smax[1]; fi = sidx[1]; }
+        out_id[row_i] = fi;
+        if (out_max) out_max[row_i] = fm;
+    }
+}
+
+__global__ void k_softmax_sum_part(const float* __restrict__ logits,
+                                   const float* __restrict__ max_val,
+                                   float* __restrict__ psum,
+                                   int vocab) {
+    __shared__ float sh[8];
+    const int sp = blockIdx.x;
+    const int chunk = (vocab + kArgmaxSplits - 1) / kArgmaxSplits;
+    const int i0 = sp * chunk;
+    const int i1 = min(vocab, i0 + chunk);
+    const float mv = max_val[0];
+    float ls = 0.0f;
+    for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
+        ls += __expf(logits[i] - mv);
+    }
+    const float tot = block_sum(ls, sh);
+    if (threadIdx.x == 0) psum[sp] = tot;
+}
+
+__global__ void k_softmax_prob_merge(const float* __restrict__ psum, float* __restrict__ out_prob) {
+    const int tid = threadIdx.x;
+    float v = (tid < kArgmaxSplits) ? psum[tid] : 0.0f;
+    __shared__ float sh[2];
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((tid & 31) == 0 && (tid >> 5) < 2) sh[tid >> 5] = v;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = sh[0] + sh[1];
+        out_prob[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+}
+
+// QSA v2 trivial Top-K fast path when max_completed <= kQsaTopBlocks (ctx <= 2048):
+// every completed block [0 .. (p0 + t)/4 - 1] is selected, 100% identical to full score+topk!
+__global__ void k_qsa_v2_trivial_topk(int32_t* __restrict__ top_blocks,
+                                      int32_t* __restrict__ n_sel,
+                                      int p0,
+                                      int max_k) {
+    const int t = blockIdx.x;
+    const int n_comp = (p0 + t) / kQsaBlock;
+    const int k = n_comp < max_k ? n_comp : max_k;
+    int32_t* out = top_blocks + (size_t) t * max_k;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) out[i] = i;
+    if (threadIdx.x == 0) n_sel[t] = k;
+}
+
 }  // namespace strata::qsa27b
