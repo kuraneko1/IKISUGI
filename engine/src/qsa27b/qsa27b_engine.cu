@@ -328,7 +328,7 @@ public:
 
     const Model* m = nullptr;
     int ctx = 32768;
-    int max_chunk = 64;
+    int max_chunk = 512;
     int max_blks = 0;
     int pos = 0;
 
@@ -926,7 +926,7 @@ int run(int argc, char** argv) {
     std::string dump_logits;
     int n_gen = 16;
     int ctx = 32768;
-    int chunk = 64;
+    int chunk = 512;
     int bench_pp = 0;
     int bench_tg = 0;
     int gemm_t = 8;
