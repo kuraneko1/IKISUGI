@@ -1206,6 +1206,7 @@ public:
                 }
             }
 
+            static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
             const int max_completed = (p0 + T - 1) / kQsaBlock;
             if (max_completed <= kQsaTopBlocks) {
                 prof_end(p_ip);
@@ -1218,8 +1219,13 @@ public:
                     idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
                 prof_end(p_ip);
                 const int p_is = prof_begin(PB_IDX_SCORE);
-                k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
-                    idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
+                if (!scalar_sparse && T > gemm_t) {
+                    k_qsa_v2_score_wmma<<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
+                        idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
+                } else {
+                    k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
+                        idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
+                }
                 prof_end(p_is);
                 const int p_it = prof_begin(PB_IDX_TOPK);
                 k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
@@ -1307,6 +1313,11 @@ public:
                         std::fprintf(stderr, "strata-qsa27b: MLA TC cublas PC failed\n");
                         std::exit(1);
                     }
+                } else if (!scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
+                    launch_qsa_mla_sparse_flash_wmma(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
                 } else {
                     k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
