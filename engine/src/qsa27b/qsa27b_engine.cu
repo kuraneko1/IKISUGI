@@ -632,10 +632,10 @@ public:
     int graph_hits_dec = 0, graph_hits_ver = 0, graph_misses = 0;
     bool adaptive_spec = true;
     // Strata hy4_spec.hip.h-style online cost model (ms)
-    double ema_bb_ms = 3.5;
-    double ema_slot_ms = 1.8;
-    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 25.8, 31.8, 38.0, 46.0, 53.6, 60.4};
-     static constexpr int kMaxMmvqT = 8;
+    double ema_bb_ms = 7.5;
+    double ema_slot_ms = 1.6;
+    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 32.0, 36.0, 38.0, 40.0, 42.0, 44.0};
+    static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
     const Model* m = nullptr;
@@ -648,7 +648,14 @@ public:
     cudaStream_t st_gdn = nullptr;
     cudaEvent_t ev_ver_done = nullptr;
     cudaEvent_t ev_gdn_done = nullptr;
+    cudaEvent_t ev_df_bb0 = nullptr;
+    cudaEvent_t ev_df_bb1 = nullptr;
+    cudaEvent_t ev_df_sl0 = nullptr;
+    cudaEvent_t ev_df_sl1 = nullptr;
+    cudaEvent_t ev_df_hd1 = nullptr;
+    cudaEvent_t ev_embd_dma = nullptr;
     bool gdn_async_pending = false;
+    bool embd_dma_pending = false;
     cublasHandle_t blas = nullptr;
     strata::prefill::Gemm gemm;
 
@@ -738,6 +745,12 @@ public:
         CK(cudaStreamCreateWithFlags(&st_gdn, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_ver_done, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_gdn_done, cudaEventDisableTiming));
+        CK(cudaEventCreate(&ev_df_bb0));
+        CK(cudaEventCreate(&ev_df_bb1));
+        CK(cudaEventCreate(&ev_df_sl0));
+        CK(cudaEventCreate(&ev_df_sl1));
+        CK(cudaEventCreate(&ev_df_hd1));
+        CK(cudaEventCreateWithFlags(&ev_embd_dma, cudaEventDisableTiming));
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetStream(blas, st);
         std::string gerr;
@@ -912,6 +925,12 @@ public:
         if (h_embd_pin) cudaFreeHost(h_embd_pin);
         if (ev_ver_done) cudaEventDestroy(ev_ver_done);
         if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
+        if (ev_df_bb0) cudaEventDestroy(ev_df_bb0);
+        if (ev_df_bb1) cudaEventDestroy(ev_df_bb1);
+        if (ev_df_sl0) cudaEventDestroy(ev_df_sl0);
+        if (ev_df_sl1) cudaEventDestroy(ev_df_sl1);
+        if (ev_df_hd1) cudaEventDestroy(ev_df_hd1);
+        if (ev_embd_dma) cudaEventDestroy(ev_embd_dma);
         if (st_gdn) cudaStreamDestroy(st_gdn);
         if (st) cudaStreamDestroy(st);
     }
@@ -972,9 +991,37 @@ public:
                      graph_hits_dec, graph_hits_ver, graph_misses);
     }
 
+    void reset_spec_stats() {
+        ema_bb_ms = 7.5;
+        ema_slot_ms = 1.6;
+        static constexpr double kInitVerMs[kDfly2BlockLen + 1] = {0.0, 32.0, 36.0, 38.0, 40.0, 42.0, 44.0};
+        for (int i = 0; i <= kDfly2BlockLen; ++i) ema_ver_ms[i] = kInitVerMs[i];
+        prof_bb_ms = 0.0;
+        prof_corr_ms = 0.0;
+        prof_head_ms = 0.0;
+        prof_ver_ms = 0.0;
+        prof_com_ms = 0.0;
+        prof_rounds = 0;
+        total_drafted = 0;
+    }
+
+    void wait_embd_dma() {
+        if (embd_dma_pending) {
+            CK(cudaEventSynchronize(ev_embd_dma));
+            embd_dma_pending = false;
+        }
+    }
+
+    void mark_embd_dma() {
+        CK(cudaEventRecord(ev_embd_dma, st));
+        embd_dma_pending = true;
+    }
+
     void reset() {
         wait_async_gdn();
+        wait_embd_dma();
         pos = 0;
+        reset_spec_stats();
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         for (int i = 0; i < m->n_gdn; ++i) {
             CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 2, st));
@@ -1120,7 +1167,10 @@ public:
                 k_f32_to_f16_flat<<<grid1((int64_t) T * R), kThreads, 0, st>>>(
                     mla_c_raw, mla_c_f16, (int64_t) T * R);
                 // Pre-quant u_raw = w_uk_raw_f16 @ c_raw for Exact KNorm inv_rms
-                if (cublasGemmStridedBatchedEx(
+                if (T <= kMaxVerify && (R & 1) == 0) {
+                    k_mla_small_bmm<true><<<dim3(rows8(nope_dim), T, HKV), 256, 0, st>>>(
+                        L.w_uk_raw_f16, mla_c_f16, mla_u_f32, nope_dim, R, T);
+                } else if (cublasGemmStridedBatchedEx(
                         blas, CUBLAS_OP_T, CUBLAS_OP_N, nope_dim, T, R,
                         &one, L.w_uk_raw_f16, CUDA_R_16F, R, (long long) nope_dim * R,
                         mla_c_f16, CUDA_R_16F, R, 0LL,
@@ -1172,7 +1222,7 @@ public:
                     idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
                 prof_end(p_is);
                 const int p_it = prof_begin(PB_IDX_TOPK);
-                k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
+                k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
                     idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
                 prof_end(p_it);
             }
@@ -1203,7 +1253,10 @@ public:
                 const float one = 1.0f, zero = 0.0f;
                 // 1. Query absorption: q_lat = w_kb_f16 @ q_nope_f16
                 const int p_mp1 = prof_begin(PB_MLA_PROJ);
-                if (cublasGemmStridedBatchedEx(
+                if (T <= kMaxVerify && (nope_dim & 1) == 0) {
+                    k_mla_small_bmm<false><<<dim3(rows8(R), G * T, HKV), 256, 0, st>>>(
+                        L.w_kb_f16, mla_q_nope_f16, mla_q_lat_f32, R, nope_dim, G * T);
+                } else if (cublasGemmStridedBatchedEx(
                         blas, CUBLAS_OP_T, CUBLAS_OP_N, R, G * T, nope_dim,
                         &one, L.w_kb_f16, CUDA_R_16F, nope_dim, (long long) R * nope_dim,
                         mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * T) * nope_dim,
@@ -1265,7 +1318,10 @@ public:
                 prof_end(p_ma);
                 // 3. Value reconstruction: ctx = w_vb_f16 @ out_lat_f16
                 const int p_mp2 = prof_begin(PB_MLA_PROJ);
-                if (cublasGemmStridedBatchedEx(
+                if (T <= kMaxVerify && (R & 1) == 0) {
+                    k_mla_small_bmm<false><<<dim3(rows8(HD), G * T, HKV), 256, 0, st>>>(
+                        L.w_vb_f16, mla_out_lat_f16, mla_ctx_f32, HD, R, G * T);
+                } else if (cublasGemmStridedBatchedEx(
                         blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * T, R,
                         &one, L.w_vb_f16, CUDA_R_16F, R, (long long) HD * R,
                         mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * T) * R,
@@ -1386,15 +1442,19 @@ public:
                 return;
             }
         }
+        wait_embd_dma();
         m->dequant_embd(tok, pin_slot);
         CK(cudaMemcpyAsync(dst_dev, pin_slot, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+        mark_embd_dma();
     }
 
     void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
         wait_async_gdn();
+        wait_embd_dma();
         const int N = m->n_embd;
         for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
         CK(cudaMemcpyAsync(x, h_embd_pin, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        mark_embd_dma();
         const int32_t p0_val = (int32_t) pos;
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
@@ -1476,8 +1536,10 @@ public:
     void mtp_kv_only(const int32_t* toks, const float* h_in_dev, int T_mtp, int p0) {
         if (!m->mtp.loaded || T_mtp <= 0) return;
         const int N = m->n_embd, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        wait_embd_dma();
         for (int t = 0; t < T_mtp; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
         CK(cudaMemcpyAsync(d_mtp_emb, h_embd_pin, (size_t) T_mtp * N * 4, cudaMemcpyHostToDevice, st));
+        mark_embd_dma();
         const int32_t p0_val = (int32_t) p0;
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         k_mtp_eh_concat_rms<<<dim3(2, T_mtp), kThreads, 0, st>>>(
@@ -1502,6 +1564,7 @@ public:
 
     void save_state_blob(uint8_t* dst, int cur_pos) {
         wait_async_gdn();
+        wait_embd_dma();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1520,6 +1583,7 @@ public:
 
     void restore_state_blob(const uint8_t* src, int new_pos) {
         wait_async_gdn();
+        wait_embd_dma();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1534,6 +1598,7 @@ public:
             p += idx_tail;
         }
         pos = new_pos;
+        reset_spec_stats();
         CK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
     }
@@ -1702,7 +1767,7 @@ public:
         // 1. Upload anchor embedding (GPU gather when in shortlist)
         load_tok_emb_dev(anchor_tok, d_tok_emb, h_embd_pin);
 
-        const auto tp0 = Clock::now();
+        CK(cudaEventRecord(ev_df_bb0, st));
         if (m->is_mla) {
             uint8_t* c_p[3] = {mla_c_kv[12], mla_c_kv[13], mla_c_kv[14]};
             uint8_t* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
@@ -1717,27 +1782,26 @@ public:
             __half* vc_p[3] = {vc[12], vc[13], vc[14]};
             df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
         }
-        if (do_profile) CK(cudaStreamSynchronize(st));
-        const auto tp1 = Clock::now();
+        CK(cudaEventRecord(ev_df_bb1, st));
 
         int32_t cand[kDfly2BlockLen];
         cand[0] = anchor_tok;
-        double c_ms = 0, h_ms = 0;
+        double bb_cur = ema_bb_ms, c_ms = 0, h_ms = 0;
+        int slots_run = 0;
         int n_draft = 0;
         double surv = 1.0, exp_acc = 0.0;
         for (int s = 1; s <= max_drafts; ++s) {
             if (s > 1) {
                 load_tok_emb_dev(cand[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
             }
-            const auto tc0 = Clock::now();
+            CK(cudaEventRecord(ev_df_sl0, st));
             const float* dh = m->is_mla
                 ? df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
                                      m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
                                      snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8, mla_krope_q8)
                 : df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
                                  snap_top_blocks[2], snap_n_sel[2], pos, ctx);
-            if (do_profile) CK(cudaStreamSynchronize(st));
-            const auto tc1 = Clock::now();
+            CK(cudaEventRecord(ev_df_sl1, st));
             k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
             const bool use_dh = (m->draft_head.d != nullptr);
             const Mat& dhead = use_dh ? m->draft_head : m->lm_head;
@@ -1750,18 +1814,28 @@ public:
                 k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
                 k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
                 k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
+                CK(cudaEventRecord(ev_df_hd1, st));
                 CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
                 CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
             } else {
                 k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
                 k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
+                CK(cudaEventRecord(ev_df_hd1, st));
                 CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
             }
             CK(cudaStreamSynchronize(st));
+            float sl_f = 0.0f, hd_f = 0.0f;
+            CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+            CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+            c_ms += (double) sl_f;
+            h_ms += (double) hd_f;
+            ++slots_run;
+            if (s == 1) {
+                float bb_f = 0.0f;
+                CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                bb_cur = (double) bb_f;
+            }
             if (use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
-            const auto tc2 = Clock::now();
-            c_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
-            h_ms += std::chrono::duration<double, std::milli>(tc2 - tc1).count();
             const float eff_thresh = (s == 1) ? std::min(draft_thresh, 0.25f) : draft_thresh;
             if (draft_thresh > 0.0f && d_p < eff_thresh) {
                 break;
@@ -1805,16 +1879,15 @@ public:
         if (do_profile) CK(cudaStreamSynchronize(st));
         const auto tm1 = Clock::now();
 
-        prof_bb_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+        prof_bb_ms += bb_cur;
         prof_corr_ms += c_ms;
         prof_head_ms += h_ms;
         prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
-        const double bb_cur = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
         const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         ema_bb_ms = 0.8 * ema_bb_ms + 0.2 * bb_cur;
         if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
-        if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) n_draft);
+        if (slots_run > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) slots_run);
         ++prof_rounds;
         return next_anchor;
     }
@@ -1832,8 +1905,10 @@ public:
 
         for (int s = 1; s <= max_drafts; ++s) {
             const auto td0 = Clock::now();
+            wait_embd_dma();
             m->dequant_embd(cand[s - 1], h_embd_pin);
             CK(cudaMemcpyAsync(d_mtp_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+            mark_embd_dma();
             const int32_t mtp_p = (int32_t) (pos - 1 + (s - 1));
             CK(cudaMemcpyAsync(d_pos, &mtp_p, sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
@@ -1950,6 +2025,37 @@ public:
         if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((d_ms + h_ms) / (double) n_draft);
         ++prof_rounds;
         return next_anchor;
+    }
+};
+
+struct SpecBackoff {
+    double plain_ms_tok = 0.0;
+    bool plain_calibrated = false;
+    int bad_streak = 0;
+    int backoff_steps = 8;
+    int plain_rem = 0;
+    int plain_fallback_toks = 0;
+
+    void record_plain(double pms) {
+        plain_ms_tok = plain_calibrated ? (0.85 * plain_ms_tok + 0.15 * pms) : pms;
+        plain_calibrated = true;
+        ++plain_fallback_toks;
+        --plain_rem;
+    }
+
+    void record_spec(double round_ms, int n_emitted, double est_ver_ms) {
+        const double ref = plain_calibrated ? plain_ms_tok : std::max(25.0, est_ver_ms * 0.78);
+        const double spec_ms_tok = round_ms / (double) std::max(1, n_emitted);
+        if (spec_ms_tok > ref * 1.03) {
+            if (++bad_streak >= 3) {
+                plain_rem = backoff_steps;
+                backoff_steps = std::min(backoff_steps * 2, 256);
+                bad_streak = 0;
+            }
+        } else {
+            bad_streak = 0;
+            backoff_steps = 8;
+        }
     }
 };
 
@@ -2264,6 +2370,7 @@ int run(int argc, char** argv) {
 
             if (limit > 0 && emit_tok(next_tok)) {
                 std::vector<int32_t> tmp_gen;
+                SpecBackoff bo;
                 if (do_sample) {
                     while (emitted < limit) {
                         live_tokens.push_back(next_tok);
@@ -2273,10 +2380,27 @@ int run(int argc, char** argv) {
                     }
                 } else if (use_mtp && model.mtp.loaded) {
                     while (emitted < limit) {
+                        if (eng.adaptive_spec && bo.plain_rem > 0) {
+                            const auto tp0 = Clock::now();
+                            const int32_t prev_tok = next_tok;
+                            const int prev_pos = eng.pos;
+                            CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4,
+                                               cudaMemcpyDeviceToDevice, eng.st));
+                            live_tokens.push_back(next_tok);
+                            next_tok = eng.decode_one(next_tok);
+                            eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                            const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                            bo.record_plain(pms);
+                            if (!emit_tok(next_tok)) break;
+                            continue;
+                        }
+                        const auto tr0 = Clock::now();
                         const int32_t anchor = next_tok;
                         tmp_gen.clear();
                         int n_acc = 0;
                         next_tok = eng.mtp_round(anchor, tmp_gen, n_acc);
+                        const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
                             live_tokens.push_back(tmp_gen[k]);
@@ -2289,10 +2413,22 @@ int run(int argc, char** argv) {
                     }
                 } else if (dfly2.loaded) {
                     while (emitted < limit) {
+                        if (eng.adaptive_spec && bo.plain_rem > 0) {
+                            const auto tp0 = Clock::now();
+                            live_tokens.push_back(next_tok);
+                            next_tok = eng.decode_one(next_tok);
+                            const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                            bo.record_plain(pms);
+                            if (!emit_tok(next_tok)) break;
+                            continue;
+                        }
+                        const auto tr0 = Clock::now();
                         const int32_t anchor = next_tok;
                         tmp_gen.clear();
                         int n_acc = 0;
                         next_tok = eng.dfly2_round(dfly2, anchor, tmp_gen, n_acc);
+                        const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
                             live_tokens.push_back(tmp_gen[k]);
@@ -2342,13 +2478,9 @@ int run(int argc, char** argv) {
     if (use_mtp && model.mtp.loaded) {
         int rounds = 0;
         int total_accept = 0;
-        int plain_fallback_toks = 0;
-        double plain_ms_tok = 26.8;
-        int bad_streak = 0;
-        int backoff_steps = 8;
-        int plain_rem = 0;
+        SpecBackoff bo;
         while ((int) gen.size() < n_gen) {
-            if (adaptive_spec && plain_rem > 0) {
+            if (eng.adaptive_spec && bo.plain_rem > 0) {
                 const auto tp0 = Clock::now();
                 const int32_t prev_tok = next_tok;
                 const int prev_pos = eng.pos;
@@ -2356,10 +2488,8 @@ int run(int argc, char** argv) {
                 next_tok = eng.decode_one(next_tok);
                 eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
                 const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-                plain_ms_tok = 0.85 * plain_ms_tok + 0.15 * pms;
+                bo.record_plain(pms);
                 gen.push_back(next_tok);
-                ++plain_fallback_toks;
-                --plain_rem;
                 continue;
             }
             const auto tr0 = Clock::now();
@@ -2368,23 +2498,11 @@ int run(int argc, char** argv) {
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
             ++rounds;
             total_accept += n_acc;
-            if (adaptive_spec) {
-                const double spec_ms_tok = rms / (double) (1 + n_acc);
-                if (spec_ms_tok > plain_ms_tok * 1.03) {
-                    if (++bad_streak >= 3) {
-                        plain_rem = backoff_steps;
-                        backoff_steps = std::min(backoff_steps * 2, 256);
-                        bad_streak = 0;
-                    }
-                } else {
-                    bad_streak = 0;
-                    backoff_steps = 8;
-                }
-            }
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
         }
-        if (plain_fallback_toks > 0) {
+        if (bo.plain_fallback_toks > 0) {
             std::fprintf(stderr, "strata-qsa27b: MTP adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
-                         plain_fallback_toks, plain_ms_tok);
+                         bo.plain_fallback_toks, bo.plain_ms_tok);
         }
         if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
         const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
@@ -2402,21 +2520,14 @@ int run(int argc, char** argv) {
     } else if (dfly2.loaded) {
         int rounds = 0;
         int total_accept = 0;
-        int plain_fallback_toks = 0;
-        // Strata hy4_spec.hip.h-style outer exponential back-off against plain decode
-        double plain_ms_tok = 26.8;
-        int bad_streak = 0;
-        int backoff_steps = 8;
-        int plain_rem = 0;
+        SpecBackoff bo;
         while ((int) gen.size() < n_gen) {
-            if (adaptive_spec && plain_rem > 0) {
+            if (eng.adaptive_spec && bo.plain_rem > 0) {
                 const auto tp0 = Clock::now();
                 next_tok = eng.decode_one(next_tok);
                 const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-                plain_ms_tok = 0.85 * plain_ms_tok + 0.15 * pms;
+                bo.record_plain(pms);
                 gen.push_back(next_tok);
-                ++plain_fallback_toks;
-                --plain_rem;
                 continue;
             }
             const auto tr0 = Clock::now();
@@ -2425,23 +2536,11 @@ int run(int argc, char** argv) {
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
             ++rounds;
             total_accept += n_acc;
-            if (adaptive_spec) {
-                const double spec_ms_tok = rms / (double) (1 + n_acc);
-                if (spec_ms_tok > plain_ms_tok * 1.03) {
-                    if (++bad_streak >= 3) {
-                        plain_rem = backoff_steps;
-                        backoff_steps = std::min(backoff_steps * 2, 256);
-                        bad_streak = 0;
-                    }
-                } else {
-                    bad_streak = 0;
-                    backoff_steps = 8;
-                }
-            }
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
         }
-        if (plain_fallback_toks > 0) {
+        if (bo.plain_fallback_toks > 0) {
             std::fprintf(stderr, "strata-qsa27b: adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
-                         plain_fallback_toks, plain_ms_tok);
+                         bo.plain_fallback_toks, bo.plain_ms_tok);
         }
         if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
         const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
