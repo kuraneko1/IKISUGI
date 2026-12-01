@@ -7,7 +7,10 @@
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/coupled_draft.hpp"
+#include "strata/core/spec_prob.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cublas_v2.h>
@@ -133,6 +136,8 @@ struct Model {
     Mat draft_head;
     std::vector<int32_t> draft_d2t;
     std::vector<int32_t> draft_t2d;      // [vocab_size] -> shortlist idx or -1
+    int32_t* d_draft_d2t = nullptr;      // [draft_vocab] on GPU
+    int32_t* d_draft_t2d = nullptr;      // [vocab_size] on GPU
     const uint8_t* draft_embd_q8 = nullptr; // [draft_vocab, n_embd/32 * 34] on GPU
 
     struct MtpLayer {
@@ -485,6 +490,20 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
             m.draft_embd_q8 = d_emb;
             vram_bytes += emb_q8_host.size();
 
+            int32_t* dd2t = nullptr;
+            int32_t* dt2d = nullptr;
+            const size_t d2t_bytes = (size_t) actual_v * sizeof(int32_t);
+            const size_t t2d_bytes = (size_t) m.vocab_size * sizeof(int32_t);
+            CK(cudaMalloc(&dd2t, d2t_bytes));
+            CK(cudaMalloc(&dt2d, t2d_bytes));
+            CK(cudaMemcpy(dd2t, m.draft_d2t.data(), d2t_bytes, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dt2d, m.draft_t2d.data(), t2d_bytes, cudaMemcpyHostToDevice));
+            m.device_allocs.push_back(dd2t);
+            m.device_allocs.push_back(dt2d);
+            m.d_draft_d2t = dd2t;
+            m.d_draft_t2d = dt2d;
+            vram_bytes += d2t_bytes + t2d_bytes;
+
             const double dms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
             std::fprintf(stderr, "strata-qsa27b: built Q4_0 draft_head (%.1f MiB) + Q8_0 gpu_embd (%.1f MiB) for %d/%d vocab in %.0f ms\n",
                          (double) q4_host.size() / (1 << 20), (double) emb_q8_host.size() / (1 << 20),
@@ -638,8 +657,11 @@ public:
     double ema_bb_ms = kInitBbMs;
     double ema_slot_ms = kInitSlotMs;
     double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5};
+    double sample_alpha_num = 3.0;
+    double sample_alpha_den = 5.0;
     static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
+    static constexpr int kSpecHistCap = strata::core::kCoupledHistCap;
 
     const Model* m = nullptr;
     int ctx = 32768;
@@ -725,6 +747,14 @@ public:
     float* d_am_pmax = nullptr;
     int32_t* d_am_pidx = nullptr;
     float* d_am_max = nullptr;
+    K::SamplerParams* d_spec_params = nullptr;
+    int32_t* d_spec_ring = nullptr;
+    int32_t* d_spec_step_rec = nullptr;
+    int32_t* d_spec_qrows = nullptr;
+    int32_t* d_spec_dtok = nullptr;
+    int32_t* d_spec_hist = nullptr;
+    void* d_spec_scratch = nullptr;
+    std::vector<int32_t> h_spec_hist_buf;
     __half* x16 = nullptr;
     void* q8 = nullptr;
     void* q8_il = nullptr;
@@ -923,6 +953,16 @@ public:
         d_am_pidx = (int32_t*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(int32_t));
         d_am_max = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
 
+        d_spec_params = (K::SamplerParams*) dalloc(sizeof(K::SamplerParams));
+        d_spec_ring = (int32_t*) dalloc((size_t) (kSpecHistCap + kMaxVerify) * sizeof(int32_t));
+        d_spec_step_rec = (int32_t*) dalloc(sizeof(int32_t));
+        d_spec_qrows = (int32_t*) dalloc((size_t) kMaxVerify * strata::core::kSpecQStride * sizeof(int32_t));
+        d_spec_dtok = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+        d_spec_hist = (int32_t*) dalloc((size_t) kMaxVerify * kSpecHistCap * sizeof(int32_t));
+        const size_t spec_scratch_bytes = K::coupled_draft_scratch_bytes(m->vocab_size);
+        if (spec_scratch_bytes > 0) d_spec_scratch = dalloc(spec_scratch_bytes);
+        h_spec_hist_buf.resize((size_t) kMaxVerify * kSpecHistCap, -1);
+
         const int max_in = std::max({N, FF, H * HD});
         x16 = (__half*) dalloc((size_t) T * max_in * 2);
         q8 = dalloc(K::native_q8_1_bytes(max_in, kMaxMmvqT));
@@ -1020,10 +1060,16 @@ public:
                      graph_hits_dec, graph_hits_ver, graph_misses);
     }
 
+    void reset_spec_alpha() {
+        sample_alpha_num = 3.0;
+        sample_alpha_den = 5.0;
+    }
+
     void reset_spec_stats() {
         ema_bb_ms = kInitBbMs;
         ema_slot_ms = kInitSlotMs;
         for (int i = 0; i <= kDfly2BlockLen; ++i) ema_ver_ms[i] = kInitVerMs[i];
+        reset_spec_alpha();
         prof_bb_ms = 0.0;
         prof_corr_ms = 0.0;
         prof_head_ms = 0.0;
@@ -1687,100 +1733,191 @@ public:
         float penalty_repeat = 1.0f;
         float penalty_freq = 0.0f;
         float penalty_present = 0.0f;
+        int penalty_last_n = 0;
+        int pen_from = -1;
         uint64_t seed = 0;
         bool has_seed = false;
-        bool active() const {
-            return temperature > 0.0f || penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f;
+        bool is_sampled() const { return temperature > 0.0f; }
+        bool has_penalties() const {
+            return penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f;
         }
+        bool active() const { return is_sampled() || has_penalties(); }
     };
 
-    int32_t sample_logits_host(const SampleParams& sp, const std::vector<int32_t>& recent_toks,
-                               std::vector<float>& h_logits, std::mt19937_64& rng) {
-        const int V = m->vocab_size;
-        h_logits.resize((size_t) V);
-        CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+    K::SamplerParams to_kernel_sampler(const SampleParams& sp, uint64_t seed, uint64_t counter) const {
+        K::SamplerParams ksp;
+        ksp.top_k = (sp.top_k > 0) ? std::min(sp.top_k, 64) : 64;
+        ksp.top_p = sp.top_p;
+        ksp.min_p = sp.min_p;
+        ksp.temperature = sp.temperature;
+        ksp.min_keep = 1;
+        ksp.penalty_last_n = sp.has_penalties()
+            ? (sp.penalty_last_n > 0 ? std::min(sp.penalty_last_n, kSpecHistCap) : 64)
+            : 0;
+        ksp.penalty_repeat = sp.penalty_repeat;
+        ksp.penalty_freq = sp.penalty_freq;
+        ksp.penalty_present = sp.penalty_present;
+        ksp.seed = seed;
+        ksp.counter = counter;
+        ksp.greedy = !sp.is_sampled();
+        return ksp;
+    }
+
+    int32_t sample_logits_gpu(const SampleParams& sp, uint64_t seed, uint64_t counter,
+                              const int32_t* pen_tail, int64_t pen_tail_n,
+                              int32_t cur_tok, bool has_cur_tok) {
+        const K::SamplerParams ksp = to_kernel_sampler(sp, seed, counter);
+        const int h = ksp.penalty_last_n;
+        if (h > 0) {
+            if (has_cur_tok) {
+                K::penalty_rows(pen_tail, pen_tail_n, &cur_tok, 1, h, h_spec_hist_buf.data());
+            } else {
+                const int64_t avail = std::max<int64_t>(0, pen_tail_n);
+                const int take = (int) std::min<int64_t>(h, avail);
+                std::fill(h_spec_hist_buf.data(), h_spec_hist_buf.data() + (h - take), -1);
+                if (take > 0 && pen_tail != nullptr) {
+                    std::memcpy(h_spec_hist_buf.data() + (h - take), pen_tail + (avail - take),
+                                (size_t) take * sizeof(int32_t));
+                }
+            }
+            CK(cudaMemcpyAsync(d_spec_hist, h_spec_hist_buf.data(), (size_t) h * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st));
+        }
+        K::sample_tokens(logits, 1, m->vocab_size, h > 0 ? d_spec_hist : nullptr, h, ksp, d_pick, st);
+        int32_t pick = 0;
+        CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
+        return pick;
+    }
 
-        if (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f) {
-            std::unordered_map<int32_t, int> counts;
-            const int start = std::max(0, (int) recent_toks.size() - 256);
-            for (int i = start; i < (int) recent_toks.size(); ++i) counts[recent_toks[i]]++;
-            for (const auto& kv : counts) {
-                if (kv.first < 0 || kv.first >= V) continue;
-                float& lg = h_logits[(size_t) kv.first];
-                if (sp.penalty_repeat != 1.0f) {
-                    lg = (lg > 0.0f) ? (lg / sp.penalty_repeat) : (lg * sp.penalty_repeat);
+    int32_t decode_one_sampled(int32_t tok, const SampleParams& sp, uint64_t seed,
+                               const int32_t* pen_tail, int64_t pen_tail_n) {
+        const uint64_t ctr = (uint64_t) pos;
+        forward_tokens(&tok, 1, true, false);
+        return sample_logits_gpu(sp, seed, ctr, pen_tail, pen_tail_n, tok, true);
+    }
+
+    void prepare_spec_sampling(const SampleParams& sp, uint64_t seed, int pos0, int32_t anchor_tok,
+                               const int32_t* pen_tail, int64_t pen_tail_n) {
+        const K::SamplerParams ksp = to_kernel_sampler(sp, seed, (uint64_t) pos0);
+        CK(cudaMemcpyAsync(d_spec_params, &ksp, sizeof(ksp), cudaMemcpyHostToDevice, st));
+        if (ksp.penalty_last_n > 0) {
+            const int h = ksp.penalty_last_n;
+            strata::core::coupled_hist_base(pen_tail, pen_tail_n, anchor_tok, h, h_spec_hist_buf.data());
+            CK(cudaMemcpyAsync(d_spec_ring + (kSpecHistCap - h), h_spec_hist_buf.data(),
+                               (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        }
+    }
+
+    void draft_slot_pick(int dv, bool use_dh, bool do_sp, bool sampled, int pos0, int j,
+                         int32_t* out_tok, float* out_p) {
+        if (!do_sp) {
+            if (draft_thresh > 0.0f) {
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
+                k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
+                k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
+                CK(cudaEventRecord(ev_df_hd1, st));
+                CK(cudaMemcpyAsync(out_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(out_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+            } else {
+                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
+                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
+                CK(cudaEventRecord(ev_df_hd1, st));
+                CK(cudaMemcpyAsync(out_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            }
+            return;
+        }
+        const int32_t step_cell = (int32_t) (pos0 + j - 1);
+        CK(cudaMemcpyAsync(d_spec_step_rec, &step_cell, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        const int32_t* sub_to_id = use_dh ? m->d_draft_d2t : nullptr;
+        const int32_t* id_to_sub = use_dh ? m->d_draft_t2d : nullptr;
+        if (sampled) {
+            // gate_pick=0 writes q_max (independent of the realized draw) so target rejection sampling stays exact.
+            K::spec_draft_sample(logits, dv, sub_to_id, id_to_sub, m->vocab_size,
+                                 d_spec_params, d_spec_ring, kSpecHistCap, j, d_spec_step_rec,
+                                 d_spec_scratch, d_pick, d_prob, d_spec_qrows,
+                                 0, strata::core::spec_draft_temp_scale(), st);
+        } else {
+            K::coupled_draft_sample(logits, dv, sub_to_id, id_to_sub, m->vocab_size,
+                                    d_spec_params, d_spec_ring, kSpecHistCap, j, d_spec_step_rec,
+                                    d_spec_scratch, d_pick, d_prob, st);
+        }
+        CK(cudaEventRecord(ev_df_hd1, st));
+        CK(cudaMemcpyAsync(out_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(out_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+
+    bool should_stop_after_draft_slot(int s, double d_p, double& surv, double& exp_acc,
+                                      bool do_bb, bool sampled) const {
+        if (sampled) {
+            // Do not hard-break on s==1 so sampled rounds always propose >=1 token; gate s>1 using max(q_max, emp_alpha).
+            const double emp_alpha = std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92);
+            const double p_slot = std::max(d_p, emp_alpha);
+            if (adaptive_spec) {
+                const double surv_next = surv * p_slot;
+                const double E_cur = 1.0 + exp_acc;
+                const double E_nxt = 1.0 + exp_acc + surv_next;
+                const double bb = do_bb ? ema_bb_ms : 0.0;
+                const double cost_cur = bb + (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
+                const double cost_nxt = bb + (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+                if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) return true;
+                surv = surv_next;
+                exp_acc += surv_next;
+            }
+            return false;
+        }
+        const float eff_thresh = (s == 1 && do_bb) ? std::min(draft_thresh, 0.25f) : draft_thresh;
+        if (draft_thresh > 0.0f && d_p < (double) eff_thresh) return true;
+        if (adaptive_spec) {
+            const double surv_next = surv * d_p;
+            const double E_cur = 1.0 + exp_acc;
+            const double E_nxt = 1.0 + exp_acc + surv_next;
+            const double bb = do_bb ? ema_bb_ms : 0.0;
+            const double cost_cur = bb + (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
+            const double cost_nxt = bb + (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+            if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) return true;
+            surv = surv_next;
+            exp_acc += surv_next;
+        }
+        return false;
+    }
+
+    void verify_sample_picks(const int32_t* cand, int T_ver, int n_draft, int pos0,
+                             bool do_sp, bool sampled, const SampleParams* sp, uint64_t seed,
+                             const int32_t* pen_tail, int64_t pen_tail_n, int32_t* target_picks) {
+        if (do_sp) {
+            const K::SamplerParams ksp_ver = to_kernel_sampler(*sp, seed, (uint64_t) pos0);
+            const int h = ksp_ver.penalty_last_n;
+            if (h > 0) {
+                K::penalty_rows(pen_tail, pen_tail_n, cand, T_ver, h, h_spec_hist_buf.data());
+                CK(cudaMemcpyAsync(d_spec_hist, h_spec_hist_buf.data(), (size_t) T_ver * h * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st));
+            }
+            if (sampled && n_draft > 0) {
+                CK(cudaMemcpyAsync(d_spec_dtok, cand + 1, (size_t) n_draft * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st));
+                const bool ok_spec = K::sample_tokens_spec(
+                    logits, T_ver, m->vocab_size, h > 0 ? d_spec_hist : nullptr, h,
+                    ksp_ver, d_spec_dtok, d_spec_qrows, n_draft, d_pick, st);
+                if (!ok_spec) {
+                    K::sample_tokens(logits, T_ver, m->vocab_size, h > 0 ? d_spec_hist : nullptr, h,
+                                     ksp_ver, d_pick, st);
                 }
-                lg -= sp.penalty_freq * (float) kv.second;
-                if (kv.second > 0) lg -= sp.penalty_present;
+            } else {
+                K::sample_tokens(logits, T_ver, m->vocab_size, h > 0 ? d_spec_hist : nullptr, h,
+                                 ksp_ver, d_pick, st);
             }
         }
+        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
 
-        if (sp.temperature <= 0.0f) {
-            int best = 0;
-            float bv = h_logits[0];
-            for (int i = 1; i < V; ++i) {
-                if (h_logits[i] > bv) { bv = h_logits[i]; best = i; }
-            }
-            return best;
-        }
-
-        const int K = (sp.top_k > 0 && sp.top_k <= 64) ? sp.top_k : 64;
-        std::vector<std::pair<float, int32_t>> top;
-        top.reserve((size_t) K + 1);
-        float min_in_top = -1e30f;
-        for (int i = 0; i < V; ++i) {
-            const float v = h_logits[i];
-            if ((int) top.size() < K) {
-                top.push_back({v, i});
-                if ((int) top.size() == K) {
-                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                    min_in_top = top.back().first;
-                }
-            } else if (v > min_in_top) {
-                top.back() = {v, i};
-                for (int j = K - 1; j > 0 && top[j].first > top[j - 1].first; --j) std::swap(top[j], top[j - 1]);
-                min_in_top = top.back().first;
-            }
-        }
-        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-        const float inv_t = 1.0f / sp.temperature;
-        const float max_l = top[0].first;
-        float sum_p = 0.0f;
-        std::vector<float> probs(top.size());
-        for (size_t i = 0; i < top.size(); ++i) {
-            probs[i] = std::exp((top[i].first - max_l) * inv_t);
-            sum_p += probs[i];
-        }
-        for (float& p : probs) p /= std::max(1e-12f, sum_p);
-
-        size_t keep = probs.size();
-        if (sp.min_p > 0.0f) {
-            const float thresh = probs[0] * sp.min_p;
-            keep = 1;
-            while (keep < probs.size() && probs[keep] >= thresh) ++keep;
-        }
-        if (sp.top_p < 1.0f) {
-            float cum = 0.0f;
-            size_t pk = 0;
-            while (pk < keep) {
-                cum += probs[pk];
-                ++pk;
-                if (cum >= sp.top_p) break;
-            }
-            keep = std::max<size_t>(1, pk);
-        }
-        float renorm = 0.0f;
-        for (size_t i = 0; i < keep; ++i) renorm += probs[i];
-        std::uniform_real_distribution<float> dist(0.0f, renorm);
-        float u = dist(rng);
-        float acc = 0.0f;
-        for (size_t i = 0; i < keep; ++i) {
-            acc += probs[i];
-            if (u <= acc) return top[i].second;
-        }
-        return top[keep - 1].second;
+    void update_spec_alpha(bool sampled, int n_draft, int n_acc) {
+        if (!sampled || n_draft <= 0) return;
+        const int trials = std::min(n_draft, n_acc + 1);
+        sample_alpha_num = 0.85 * sample_alpha_num + (double) n_acc;
+        sample_alpha_den = 0.85 * sample_alpha_den + (double) trials;
     }
 
     int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
@@ -1817,8 +1954,21 @@ public:
     int total_drafted = 0;
 
     int32_t dfly2_round(DFly2Runtime& df, int32_t anchor_tok, std::vector<int32_t>& out_tokens,
-                        int& n_accept_out) {
+                        int& n_accept_out, int* n_draft_out = nullptr,
+                        const SampleParams* sp = nullptr, uint64_t seed = 0,
+                        const int32_t* pen_tail = nullptr, int64_t pen_tail_n = 0,
+                        int max_drafts_cap = -1) {
         const int N = m->n_embd;
+        const bool do_sp = (sp != nullptr && sp->active());
+        const bool sampled = (do_sp && sp->is_sampled());
+        const int pos0 = pos;
+        const int eff_max_drafts = std::clamp(
+            (max_drafts_cap >= 0) ? std::min(max_drafts, max_drafts_cap) : max_drafts, 0, kDfly2Gamma);
+
+        if (do_sp && eff_max_drafts > 0) {
+            prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
+        }
+
         // 1. Upload anchor embedding (GPU gather when in shortlist)
         load_tok_emb_dev(anchor_tok, d_tok_emb, h_embd_pin);
 
@@ -1845,7 +1995,7 @@ public:
         int slots_run = 0;
         int n_draft = 0;
         double surv = 1.0, exp_acc = 0.0;
-        for (int s = 1; s <= max_drafts; ++s) {
+        for (int s = 1; s <= eff_max_drafts; ++s) {
             if (s > 1) {
                 load_tok_emb_dev(cand[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
             }
@@ -1864,20 +2014,7 @@ public:
             mm(dhead, h, logits, 1);
             int32_t d_tok = 0;
             float d_p = 1.0f;
-            if (draft_thresh > 0.0f) {
-                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
-                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
-                k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
-                k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
-                CK(cudaEventRecord(ev_df_hd1, st));
-                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-                CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
-            } else {
-                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
-                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
-                CK(cudaEventRecord(ev_df_hd1, st));
-                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-            }
+            draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p);
             CK(cudaStreamSynchronize(st));
             float sl_f = 0.0f, hd_f = 0.0f;
             CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
@@ -1890,22 +2027,9 @@ public:
                 CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
                 bb_cur = (double) bb_f;
             }
-            if (use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
-            const float eff_thresh = (s == 1) ? std::min(draft_thresh, 0.25f) : draft_thresh;
-            if (draft_thresh > 0.0f && d_p < eff_thresh) {
+            if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+            if (should_stop_after_draft_slot(s, (double) d_p, surv, exp_acc, true, sampled)) {
                 break;
-            }
-            if (adaptive_spec) {
-                const double surv_next = surv * (double) d_p;
-                const double E_cur = 1.0 + exp_acc;
-                const double E_nxt = 1.0 + exp_acc + surv_next;
-                const double cost_cur = ema_bb_ms + (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
-                const double cost_nxt = ema_bb_ms + (double) s * ema_slot_ms + ema_ver_ms[s + 1];
-                if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
-                    break;
-                }
-                surv = surv_next;
-                exp_acc += surv_next;
             }
             cand[s] = d_tok;
             n_draft = s;
@@ -1916,8 +2040,7 @@ public:
         const auto tv0 = Clock::now();
         forward_tokens(cand, T_ver, true, true);
         int32_t target_picks[kDfly2BlockLen];
-        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
+        verify_sample_picks(cand, T_ver, n_draft, pos0, do_sp, sampled, sp, seed, pen_tail, pen_tail_n, target_picks);
         const auto tv1 = Clock::now();
 
         int n_acc = 0;
@@ -1928,6 +2051,8 @@ public:
         const int32_t next_anchor = target_picks[n_acc];
         out_tokens.push_back(next_anchor);
         n_accept_out = n_acc;
+        if (n_draft_out) *n_draft_out = n_draft;
+        update_spec_alpha(sampled, n_draft, n_acc);
 
         const auto tm0 = Clock::now();
         commit_verify(n_acc + 1);
@@ -1948,9 +2073,21 @@ public:
     }
 
     // Run 1 native Qwen3.8 MTP speculative round (draft 1..max_drafts via chained blk.64 + batched target verify + commit).
-    int32_t mtp_round(int32_t anchor_tok, std::vector<int32_t>& out_tokens, int& n_accept_out) {
+    int32_t mtp_round(int32_t anchor_tok, std::vector<int32_t>& out_tokens, int& n_accept_out,
+                      int* n_draft_out = nullptr, const SampleParams* sp = nullptr, uint64_t seed = 0,
+                      const int32_t* pen_tail = nullptr, int64_t pen_tail_n = 0,
+                      int max_drafts_cap = -1) {
         const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const auto& M = m->mtp;
+        const bool do_sp = (sp != nullptr && sp->active());
+        const bool sampled = (do_sp && sp->is_sampled());
+        const int pos0 = pos;
+        const int eff_max_drafts = std::clamp(
+            (max_drafts_cap >= 0) ? std::min(max_drafts, max_drafts_cap) : max_drafts, 0, kDfly2Gamma);
+
+        if (do_sp && eff_max_drafts > 0) {
+            prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
+        }
 
         int32_t cand[kDfly2BlockLen];
         cand[0] = anchor_tok;
@@ -1958,7 +2095,7 @@ public:
         int n_draft = 0;
         double surv = 1.0, exp_acc = 0.0;
 
-        for (int s = 1; s <= max_drafts; ++s) {
+        for (int s = 1; s <= eff_max_drafts; ++s) {
             const auto td0 = Clock::now();
             wait_embd_dma();
             m->dequant_embd(cand[s - 1], h_embd_pin);
@@ -2004,38 +2141,15 @@ public:
             mm(dhead, h, logits, 1);
             int32_t d_tok = 0;
             float d_p = 1.0f;
-            if (draft_thresh > 0.0f) {
-                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
-                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
-                k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
-                k_softmax_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_prob);
-                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-                CK(cudaMemcpyAsync(&d_p, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
-            } else {
-                k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
-                k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
-                CK(cudaMemcpyAsync(&d_tok, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-            }
+            draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p);
             CK(cudaStreamSynchronize(st));
-            if (use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+            if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
             const auto td2 = Clock::now();
             d_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
             h_ms += std::chrono::duration<double, std::milli>(td2 - td1).count();
 
-            if (draft_thresh > 0.0f && d_p < draft_thresh) {
+            if (should_stop_after_draft_slot(s, (double) d_p, surv, exp_acc, false, sampled)) {
                 break;
-            }
-            if (adaptive_spec) {
-                const double surv_next = surv * (double) d_p;
-                const double E_cur = 1.0 + exp_acc;
-                const double E_nxt = 1.0 + exp_acc + surv_next;
-                const double cost_cur = (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
-                const double cost_nxt = (double) s * ema_slot_ms + ema_ver_ms[s + 1];
-                if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
-                    break;
-                }
-                surv = surv_next;
-                exp_acc += surv_next;
             }
             cand[s] = d_tok;
             n_draft = s;
@@ -2047,8 +2161,7 @@ public:
         const auto tv0 = Clock::now();
         forward_tokens(cand, T_ver, true, true);
         int32_t target_picks[kDfly2BlockLen];
-        CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
+        verify_sample_picks(cand, T_ver, n_draft, pos0, do_sp, sampled, sp, seed, pen_tail, pen_tail_n, target_picks);
         const auto tv1 = Clock::now();
 
         int n_acc = 0;
@@ -2059,6 +2172,8 @@ public:
         const int32_t next_anchor = target_picks[n_acc];
         out_tokens.push_back(next_anchor);
         n_accept_out = n_acc;
+        if (n_draft_out) *n_draft_out = n_draft;
+        update_spec_alpha(sampled, n_draft, n_acc);
 
         const auto tm0 = Clock::now();
         if (n_acc >= 1) {
@@ -2166,6 +2281,7 @@ int run(int argc, char** argv) {
     std::string draft_vocab_file;
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
+    Engine::SampleParams cli_sp;
 
     bool serve_mode = false;
     for (int i = 1; i < argc; ++i) {
@@ -2202,6 +2318,15 @@ int run(int argc, char** argv) {
         else if (a == "--fast-multi") fast_multi = true;
         else if (a == "--max-drafts") max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma);
         else if (a == "--draft-thresh") draft_thresh = std::stof(need());
+        else if (a == "--temperature" || a == "--temp") cli_sp.temperature = std::stof(need());
+        else if (a == "--top-p") cli_sp.top_p = std::stof(need());
+        else if (a == "--top-k") cli_sp.top_k = std::stoi(need());
+        else if (a == "--min-p") cli_sp.min_p = std::stof(need());
+        else if (a == "--penalty-repeat" || a == "--repeat-penalty") cli_sp.penalty_repeat = std::stof(need());
+        else if (a == "--penalty-freq") cli_sp.penalty_freq = std::stof(need());
+        else if (a == "--penalty-present") cli_sp.penalty_present = std::stof(need());
+        else if (a == "--penalty-last-n") cli_sp.penalty_last_n = std::stoi(need());
+        else if (a == "--seed") { cli_sp.seed = std::stoull(need()); cli_sp.has_seed = true; }
         else if (a == "--dump-logits") dump_logits = need();
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: strata-qsa27b -m <model.gguf> [--dfly2 <best.safetensors>] [--tokens 1,2,3] [-n 32] [--ctx 32768]\n");
@@ -2340,6 +2465,8 @@ int run(int argc, char** argv) {
                     else if (k == "penalty_repeat" || k == "repeat_penalty") sp.penalty_repeat = std::stof(v);
                     else if (k == "penalty_freq") sp.penalty_freq = std::stof(v);
                     else if (k == "penalty_present") sp.penalty_present = std::stof(v);
+                    else if (k == "penalty_last_n") sp.penalty_last_n = std::stoi(v);
+                    else if (k == "pen_from") sp.pen_from = std::stoi(v);
                     else if (k == "seed") { sp.seed = std::stoull(v); sp.has_seed = true; }
                     continue;
                 }
@@ -2349,8 +2476,9 @@ int run(int argc, char** argv) {
                     if (!item.empty()) sprompt.push_back(std::atoi(item.c_str()));
                 }
             }
-            std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
-            std::vector<float> h_logits;
+            std::random_device rd;
+            uint64_t req_seed = sp.has_seed ? sp.seed : (((uint64_t) rd() << 32) ^ (uint64_t) rd());
+            if (req_seed == 0) req_seed = 0x9e3779b97f4a7c15ULL;
             const bool do_sample = sp.active();
             if (sprompt.empty()) {
                 std::printf("DONE 0 0 0 0 stop\n");
@@ -2388,6 +2516,7 @@ int run(int argc, char** argv) {
                 live_tokens.clear();
                 snaps.clear();
             }
+            eng.reset_spec_alpha();
             const int fresh = n_p - reuse;
             const auto t_pp0 = Clock::now();
             int split_pre = -1;
@@ -2413,12 +2542,21 @@ int run(int argc, char** argv) {
                 next_tok = eng.prefill_slice_and_sample(sprompt.data() + reuse, fresh, reuse, n_p, t_pp0);
                 live_tokens.insert(live_tokens.end(), sprompt.begin() + reuse, sprompt.end());
             }
-            if (do_sample) next_tok = eng.sample_logits_host(sp, live_tokens, h_logits, rng);
+            static const bool pen_prompt = K::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+            size_t pen_base = K::penalty_window_from(live_tokens.size() > 0 ? live_tokens.size() - 1 : 0, pen_prompt);
+            if (sp.pen_from >= 0 && !pen_prompt) pen_base = std::min<size_t>(pen_base, (size_t) sp.pen_from);
+            if (do_sample) {
+                next_tok = eng.sample_logits_gpu(sp, req_seed, (uint64_t) (eng.pos - 1),
+                                                 live_tokens.data() + pen_base,
+                                                 (int64_t) (live_tokens.size() - pen_base), 0, false);
+            }
             const double pp_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
             save_ckpt(live_tokens);
 
             const auto t_tg0 = Clock::now();
             int emitted = 0;
+            int req_draft_accepted = 0;
+            int req_draft_offered = 0;
             const char* finish = "length";
             auto emit_tok = [&](int32_t t) -> bool {
                 std::printf("T %d\n", (int) t);
@@ -2431,35 +2569,39 @@ int run(int argc, char** argv) {
             if (limit > 0 && emit_tok(next_tok)) {
                 std::vector<int32_t> tmp_gen;
                 SpecBackoff bo;
-                if (do_sample) {
+                const Engine::SampleParams* sp_ptr = do_sample ? &sp : nullptr;
+                auto run_plain_step = [&](int32_t tok) -> int32_t {
+                    const int32_t* ptail = live_tokens.data() + pen_base;
+                    const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
+                    return do_sample ? eng.decode_one_sampled(tok, sp, req_seed, ptail, pn) : eng.decode_one(tok);
+                };
+                if (use_mtp && model.mtp.loaded) {
                     while (emitted < limit) {
-                        live_tokens.push_back(next_tok);
-                        eng.forward_tokens(&next_tok, 1, true, false);
-                        next_tok = eng.sample_logits_host(sp, live_tokens, h_logits, rng);
-                        if (!emit_tok(next_tok)) break;
-                    }
-                } else if (use_mtp && model.mtp.loaded) {
-                    while (emitted < limit) {
-                        if (eng.adaptive_spec && bo.plain_rem > 0) {
+                        const int rem_draft = std::max(0, limit - emitted - 1);
+                        if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
                             const auto tp0 = Clock::now();
                             const int32_t prev_tok = next_tok;
                             const int prev_pos = eng.pos;
                             CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4,
                                                cudaMemcpyDeviceToDevice, eng.st));
-                            live_tokens.push_back(next_tok);
-                            next_tok = eng.decode_one(next_tok);
+                            next_tok = run_plain_step(prev_tok);
+                            live_tokens.push_back(prev_tok);
                             eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
                             const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-                            bo.record_plain(pms);
+                            if (rem_draft > 0) bo.record_plain(pms);
                             if (!emit_tok(next_tok)) break;
                             continue;
                         }
                         const auto tr0 = Clock::now();
                         const int32_t anchor = next_tok;
                         tmp_gen.clear();
-                        int n_acc = 0;
-                        next_tok = eng.mtp_round(anchor, tmp_gen, n_acc);
+                        int n_acc = 0, n_dr = 0;
+                        const int32_t* ptail = live_tokens.data() + pen_base;
+                        const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
+                        next_tok = eng.mtp_round(anchor, tmp_gen, n_acc, &n_dr, sp_ptr, req_seed, ptail, pn, rem_draft);
                         const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                        req_draft_accepted += n_acc;
+                        req_draft_offered += n_dr;
                         if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
@@ -2473,21 +2615,27 @@ int run(int argc, char** argv) {
                     }
                 } else if (dfly2.loaded) {
                     while (emitted < limit) {
-                        if (eng.adaptive_spec && bo.plain_rem > 0) {
+                        const int rem_draft = std::max(0, limit - emitted - 1);
+                        if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
                             const auto tp0 = Clock::now();
-                            live_tokens.push_back(next_tok);
-                            next_tok = eng.decode_one(next_tok);
+                            const int32_t prev_tok = next_tok;
+                            next_tok = run_plain_step(prev_tok);
+                            live_tokens.push_back(prev_tok);
                             const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-                            bo.record_plain(pms);
+                            if (rem_draft > 0) bo.record_plain(pms);
                             if (!emit_tok(next_tok)) break;
                             continue;
                         }
                         const auto tr0 = Clock::now();
                         const int32_t anchor = next_tok;
                         tmp_gen.clear();
-                        int n_acc = 0;
-                        next_tok = eng.dfly2_round(dfly2, anchor, tmp_gen, n_acc);
+                        int n_acc = 0, n_dr = 0;
+                        const int32_t* ptail = live_tokens.data() + pen_base;
+                        const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
+                        next_tok = eng.dfly2_round(dfly2, anchor, tmp_gen, n_acc, &n_dr, sp_ptr, req_seed, ptail, pn, rem_draft);
                         const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                        req_draft_accepted += n_acc;
+                        req_draft_offered += n_dr;
                         if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
@@ -2501,24 +2649,35 @@ int run(int argc, char** argv) {
                     }
                 } else {
                     while (emitted < limit) {
-                        live_tokens.push_back(next_tok);
-                        next_tok = eng.decode_one(next_tok);
+                        const int32_t prev_tok = next_tok;
+                        next_tok = run_plain_step(prev_tok);
+                        live_tokens.push_back(prev_tok);
                         if (!emit_tok(next_tok)) break;
                     }
                 }
             }
             save_ckpt(live_tokens);
             const double tg_ms = std::chrono::duration<double>(Clock::now() - t_tg0).count() * 1e3;
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d 0 0 0 0 0.0 %d\n",
-                        emitted, n_p, pp_ms, tg_ms, finish, reuse, fresh);
+            std::printf("DONE %d %d %.2f %.2f %s %d %d %d 0 0 0 0 0.0 %d\n",
+                        emitted, n_p, pp_ms, tg_ms, finish, req_draft_accepted, req_draft_offered, reuse, fresh);
             std::fflush(stdout);
         }
         eng.print_profile_detail();
         return 0;
     }
 
+    const bool cli_sample = cli_sp.active();
+    uint64_t cli_seed = cli_sp.has_seed ? cli_sp.seed : 0x9e3779b97f4a7c15ULL;
     const auto t0 = Clock::now();
     int32_t next_tok = eng.prefill_and_sample(prompt);
+    std::vector<int32_t> cli_hist = prompt;
+    static const bool cli_pen_prompt = K::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+    const size_t cli_pen_base = K::penalty_window_from(cli_hist.size() > 0 ? cli_hist.size() - 1 : 0, cli_pen_prompt);
+    if (cli_sample) {
+        next_tok = eng.sample_logits_gpu(cli_sp, cli_seed, (uint64_t) (eng.pos - 1),
+                                         cli_hist.data() + cli_pen_base,
+                                         (int64_t) (cli_hist.size() - cli_pen_base), 0, false);
+    }
     const double pp_ms = std::chrono::duration<double>(Clock::now() - t0).count() * 1e3;
 
     if (!dump_logits.empty()) {
@@ -2534,6 +2693,12 @@ int run(int argc, char** argv) {
     std::vector<int32_t> gen;
     gen.push_back(next_tok);
     const auto t1 = Clock::now();
+    const Engine::SampleParams* cli_sp_ptr = cli_sample ? &cli_sp : nullptr;
+    auto run_cli_plain = [&](int32_t tok) -> int32_t {
+        const int32_t* ptail = cli_hist.data() + cli_pen_base;
+        const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
+        return cli_sample ? eng.decode_one_sampled(tok, cli_sp, cli_seed, ptail, pn) : eng.decode_one(tok);
+    };
 
     if (use_mtp && model.mtp.loaded) {
         int rounds = 0;
@@ -2545,7 +2710,8 @@ int run(int argc, char** argv) {
                 const int32_t prev_tok = next_tok;
                 const int prev_pos = eng.pos;
                 CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4, cudaMemcpyDeviceToDevice, eng.st));
-                next_tok = eng.decode_one(next_tok);
+                next_tok = run_cli_plain(prev_tok);
+                cli_hist.push_back(prev_tok);
                 eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
                 const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
                 bo.record_plain(pms);
@@ -2553,9 +2719,17 @@ int run(int argc, char** argv) {
                 continue;
             }
             const auto tr0 = Clock::now();
+            const int32_t anchor = next_tok;
+            const size_t prev_sz = gen.size();
             int n_acc = 0;
-            next_tok = eng.mtp_round(next_tok, gen, n_acc);
+            const int32_t* ptail = cli_hist.data() + cli_pen_base;
+            const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
+            next_tok = eng.mtp_round(anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn);
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            cli_hist.push_back(anchor);
+            for (int k = 0; k < n_acc && (prev_sz + (size_t) k) < gen.size(); ++k) {
+                cli_hist.push_back(gen[prev_sz + (size_t) k]);
+            }
             ++rounds;
             total_accept += n_acc;
             if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
@@ -2584,16 +2758,26 @@ int run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             if (eng.adaptive_spec && bo.plain_rem > 0) {
                 const auto tp0 = Clock::now();
-                next_tok = eng.decode_one(next_tok);
+                const int32_t prev_tok = next_tok;
+                next_tok = run_cli_plain(prev_tok);
+                cli_hist.push_back(prev_tok);
                 const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
                 bo.record_plain(pms);
                 gen.push_back(next_tok);
                 continue;
             }
             const auto tr0 = Clock::now();
+            const int32_t anchor = next_tok;
+            const size_t prev_sz = gen.size();
             int n_acc = 0;
-            next_tok = eng.dfly2_round(dfly2, next_tok, gen, n_acc);
+            const int32_t* ptail = cli_hist.data() + cli_pen_base;
+            const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
+            next_tok = eng.dfly2_round(dfly2, anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn);
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            cli_hist.push_back(anchor);
+            for (int k = 0; k < n_acc && (prev_sz + (size_t) k) < gen.size(); ++k) {
+                cli_hist.push_back(gen[prev_sz + (size_t) k]);
+            }
             ++rounds;
             total_accept += n_acc;
             if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
@@ -2617,7 +2801,9 @@ int run(int argc, char** argv) {
                     rounds, total_accept, eng.total_drafted, mean_tau);
     } else {
         for (int i = 1; i < n_gen; ++i) {
-            next_tok = eng.decode_one(next_tok);
+            const int32_t prev_tok = next_tok;
+            next_tok = run_cli_plain(prev_tok);
+            cli_hist.push_back(prev_tok);
             gen.push_back(next_tok);
         }
         const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
