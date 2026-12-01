@@ -2074,4 +2074,100 @@ __global__ void k_dfly2_mla_corr_add_pre(
     out[(size_t) h * HD + i] = ctx_o + g * pre_o;
 }
 
+
+// Milestone 14-6: Volta Tensor-Core Dense MLA Prefill helpers (L_cur <= kMaxDenseL)
+__global__ void k_mla_tc_dequant_c(const uint8_t* __restrict__ c_kv_cache, __half* __restrict__ c_f16,
+                                   int L_cur, bool use_q8) {
+    const int p = blockIdx.x;
+    if (p >= L_cur) return;
+    const int i = threadIdx.x;  // 0..383
+    const int warp = i >> 5;
+    const int lane = i & 31;
+    float c_val;
+    if (!use_q8) {
+        const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+        const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(raw));
+        const uint8_t qb = blk[2 + (lane & 15)];
+        const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+        c_val = (float) (q - 8) * d;
+    } else {
+        const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+        const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        const float d = __half2float(__ushort_as_half(raw));
+        c_val = (float) ((int8_t) blk[2 + lane]) * d;
+    }
+    c_f16[(size_t) p * kMlaRank + i] = __float2half(c_val);
+}
+
+__global__ void k_mla_tc_dequant_kr(const uint8_t* __restrict__ k_rope_cache, __half* __restrict__ kr_f16,
+                                    int HKV, int L_cur, int ctx, bool krope_q8) {
+    const int p = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (p >= L_cur || kvh >= HKV) return;
+    const int i = threadIdx.x;  // 0..63
+    float val;
+    if (krope_q8) {
+        const int warp = i >> 5;
+        const int lane = i & 31;
+        const uint8_t* krb = k_rope_cache + ((size_t) kvh * ctx + p) * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+        const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
+        val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
+    } else {
+        const __half* kr = reinterpret_cast<const __half*>(k_rope_cache) + ((size_t) kvh * ctx + p) * 64;
+        val = __half2float(kr[i]);
+    }
+    kr_f16[((size_t) kvh * L_cur + p) * 64 + i] = __float2half(val);
+}
+
+__global__ void k_mla_tc_pack_qr(const float* __restrict__ q_rope, __half* __restrict__ qr_f16,
+                                 int H, int HKV, int T) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;  // 0..63
+    const int G = H / HKV;
+    const int kvh = h / G;
+    const int gh = h % G;
+    const float v = q_rope[((size_t) t * H + h) * 64 + i];
+    qr_f16[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * 64 + i] = __float2half(v);
+}
+
+__global__ void __launch_bounds__(256) k_mla_tc_causal_softmax(
+    const float* __restrict__ S, const float* __restrict__ k_inv_rms,
+    __half* __restrict__ P, int T, int G, int L, int ctx, int p0) {
+    __shared__ float sh[32];
+    const int row = blockIdx.x;  // 0 .. HKV * G * T - 1
+    const int GT = G * T;
+    const int kvh = row / GT;
+    const int t = (row % GT) / G;
+    const int max_j = p0 + t;
+    const float* sr = S + (size_t) row * L;
+    const float* ir = k_inv_rms + (size_t) kvh * ctx;
+    __half* pr = P + (size_t) row * L;
+
+    float mx = -1e30f;
+    for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
+        mx = fmaxf(mx, sr[j] * ir[j]);
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = (threadIdx.x < (blockDim.x >> 5)) ? sh[threadIdx.x] : -1e30f;
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (threadIdx.x == 0) sh[0] = mx;
+    __syncthreads();
+    mx = sh[0];
+
+    float sm = 0.0f;
+    for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
+        sm += expf(sr[j] * ir[j] - mx);
+    }
+    sm = block_sum(sm, sh);
+    const float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+    for (int j = threadIdx.x; j < L; j += blockDim.x) {
+        const float w = (j <= max_j) ? (expf(sr[j] * ir[j] - mx) * inv) : 0.0f;
+        pr[j] = __float2half(w);
+    }
+}
+
 }  // namespace strata::qsa27b

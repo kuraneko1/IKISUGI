@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <iostream>
 #include <sstream>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -480,6 +481,7 @@ public:
     float *mla_c_raw = nullptr, *mla_kr_raw = nullptr, *mla_u_f32 = nullptr;
     float *mla_q_rope = nullptr, *mla_q_lat_f32 = nullptr, *mla_pacc = nullptr, *mla_ctx_f32 = nullptr;
     __half *mla_c_f16 = nullptr, *mla_q_nope_f16 = nullptr, *mla_out_lat_f16 = nullptr;
+    __half *mla_tc_c_f16 = nullptr, *mla_tc_kr_f16 = nullptr, *mla_tc_qr_f16 = nullptr, *mla_tc_ql_f16 = nullptr;
     std::vector<__half*> idx_k_pre;
     std::vector<__half*> idx_pooled;
 
@@ -605,6 +607,10 @@ public:
             mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * kMlaRank * 4);
             mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
             mla_ctx_f32     = (float*) dalloc((size_t) H * T * HD * 4);
+            mla_tc_c_f16    = (__half*) dalloc((size_t) kMaxDenseL * kMlaRank * 2);
+            mla_tc_kr_f16   = (__half*) dalloc((size_t) HKV * kMaxDenseL * 64 * 2);
+            mla_tc_qr_f16   = (__half*) dalloc((size_t) H * T * 64 * 2);
+            mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
             const double kv_gib = (double) m->n_qsa * ctx * (c_row_bytes + HKV * kr_row_bytes + HKV * 4) / (1024.0 * 1024.0 * 1024.0);
             std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
                          m->mla_rank, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
@@ -925,13 +931,52 @@ public:
                     std::fprintf(stderr, "strata-qsa27b: MLA cublas q_lat failed\n");
                     std::exit(1);
                 }
-                // 2. Split-K Sparse Absorbed MLA Attention (Q4_0 / Q8_0)
-                k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), kMlaRank, 0, st>>>(
-                    mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
-                    1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8);
-                k_qsa_mla_sparse_attn_merge<<<H * T, kMlaRank, 0, st>>>(
-                    mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T);
+                // 2. Absorbed MLA Attention: Tensor-Core Dense Prefill (L_cur <= kMaxDenseL) or Split-K Sparse
+                if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                    const int L_cur = p0 + T;
+                    const float sc = 1.0f / sqrtf((float) HD);
+                    k_mla_tc_dequant_c<<<L_cur, kMlaRank, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8);
+                    k_mla_tc_dequant_kr<<<dim3(L_cur, HKV), 64, 0, st>>>(mla_k_rope[qi], mla_tc_kr_f16, HKV, L_cur, ctx, mla_krope_q8);
+                    k_mla_tc_pack_qr<<<dim3(H, T), 64, 0, st>>>(mla_q_rope, mla_tc_qr_f16, H, HKV, T);
+                    k_f32_to_f16_flat<<<grid1((int64_t) H * T * kMlaRank), kThreads, 0, st>>>(
+                        mla_q_lat_f32, mla_tc_ql_f16, (int64_t) H * T * kMlaRank);
+                    if (cublasGemmStridedBatchedEx(
+                            blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, kMlaRank,
+                            &sc, mla_tc_c_f16, CUDA_R_16F, kMlaRank, 0LL,
+                            mla_tc_ql_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                            &zero, attn_s_f32, CUDA_R_32F, L_cur, (long long) (G * T) * L_cur,
+                            HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "strata-qsa27b: MLA TC cublas QK_lat failed\n");
+                        std::exit(1);
+                    }
+                    if (cublasGemmStridedBatchedEx(
+                            blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, 64,
+                            &sc, mla_tc_kr_f16, CUDA_R_16F, 64, (long long) L_cur * 64,
+                            mla_tc_qr_f16, CUDA_R_16F, 64, (long long) (G * T) * 64,
+                            &one, attn_s_f32, CUDA_R_32F, L_cur, (long long) (G * T) * L_cur,
+                            HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "strata-qsa27b: MLA TC cublas QK_rope failed\n");
+                        std::exit(1);
+                    }
+                    k_mla_tc_causal_softmax<<<H * T, 256, 0, st>>>(
+                        attn_s_f32, mla_k_inv_rms[qi], attn_p_f16, T, G, L_cur, ctx, p0);
+                    if (cublasGemmStridedBatchedEx(
+                            blas, CUBLAS_OP_N, CUBLAS_OP_N, kMlaRank, G * T, L_cur,
+                            &one, mla_tc_c_f16, CUDA_R_16F, kMlaRank, 0LL,
+                            attn_p_f16, CUDA_R_16F, L_cur, (long long) (G * T) * L_cur,
+                            &zero, mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                            HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        std::fprintf(stderr, "strata-qsa27b: MLA TC cublas PC failed\n");
+                        std::exit(1);
+                    }
+                } else {
+                    k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), kMlaRank, 0, st>>>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8);
+                    k_qsa_mla_sparse_attn_merge<<<H * T, kMlaRank, 0, st>>>(
+                        mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T);
+                }
                 // 3. Value reconstruction: ctx = w_vb_f16 @ out_lat_f16
                 if (cublasGemmStridedBatchedEx(
                         blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * T, kMlaRank,
@@ -1118,6 +1163,70 @@ public:
         k_attn_prep_f16<<<dim3(H + HKV, T_mtp), kThreads, 0, st>>>(
             qg, kx, vx, m->mtp.q_norm, m->mtp.k_norm, q, gate, kc_mtp, vc_mtp,
             H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+    }
+
+    size_t state_blob_bytes() const {
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
+        const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
+        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail;
+    }
+
+    void save_state_blob(uint8_t* dst, int cur_pos) const {
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
+        const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
+        const int tail_off = ((cur_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
+        uint8_t* p = dst;
+        for (int i = 0; i < m->n_gdn; ++i) {
+            CK(cudaMemcpyAsync(p, S[i], s_bytes, cudaMemcpyDeviceToHost, st)); p += s_bytes;
+            CK(cudaMemcpyAsync(p, conv[i], c_bytes, cudaMemcpyDeviceToHost, st)); p += c_bytes;
+        }
+        for (int i = 0; i < m->n_qsa; ++i) {
+            CK(cudaMemcpyAsync(p, idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, idx_tail, cudaMemcpyDeviceToHost, st));
+            p += idx_tail;
+        }
+        CK(cudaStreamSynchronize(st));
+    }
+
+    void restore_state_blob(const uint8_t* src, int new_pos) {
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
+        const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
+        const int tail_off = ((new_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
+        const uint8_t* p = src;
+        for (int i = 0; i < m->n_gdn; ++i) {
+            CK(cudaMemcpyAsync(S[i], p, s_bytes, cudaMemcpyHostToDevice, st)); p += s_bytes;
+            CK(cudaMemcpyAsync(conv[i], p, c_bytes, cudaMemcpyHostToDevice, st)); p += c_bytes;
+        }
+        for (int i = 0; i < m->n_qsa; ++i) {
+            CK(cudaMemcpyAsync(idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, p, idx_tail, cudaMemcpyHostToDevice, st));
+            p += idx_tail;
+        }
+        pos = new_pos;
+        CK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+    }
+
+    int32_t prefill_slice_and_sample(const int32_t* ptr, int n_fresh, int start_pos, int total_p,
+                                     const Clock::time_point& t_pp0) {
+        for (int i = 0; i < n_fresh; i += max_chunk) {
+            const int nt = std::min(max_chunk, n_fresh - i);
+            const bool last = (i + nt == n_fresh);
+            forward_tokens(ptr + i, nt, last, false);
+            if (m->mtp.loaded) {
+                const int n_pairs = std::min(nt, n_fresh - 1 - i);
+                if (n_pairs > 0) mtp_kv_only(ptr + i + 1, x, n_pairs, start_pos + i);
+            }
+            const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
+            const double tps = (double) (i + nt) / std::max(1e-6, el_ms * 1e-3);
+            std::printf("PP %d %d %.0f %.1f\n", start_pos + i + nt, total_p, el_ms, tps);
+            std::fflush(stdout);
+        }
+        int32_t pick = 0;
+        CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        return pick;
     }
 
     int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
@@ -1547,6 +1656,24 @@ int run(int argc, char** argv) {
             return t == 248046 || t == 248044 || t == 151645 || t == 151643;
         };
 
+        struct StateCheckpoint {
+            std::vector<int32_t> tokens;
+            std::vector<uint8_t> blob;
+        };
+        std::vector<int32_t> live_tokens;
+        std::deque<StateCheckpoint> snaps;
+        constexpr size_t kMaxSnaps = 8;
+        const size_t blob_sz = eng.state_blob_bytes();
+        auto save_ckpt = [&](const std::vector<int32_t>& toks) {
+            if (toks.empty()) return;
+            if (!snaps.empty() && snaps.back().tokens.size() == toks.size() && snaps.back().tokens == toks) return;
+            if (snaps.size() >= kMaxSnaps) snaps.pop_front();
+            snaps.emplace_back();
+            snaps.back().tokens = toks;
+            snaps.back().blob.resize(blob_sz);
+            eng.save_state_blob(snaps.back().blob.data(), (int) toks.size());
+        };
+
         std::string line;
         while (std::getline(std::cin, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
@@ -1584,13 +1711,55 @@ int run(int argc, char** argv) {
             const int room = ctx - n_p - 1;
             const int limit = (req_new > 0) ? std::min(req_new, room) : room;
 
-            eng.reset();
+            int reuse = 0;
+            const StateCheckpoint* best_cp = nullptr;
+            for (const auto& cp : snaps) {
+                const size_t cl = cp.tokens.size();
+                if (cl == 0 || cl >= sprompt.size() || cl > live_tokens.size()) continue;
+                if ((int) cl <= reuse) continue;
+                if (std::memcmp(cp.tokens.data(), sprompt.data(), cl * sizeof(int32_t)) == 0 &&
+                    std::memcmp(cp.tokens.data(), live_tokens.data(), cl * sizeof(int32_t)) == 0) {
+                    reuse = (int) cl;
+                    best_cp = &cp;
+                }
+            }
+            if (best_cp) {
+                eng.restore_state_blob(best_cp->blob.data(), reuse);
+                live_tokens.resize((size_t) reuse);
+                std::printf("RESUME %d\n", reuse);
+                std::fflush(stdout);
+            } else {
+                eng.reset();
+                live_tokens.clear();
+                snaps.clear();
+            }
+            const int fresh = n_p - reuse;
             const auto t_pp0 = Clock::now();
-            int32_t next_tok = eng.prefill_and_sample(sprompt);
+            int split_pre = -1;
+            for (int k = n_p - 1; k >= reuse + 1 && k >= n_p - 12; --k) {
+                if (sprompt[k] == 248045) { split_pre = k; break; }
+            }
+            int32_t next_tok = 0;
+            if (split_pre > reuse && split_pre < n_p) {
+                const int n_pre = split_pre - reuse;
+                for (int i = 0; i < n_pre; i += eng.max_chunk) {
+                    const int nt = std::min(eng.max_chunk, n_pre - i);
+                    eng.forward_tokens(sprompt.data() + reuse + i, nt, false, false);
+                    const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
+                    std::printf("PP %d %d %.0f %.1f\n", reuse + i + nt, n_p, el_ms,
+                                (double) (i + nt) / std::max(1e-6, el_ms * 1e-3));
+                    std::fflush(stdout);
+                }
+                live_tokens.insert(live_tokens.end(), sprompt.begin() + reuse, sprompt.begin() + split_pre);
+                save_ckpt(live_tokens);
+                next_tok = eng.prefill_slice_and_sample(sprompt.data() + split_pre, n_p - split_pre, split_pre, n_p, t_pp0);
+                live_tokens.insert(live_tokens.end(), sprompt.begin() + split_pre, sprompt.end());
+            } else {
+                next_tok = eng.prefill_slice_and_sample(sprompt.data() + reuse, fresh, reuse, n_p, t_pp0);
+                live_tokens.insert(live_tokens.end(), sprompt.begin() + reuse, sprompt.end());
+            }
             const double pp_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
-            const double pp_tps = (double) n_p / std::max(1e-6, pp_ms * 1e-3);
-            std::printf("PP %d %d %.0f %.1f\n", n_p, n_p, pp_ms, pp_tps);
-            std::fflush(stdout);
+            save_ckpt(live_tokens);
 
             const auto t_tg0 = Clock::now();
             int emitted = 0;
@@ -1607,9 +1776,14 @@ int run(int argc, char** argv) {
                 std::vector<int32_t> tmp_gen;
                 if (use_mtp && model.mtp.loaded) {
                     while (emitted < limit) {
+                        const int32_t anchor = next_tok;
                         tmp_gen.clear();
                         int n_acc = 0;
-                        next_tok = eng.mtp_round(next_tok, tmp_gen, n_acc);
+                        next_tok = eng.mtp_round(anchor, tmp_gen, n_acc);
+                        live_tokens.push_back(anchor);
+                        for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
+                            live_tokens.push_back(tmp_gen[k]);
+                        }
                         bool cont = true;
                         for (int32_t t : tmp_gen) {
                             if (!emit_tok(t)) { cont = false; break; }
@@ -1618,9 +1792,14 @@ int run(int argc, char** argv) {
                     }
                 } else if (dfly2.loaded) {
                     while (emitted < limit) {
+                        const int32_t anchor = next_tok;
                         tmp_gen.clear();
                         int n_acc = 0;
-                        next_tok = eng.dfly2_round(dfly2, next_tok, tmp_gen, n_acc);
+                        next_tok = eng.dfly2_round(dfly2, anchor, tmp_gen, n_acc);
+                        live_tokens.push_back(anchor);
+                        for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
+                            live_tokens.push_back(tmp_gen[k]);
+                        }
                         bool cont = true;
                         for (int32_t t : tmp_gen) {
                             if (!emit_tok(t)) { cont = false; break; }
@@ -1629,14 +1808,16 @@ int run(int argc, char** argv) {
                     }
                 } else {
                     while (emitted < limit) {
+                        live_tokens.push_back(next_tok);
                         next_tok = eng.decode_one(next_tok);
                         if (!emit_tok(next_tok)) break;
                     }
                 }
             }
+            save_ckpt(live_tokens);
             const double tg_ms = std::chrono::duration<double>(Clock::now() - t_tg0).count() * 1e3;
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 0 0 0 0 0 0.0 %d\n",
-                        emitted, n_p, pp_ms, tg_ms, finish, n_p);
+            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d 0 0 0 0 0.0 %d\n",
+                        emitted, n_p, pp_ms, tg_ms, finish, reuse, fresh);
             std::fflush(stdout);
         }
         return 0;
