@@ -673,6 +673,8 @@ __global__ void k_attn_prep_f16(const float* qg, const float* kx, const float* v
 
 // ---- QSA v2 Indexer Kernels ----
 
+static constexpr int kQsaIdxPreRing = 4096;
+
 __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half* k_pre_cache,
                                   const int32_t* d_pos, int T, int ctx, float eps) {
     const int pos0 = *d_pos;
@@ -684,7 +686,7 @@ __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half
     const float v = k_raw[(size_t) t * kQsaIdxDim + i];
     const float s = block_sum(v * v, sh);
     const float r = rsqrtf(s / (float) kQsaIdxDim + eps);
-    k_pre_cache[(size_t) pos * kQsaIdxDim + i] = __float2half(v * r * pre_w[i]);
+    k_pre_cache[(size_t) (pos & (kQsaIdxPreRing - 1)) * kQsaIdxDim + i] = __float2half(v * r * pre_w[i]);
 }
 
 __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
@@ -699,7 +701,7 @@ __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_no
     const int tid = threadIdx.x;
     float v = 0.0f;
     for (int j = 0; j < kQsaBlock; ++j) {
-        v += __half2float(k_pre_cache[(size_t) (b * kQsaBlock + j) * kQsaIdxDim + tid]);
+        v += __half2float(k_pre_cache[(size_t) ((b * kQsaBlock + j) & (kQsaIdxPreRing - 1)) * kQsaIdxDim + tid]);
     }
     v *= (1.0f / (float) kQsaBlock);
     const float inv = rsqrtf(block_sum(v * v, sh) / (float) kQsaIdxDim + eps);
@@ -733,7 +735,7 @@ __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w
     float acc = 0.0f;
 #pragma unroll
     for (int j = 0; j < kQsaBlock; ++j) {
-        acc += __half2float(k_pre_cache[(size_t) (p0 + j) * kQsaIdxDim + i]);
+        acc += __half2float(k_pre_cache[(size_t) ((p0 + j) & (kQsaIdxPreRing - 1)) * kQsaIdxDim + i]);
     }
     const float m = acc * 0.25f;
     const float s = block_sum(m * m, sh);

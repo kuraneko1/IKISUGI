@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <iostream>
+#include <sstream>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -589,7 +591,7 @@ public:
                 mla_c_kv[i] = (uint8_t*) dalloc((size_t) ctx * c_row_bytes);
                 mla_k_rope[i] = (uint8_t*) dalloc((size_t) HKV * ctx * kr_row_bytes);
                 mla_k_inv_rms[i] = (float*) dalloc((size_t) HKV * ctx * 4);
-                idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
+                idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
                 idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
             }
             const int nope_dim = HD - m->n_rot;
@@ -610,7 +612,7 @@ public:
             for (int i = 0; i < m->n_qsa; ++i) {
                 kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
                 vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-                idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
+                idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
                 idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
             }
         }
@@ -1433,6 +1435,7 @@ int run(int argc, char** argv) {
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
 
+    bool serve_mode = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need = [&]() -> std::string {
@@ -1449,7 +1452,8 @@ int run(int argc, char** argv) {
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
         else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
-        else if (a == "--ctx") ctx = std::stoi(need());
+        else if (a == "--ctx" || a == "--max-context") ctx = std::stoi(need());
+        else if (a == "--serve") serve_mode = true;
         else if (a == "--chunk") chunk = std::stoi(need());
         else if (a == "--bench-pp") bench_pp = std::stoi(need());
         else if (a == "--bench-tg") bench_tg = std::stoi(need());
@@ -1533,6 +1537,111 @@ int run(int argc, char** argv) {
     }
 
     std::vector<int32_t> prompt = parse_ids(tokens_str);
+    if (serve_mode) {
+        std::printf("INFO engine=0.2.17-qsa27b-mla context=%d kv=%s kv_resident=%d\n",
+                    ctx, mla_kv_q8 ? "int8" : "int4", ctx);
+        std::printf("READY %d\n", ctx);
+        std::fflush(stdout);
+
+        auto is_eos_tok = [](int32_t t) -> bool {
+            return t == 248046 || t == 248044 || t == 151645 || t == 151643;
+        };
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (line == "QUIT" || line == "EXIT") break;
+            if (line.rfind("GEN ", 0) != 0 && line != "GEN") {
+                std::printf("ERR unsupported command\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::istringstream iss(line.size() > 4 ? line.substr(4) : "");
+            int req_new = 0;
+            iss >> req_new;
+            std::vector<int32_t> sprompt;
+            std::string tok;
+            while (iss >> tok) {
+                if (tok.find('=') != std::string::npos) continue;
+                std::stringstream ss(tok);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    if (!item.empty()) sprompt.push_back(std::atoi(item.c_str()));
+                }
+            }
+            if (sprompt.empty()) {
+                std::printf("DONE 0 0 0 0 stop\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int) sprompt.size() >= ctx) {
+                std::printf("ERR prompt (%zu) exceeds max_context (%d)\n", sprompt.size(), ctx);
+                std::fflush(stdout);
+                continue;
+            }
+            const int n_p = (int) sprompt.size();
+            const int room = ctx - n_p - 1;
+            const int limit = (req_new > 0) ? std::min(req_new, room) : room;
+
+            eng.reset();
+            const auto t_pp0 = Clock::now();
+            int32_t next_tok = eng.prefill_and_sample(sprompt);
+            const double pp_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
+            const double pp_tps = (double) n_p / std::max(1e-6, pp_ms * 1e-3);
+            std::printf("PP %d %d %.0f %.1f\n", n_p, n_p, pp_ms, pp_tps);
+            std::fflush(stdout);
+
+            const auto t_tg0 = Clock::now();
+            int emitted = 0;
+            const char* finish = "length";
+            auto emit_tok = [&](int32_t t) -> bool {
+                std::printf("T %d\n", (int) t);
+                std::fflush(stdout);
+                ++emitted;
+                if (is_eos_tok(t)) { finish = "stop"; return false; }
+                return emitted < limit;
+            };
+
+            if (limit > 0 && emit_tok(next_tok)) {
+                std::vector<int32_t> tmp_gen;
+                if (use_mtp && model.mtp.loaded) {
+                    while (emitted < limit) {
+                        tmp_gen.clear();
+                        int n_acc = 0;
+                        next_tok = eng.mtp_round(next_tok, tmp_gen, n_acc);
+                        bool cont = true;
+                        for (int32_t t : tmp_gen) {
+                            if (!emit_tok(t)) { cont = false; break; }
+                        }
+                        if (!cont) break;
+                    }
+                } else if (dfly2.loaded) {
+                    while (emitted < limit) {
+                        tmp_gen.clear();
+                        int n_acc = 0;
+                        next_tok = eng.dfly2_round(dfly2, next_tok, tmp_gen, n_acc);
+                        bool cont = true;
+                        for (int32_t t : tmp_gen) {
+                            if (!emit_tok(t)) { cont = false; break; }
+                        }
+                        if (!cont) break;
+                    }
+                } else {
+                    while (emitted < limit) {
+                        next_tok = eng.decode_one(next_tok);
+                        if (!emit_tok(next_tok)) break;
+                    }
+                }
+            }
+            const double tg_ms = std::chrono::duration<double>(Clock::now() - t_tg0).count() * 1e3;
+            std::printf("DONE %d %d %.2f %.2f %s 0 0 0 0 0 0 0 0.0 %d\n",
+                        emitted, n_p, pp_ms, tg_ms, finish, n_p);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
     const auto t0 = Clock::now();
     int32_t next_tok = eng.prefill_and_sample(prompt);
     const double pp_ms = std::chrono::duration<double>(Clock::now() - t0).count() * 1e3;
