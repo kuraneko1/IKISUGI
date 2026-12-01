@@ -553,11 +553,11 @@ struct DFly2Runtime {
     // Milestone 14-3: MLA KV Share backbone (2-part LSE merge with target compressed KV)
     void forward_backbone_mla(cublasHandle_t blas, cudaStream_t st,
                               const float* d_anchor_emb, const float* d_last_hidden,
-                              uint8_t* const c_kv_paired[3], __half* const kr_paired[3],
+                              uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
                               float* const ir_paired[3],
                               const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
                               int32_t* const snap_top[3], const int32_t snap_nsel[3],
-                              int anchor, int ctx, bool kv_q8) {
+                              int anchor, int ctx, bool kv_q8, bool krope_q8) {
         if (has_inj && d_last_hidden != nullptr) {
             k_rms<<<1, kThreads, 0, st>>>(d_anchor_emb, inj_norm_emb, z_cat, N, eps);
             k_rms<<<1, kThreads, 0, st>>>(d_last_hidden, inj_norm_hid, z_cat + N, N, eps);
@@ -595,7 +595,7 @@ struct DFly2Runtime {
             // 2. Context-only Split-K MLA attention -> out_lat + lse_ctx
             k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), kMlaRank, 0, st>>>(
                 mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
-                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8);
+                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8);
             k_dfly2_mla_ctx_merge_lse<<<H * B, kMlaRank, 0, st>>>(
                 mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B);
 
@@ -630,10 +630,10 @@ struct DFly2Runtime {
     // Milestone 14-3: MLA KV Share IntraBlockCorrection (Layer 59, independent softmax + tanh gate add)
     const float* refine_slot_mla(cublasHandle_t blas, cudaStream_t st,
                                  int slot_idx, const float* d_prev_emb,
-                                 uint8_t* c_kv_l59, __half* kr_l59, float* ir_l59,
+                                 uint8_t* c_kv_l59, uint8_t* kr_l59, float* ir_l59,
                                  const __half* w_kb_l59, const __half* w_vb_l59,
                                  int32_t* snap_top_l59, int32_t snap_nsel_l59,
-                                 int anchor, int ctx, bool kv_q8) {
+                                 int anchor, int ctx, bool kv_q8, bool krope_q8) {
         const float* h_k = h_blk + (size_t) slot_idx * N;
         if (!corr.present) return h_k;
 
@@ -667,7 +667,7 @@ struct DFly2Runtime {
 
             k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), kMlaRank, 0, st>>>(
                 mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
-                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8);
+                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8);
             k_dfly2_mla_ctx_merge_lse<<<H, kMlaRank, 0, st>>>(
                 mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1);
 

@@ -1497,6 +1497,7 @@ __global__ void k_qsa_v2_trivial_topk(int32_t* __restrict__ top_blocks,
 static constexpr int kMlaRank = 384;
 static constexpr int kMlaQ4RowBytes = (kMlaRank / 32) * 18;  // 216 B
 static constexpr int kMlaQ8RowBytes = (kMlaRank / 32) * 34;  // 408 B
+static constexpr int kMlaKRopeQ8RowBytes = 2 * 34;           // 68 B (64 dims = 2 Q8_0 blocks)
 
 // Pack & prepare Q for MLA: applies q_norm, extracts gate, applies RoPE to [:64],
 // outputs q_rope [T, H, 64] (F32) and q_nope_f16 [HKV, G*T, 192] (F16, grouped by KV head).
@@ -1550,10 +1551,10 @@ __global__ void k_f32_to_f16_flat(const float* __restrict__ src, __half* __restr
 //  - Applies k_norm[:64] + RoPE to kr_raw -> F16 into mla_k_rope [HKV, ctx, 64]
 __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __restrict__ kr_raw,
                                const float* __restrict__ u_raw, const float* __restrict__ kw,
-                               uint8_t* __restrict__ c_kv_cache, __half* __restrict__ k_rope_cache,
+                               uint8_t* __restrict__ c_kv_cache, uint8_t* __restrict__ k_rope_cache,
                                float* __restrict__ k_inv_rms_cache,
                                const int32_t* __restrict__ d_pos, int T, int ctx, int HKV, int HD, int n_rot,
-                               float base, float eps, bool use_q8) {
+                               float base, float eps, bool use_q8, bool krope_q8) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
@@ -1637,9 +1638,39 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         const float theta = (float) pos * powf(base, -2.0f * (float) lane / (float) n_rot);
         float sn, cs;
         sincosf(theta, &sn, &cs);
-        __half* kr_dst = k_rope_cache + ((size_t) g * ctx + pos) * n_rot;
-        kr_dst[lane]      = __float2half(g0 * cs - g1 * sn);
-        kr_dst[lane + 32] = __float2half(g0 * sn + g1 * cs);
+        const float kr0 = g0 * cs - g1 * sn;
+        const float kr1 = g0 * sn + g1 * cs;
+        if (!krope_q8) {
+            __half* kr_dst = reinterpret_cast<__half*>(k_rope_cache) + ((size_t) g * ctx + pos) * n_rot;
+            kr_dst[lane]      = __float2half(kr0);
+            kr_dst[lane + 32] = __float2half(kr1);
+        } else {
+            uint8_t* kr_row = k_rope_cache + ((size_t) g * ctx + pos) * kMlaKRopeQ8RowBytes;
+            float am0 = fabsf(kr0);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, o));
+            const float d0 = am0 / 127.0f;
+            const float id0 = (d0 > 0.0f) ? (1.0f / d0) : 0.0f;
+            int q0 = max(-127, min(127, __float2int_rn(kr0 * id0)));
+            if (lane == 0) {
+                const uint16_t raw = __half_as_ushort(__float2half(d0));
+                kr_row[0] = (uint8_t) (raw & 0xFFu);
+                kr_row[1] = (uint8_t) (raw >> 8);
+            }
+            kr_row[2 + lane] = (uint8_t) ((int8_t) q0);
+            float am1 = fabsf(kr1);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, o));
+            const float d1 = am1 / 127.0f;
+            const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+            int q1 = max(-127, min(127, __float2int_rn(kr1 * id1)));
+            if (lane == 0) {
+                const uint16_t raw = __half_as_ushort(__float2half(d1));
+                kr_row[34] = (uint8_t) (raw & 0xFFu);
+                kr_row[35] = (uint8_t) (raw >> 8);
+            }
+            kr_row[36 + lane] = (uint8_t) ((int8_t) q1);
+        }
     }
 }
 
@@ -1649,7 +1680,7 @@ __global__ void k_qsa_mla_sparse_attn_part(
     const float* __restrict__ q_rope,         // [T, H, 64]
     const float* __restrict__ q_lat,          // [HKV, G*T, 384]
     const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
-    const __half* __restrict__ k_rope_cache,  // [HKV, ctx, 64]
+    const uint8_t* __restrict__ k_rope_cache, // [HKV, ctx, 68 (Q8_0) or 128 (F16)]
     const float* __restrict__ k_inv_rms,      // [HKV, ctx]
     const int32_t* __restrict__ top_blocks,
     const int32_t* __restrict__ n_sel_arr,
@@ -1657,7 +1688,7 @@ __global__ void k_qsa_mla_sparse_attn_part(
     float* __restrict__ pm,                   // [H*T*splits]
     float* __restrict__ pl,                   // [H*T*splits]
     const int32_t* __restrict__ d_pos,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -1676,7 +1707,8 @@ __global__ void k_qsa_mla_sparse_attn_part(
     const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * kMlaRank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
-    const __half* KR_h = k_rope_cache + (size_t) kvh * ctx * 64;
+    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
+    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
     const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
     const int32_t* blks = top_blocks + (size_t) t * top_k;
     const int n_sel = n_sel_arr[t];
@@ -1706,7 +1738,15 @@ __global__ void k_qsa_mla_sparse_attn_part(
         }
         float term = ql_i * c_val;
         if (i < 64) {
-            term = fmaf(qr_i, __half2float(KR_h[(size_t) p * 64 + i]), term);
+            float kr_val;
+            if (krope_q8) {
+                const uint8_t* krb = KR_h_q8 + (size_t) p * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+                const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
+                kr_val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
+            } else {
+                kr_val = __half2float(KR_h_f16[(size_t) p * 64 + i]);
+            }
+            term = fmaf(qr_i, kr_val, term);
         }
         const float dot = block_sum(term, sh);
         const float score = dot * IR_h[p] * scale;
@@ -1812,13 +1852,13 @@ __global__ void k_dfly2_mla_ctx_part(
     const float* __restrict__ q_rope,         // [B, H, 64]
     const float* __restrict__ q_lat,          // [HKV, G*B, 384]
     const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
-    const __half* __restrict__ k_rope_cache,  // [HKV, ctx, 64]
+    const uint8_t* __restrict__ k_rope_cache, // [HKV, ctx, 68 (Q8_0) or 128 (F16)]
     const float* __restrict__ k_inv_rms,      // [HKV, ctx]
     const int32_t* __restrict__ snap_top,
     int32_t snap_nsel, int anchor, int B,
     float* __restrict__ pacc,                 // [B*H*splits, 384]
     float* __restrict__ pm, float* __restrict__ pl,
-    int H, int HKV, int ctx, float scale, bool use_q8) {
+    int H, int HKV, int ctx, float scale, bool use_q8, bool krope_q8) {
     __shared__ float sh[32];
     const int sp = blockIdx.x;
     const int row = blockIdx.y;
@@ -1835,7 +1875,8 @@ __global__ void k_dfly2_mla_ctx_part(
     const float ql_i = q_lat[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * kMlaRank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
-    const __half* KR_h = k_rope_cache + (size_t) kvh * ctx * 64;
+    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
+    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
     const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
 
     const int b_per_sp = (snap_nsel + kQsaAttnSplits - 1) / kQsaAttnSplits;
@@ -1864,7 +1905,15 @@ __global__ void k_dfly2_mla_ctx_part(
         }
         float term = ql_i * c_val;
         if (i < 64) {
-            term = fmaf(qr_i, __half2float(KR_h[(size_t) p * 64 + i]), term);
+            float kr_val;
+            if (krope_q8) {
+                const uint8_t* krb = KR_h_q8 + (size_t) p * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+                const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
+                kr_val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
+            } else {
+                kr_val = __half2float(KR_h_f16[(size_t) p * 64 + i]);
+            }
+            term = fmaf(qr_i, kr_val, term);
         }
         const float dot = block_sum(term, sh);
         const float score = dot * IR_h[p] * scale;

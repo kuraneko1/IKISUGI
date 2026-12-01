@@ -471,8 +471,9 @@ public:
     std::vector<__half*> kc, vc;
     // QSA-MLA compressed 3-buffer KV cache (Milestone 14: 744 B/tok/layer Q4_0, 936 B Q8_0)
     bool mla_kv_q8 = false;
+    bool mla_krope_q8 = true;
     std::vector<uint8_t*> mla_c_kv;
-    std::vector<__half*> mla_k_rope;
+    std::vector<uint8_t*> mla_k_rope;
     std::vector<float*> mla_k_inv_rms;
     float *mla_c_raw = nullptr, *mla_kr_raw = nullptr, *mla_u_f32 = nullptr;
     float *mla_q_rope = nullptr, *mla_q_lat_f32 = nullptr, *mla_pacc = nullptr, *mla_ctx_f32 = nullptr;
@@ -583,9 +584,10 @@ public:
             mla_k_rope.resize((size_t) m->n_qsa);
             mla_k_inv_rms.resize((size_t) m->n_qsa);
             const size_t c_row_bytes = mla_kv_q8 ? (size_t) kMlaQ8RowBytes : (size_t) kMlaQ4RowBytes;
+            const size_t kr_row_bytes = mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
             for (int i = 0; i < m->n_qsa; ++i) {
                 mla_c_kv[i] = (uint8_t*) dalloc((size_t) ctx * c_row_bytes);
-                mla_k_rope[i] = (__half*) dalloc((size_t) HKV * ctx * m->n_rot * 2);
+                mla_k_rope[i] = (uint8_t*) dalloc((size_t) HKV * ctx * kr_row_bytes);
                 mla_k_inv_rms[i] = (float*) dalloc((size_t) HKV * ctx * 4);
                 idx_k_pre[i] = (__half*) dalloc((size_t) ctx * kQsaIdxDim * 2);
                 idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
@@ -601,9 +603,9 @@ public:
             mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * kMlaRank * 4);
             mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
             mla_ctx_f32     = (float*) dalloc((size_t) H * T * HD * 4);
-            const double kv_gib = (double) m->n_qsa * ctx * (c_row_bytes + HKV * m->n_rot * 2 + HKV * 4) / (1024.0 * 1024.0 * 1024.0);
-            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (rank=%d, dr=%d, kv=%s, ctx=%d -> %.2f GiB KV)\n",
-                         m->mla_rank, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", ctx, kv_gib);
+            const double kv_gib = (double) m->n_qsa * ctx * (c_row_bytes + HKV * kr_row_bytes + HKV * 4) / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
+                         m->mla_rank, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
         } else {
             for (int i = 0; i < m->n_qsa; ++i) {
                 kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
@@ -855,7 +857,7 @@ public:
                 k_mla_kv_write<<<T, kMlaRank, 0, st>>>(
                     mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
                     mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8);
+                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8);
             }
 
             // QSA v2 Indexer
@@ -925,7 +927,7 @@ public:
                 k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), kMlaRank, 0, st>>>(
                     mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                     top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
-                    1.0f / sqrtf((float) HD), mla_kv_q8);
+                    1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8);
                 k_qsa_mla_sparse_attn_merge<<<H * T, kMlaRank, 0, st>>>(
                     mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T);
                 // 3. Value reconstruction: ctx = w_vb_f16 @ out_lat_f16
@@ -1159,12 +1161,12 @@ public:
         const auto tp0 = Clock::now();
         if (m->is_mla) {
             uint8_t* c_p[3] = {mla_c_kv[12], mla_c_kv[13], mla_c_kv[14]};
-            __half* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
+            uint8_t* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
             float* ir_p[3]  = {mla_k_inv_rms[12], mla_k_inv_rms[13], mla_k_inv_rms[14]};
             const __half* wkb_p[3] = {m->layers[51].w_kb_f16, m->layers[55].w_kb_f16, m->layers[59].w_kb_f16};
             const __half* wvb_p[3] = {m->layers[51].w_vb_f16, m->layers[55].w_vb_f16, m->layers[59].w_vb_f16};
             df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p,
-                                    snap_top_blocks, snap_n_sel, pos, ctx, mla_kv_q8);
+                                    snap_top_blocks, snap_n_sel, pos, ctx, mla_kv_q8, mla_krope_q8);
         } else {
             __half* kc_p[3] = {kc[12], kc[13], kc[14]};
             __half* vc_p[3] = {vc[12], vc[13], vc[14]};
@@ -1187,7 +1189,7 @@ public:
             const float* dh = m->is_mla
                 ? df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
                                      m->layers[59].w_kb_f16, m->layers[59].w_vb_f16,
-                                     snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8)
+                                     snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8, mla_krope_q8)
                 : df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
                                  snap_top_blocks[2], snap_n_sel[2], pos, ctx);
             if (do_profile) CK(cudaStreamSynchronize(st));
@@ -1429,6 +1431,7 @@ int run(int argc, char** argv) {
     bool use_mtp = false;
     bool dfly2_q8 = false;
     bool mla_kv_q8 = false;
+    bool mla_krope_q8 = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1440,6 +1443,8 @@ int run(int argc, char** argv) {
         else if (a == "--dfly2") dfly2_path = need();
         else if (a == "--dfly2-q8") dfly2_q8 = true;
         else if (a == "--mla-kv-q8") mla_kv_q8 = true;
+        else if (a == "--mla-krope-q8") mla_krope_q8 = true;
+        else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
@@ -1476,7 +1481,7 @@ int run(int argc, char** argv) {
     Engine eng;
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
-    eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8;
+    eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
