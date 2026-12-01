@@ -22,6 +22,8 @@
 #include <iostream>
 #include <sstream>
 #include <deque>
+#include <random>
+#include <unordered_map>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -1229,6 +1231,110 @@ public:
         return pick;
     }
 
+    struct SampleParams {
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        int top_k = 0;
+        float min_p = 0.0f;
+        float penalty_repeat = 1.0f;
+        float penalty_freq = 0.0f;
+        float penalty_present = 0.0f;
+        uint64_t seed = 0;
+        bool has_seed = false;
+        bool active() const {
+            return temperature > 0.0f || penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f;
+        }
+    };
+
+    int32_t sample_logits_host(const SampleParams& sp, const std::vector<int32_t>& recent_toks,
+                               std::vector<float>& h_logits, std::mt19937_64& rng) {
+        const int V = m->vocab_size;
+        h_logits.resize((size_t) V);
+        CK(cudaMemcpyAsync(h_logits.data(), logits, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+
+        if (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f) {
+            std::unordered_map<int32_t, int> counts;
+            const int start = std::max(0, (int) recent_toks.size() - 256);
+            for (int i = start; i < (int) recent_toks.size(); ++i) counts[recent_toks[i]]++;
+            for (const auto& kv : counts) {
+                if (kv.first < 0 || kv.first >= V) continue;
+                float& lg = h_logits[(size_t) kv.first];
+                if (sp.penalty_repeat != 1.0f) {
+                    lg = (lg > 0.0f) ? (lg / sp.penalty_repeat) : (lg * sp.penalty_repeat);
+                }
+                lg -= sp.penalty_freq * (float) kv.second;
+                if (kv.second > 0) lg -= sp.penalty_present;
+            }
+        }
+
+        if (sp.temperature <= 0.0f) {
+            int best = 0;
+            float bv = h_logits[0];
+            for (int i = 1; i < V; ++i) {
+                if (h_logits[i] > bv) { bv = h_logits[i]; best = i; }
+            }
+            return best;
+        }
+
+        const int K = (sp.top_k > 0 && sp.top_k <= 64) ? sp.top_k : 64;
+        std::vector<std::pair<float, int32_t>> top;
+        top.reserve((size_t) K + 1);
+        float min_in_top = -1e30f;
+        for (int i = 0; i < V; ++i) {
+            const float v = h_logits[i];
+            if ((int) top.size() < K) {
+                top.push_back({v, i});
+                if ((int) top.size() == K) {
+                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    min_in_top = top.back().first;
+                }
+            } else if (v > min_in_top) {
+                top.back() = {v, i};
+                for (int j = K - 1; j > 0 && top[j].first > top[j - 1].first; --j) std::swap(top[j], top[j - 1]);
+                min_in_top = top.back().first;
+            }
+        }
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        const float inv_t = 1.0f / sp.temperature;
+        const float max_l = top[0].first;
+        float sum_p = 0.0f;
+        std::vector<float> probs(top.size());
+        for (size_t i = 0; i < top.size(); ++i) {
+            probs[i] = std::exp((top[i].first - max_l) * inv_t);
+            sum_p += probs[i];
+        }
+        for (float& p : probs) p /= std::max(1e-12f, sum_p);
+
+        size_t keep = probs.size();
+        if (sp.min_p > 0.0f) {
+            const float thresh = probs[0] * sp.min_p;
+            keep = 1;
+            while (keep < probs.size() && probs[keep] >= thresh) ++keep;
+        }
+        if (sp.top_p < 1.0f) {
+            float cum = 0.0f;
+            size_t pk = 0;
+            while (pk < keep) {
+                cum += probs[pk];
+                ++pk;
+                if (cum >= sp.top_p) break;
+            }
+            keep = std::max<size_t>(1, pk);
+        }
+        float renorm = 0.0f;
+        for (size_t i = 0; i < keep; ++i) renorm += probs[i];
+        std::uniform_real_distribution<float> dist(0.0f, renorm);
+        float u = dist(rng);
+        float acc = 0.0f;
+        for (size_t i = 0; i < keep; ++i) {
+            acc += probs[i];
+            if (u <= acc) return top[i].second;
+        }
+        return top[keep - 1].second;
+    }
+
     int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
         const int n = (int) prompt.size();
         for (int i = 0; i < n; i += max_chunk) {
@@ -1687,16 +1793,33 @@ int run(int argc, char** argv) {
             std::istringstream iss(line.size() > 4 ? line.substr(4) : "");
             int req_new = 0;
             iss >> req_new;
+            Engine::SampleParams sp;
             std::vector<int32_t> sprompt;
             std::string tok;
             while (iss >> tok) {
-                if (tok.find('=') != std::string::npos) continue;
+                const size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    const std::string k = tok.substr(0, eq);
+                    const std::string v = tok.substr(eq + 1);
+                    if (k == "temperature" || k == "temp") sp.temperature = std::stof(v);
+                    else if (k == "top_p") sp.top_p = std::stof(v);
+                    else if (k == "top_k") sp.top_k = std::stoi(v);
+                    else if (k == "min_p") sp.min_p = std::stof(v);
+                    else if (k == "penalty_repeat" || k == "repeat_penalty") sp.penalty_repeat = std::stof(v);
+                    else if (k == "penalty_freq") sp.penalty_freq = std::stof(v);
+                    else if (k == "penalty_present") sp.penalty_present = std::stof(v);
+                    else if (k == "seed") { sp.seed = std::stoull(v); sp.has_seed = true; }
+                    continue;
+                }
                 std::stringstream ss(tok);
                 std::string item;
                 while (std::getline(ss, item, ',')) {
                     if (!item.empty()) sprompt.push_back(std::atoi(item.c_str()));
                 }
             }
+            std::mt19937_64 rng(sp.has_seed ? sp.seed : std::random_device{}());
+            std::vector<float> h_logits;
+            const bool do_sample = sp.active();
             if (sprompt.empty()) {
                 std::printf("DONE 0 0 0 0 stop\n");
                 std::fflush(stdout);
@@ -1758,6 +1881,7 @@ int run(int argc, char** argv) {
                 next_tok = eng.prefill_slice_and_sample(sprompt.data() + reuse, fresh, reuse, n_p, t_pp0);
                 live_tokens.insert(live_tokens.end(), sprompt.begin() + reuse, sprompt.end());
             }
+            if (do_sample) next_tok = eng.sample_logits_host(sp, live_tokens, h_logits, rng);
             const double pp_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
             save_ckpt(live_tokens);
 
@@ -1774,7 +1898,14 @@ int run(int argc, char** argv) {
 
             if (limit > 0 && emit_tok(next_tok)) {
                 std::vector<int32_t> tmp_gen;
-                if (use_mtp && model.mtp.loaded) {
+                if (do_sample) {
+                    while (emitted < limit) {
+                        live_tokens.push_back(next_tok);
+                        eng.forward_tokens(&next_tok, 1, true, false);
+                        next_tok = eng.sample_logits_host(sp, live_tokens, h_logits, rng);
+                        if (!emit_tok(next_tok)) break;
+                    }
+                } else if (use_mtp && model.mtp.loaded) {
                     while (emitted < limit) {
                         const int32_t anchor = next_tok;
                         tmp_gen.clear();
