@@ -198,6 +198,7 @@ struct DFly2Runtime {
     // MLA KV Share scratch (Milestone 14-3)
     float *mla_q_rope = nullptr, *mla_q_lat = nullptr, *mla_pacc = nullptr, *mla_lse = nullptr, *mla_ctx = nullptr;
     __half *mla_q_nope_f16 = nullptr, *mla_out_lat_f16 = nullptr;
+    int mla_max_rank = strata::qsa27b::kMlaRank;
     __half* x16 = nullptr;
     void* q8_buf = nullptr;
     bool use_q8 = false;
@@ -327,8 +328,10 @@ struct DFly2Runtime {
         return d;
     }
 
-    bool load(const std::string& path, std::string& err, bool quant_q8 = false) {
+    bool load(const std::string& path, std::string& err, bool quant_q8 = false,
+              int max_mla_rank = strata::qsa27b::kMlaRank) {
         use_q8 = quant_q8;
+        mla_max_rank = max_mla_rank > 0 ? max_mla_rank : strata::qsa27b::kMlaRank;
         std::vector<uint8_t> buf;
         std::map<std::string, SfTensor> ts;
         size_t data_base = 0;
@@ -412,9 +415,9 @@ struct DFly2Runtime {
         pl = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
         mla_q_rope      = (float*) dalloc((size_t) B * H * n_rot * 4);
         mla_q_nope_f16  = (__half*) dalloc((size_t) B * H * (HD - n_rot) * 2);
-        mla_q_lat       = (float*) dalloc((size_t) B * H * kMlaRank * 4);
-        mla_pacc        = (float*) dalloc((size_t) B * H * kQsaAttnSplits * kMlaRank * 4);
-        mla_out_lat_f16 = (__half*) dalloc((size_t) B * H * kMlaRank * 2);
+        mla_q_lat       = (float*) dalloc((size_t) B * H * mla_max_rank * 4);
+        mla_pacc        = (float*) dalloc((size_t) B * H * kQsaAttnSplits * mla_max_rank * 4);
+        mla_out_lat_f16 = (__half*) dalloc((size_t) B * H * mla_max_rank * 2);
         mla_lse         = (float*) dalloc((size_t) B * H * 4);
         mla_ctx         = (float*) dalloc((size_t) B * H * HD * 4);
         x16 = (__half*) dalloc((size_t) B * FF * 2);
@@ -556,6 +559,7 @@ struct DFly2Runtime {
                               uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
                               float* const ir_paired[3],
                               const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
+                              const int paired_ranks[3],
                               int32_t* const snap_top[3], const int32_t snap_nsel[3],
                               int anchor, int ctx, bool kv_q8, bool krope_q8) {
         if (has_inj && d_last_hidden != nullptr) {
@@ -584,26 +588,27 @@ struct DFly2Runtime {
                 H, HKV, HD, n_rot, anchor, rope_base, eps);
 
             // 1. Pack Q -> Absorb via target w_kb_paired[i]
+            const int R = paired_ranks[i];
             k_dfly2_mla_pack_q<<<dim3(H, B), HD, 0, st>>>(q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, B);
             cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G * B, nope_dim,
-                &one, w_kb_paired[i], CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, R, G * B, nope_dim,
+                &one, w_kb_paired[i], CUDA_R_16F, nope_dim, (long long) R * nope_dim,
                 mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * B) * nope_dim,
-                &zero, mla_q_lat, CUDA_R_32F, kMlaRank, (long long) (G * B) * kMlaRank,
+                &zero, mla_q_lat, CUDA_R_32F, R, (long long) (G * B) * R,
                 HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
             // 2. Context-only Split-K MLA attention -> out_lat + lse_ctx
-            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), kMlaRank, 0, st>>>(
+            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), R, 0, st>>>(
                 mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
-                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8);
-            k_dfly2_mla_ctx_merge_lse<<<H * B, kMlaRank, 0, st>>>(
-                mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B);
+                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, R);
+            k_dfly2_mla_ctx_merge_lse<<<H * B, R, 0, st>>>(
+                mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B, R);
 
             // 3. Reconstruct 256-dim context values via target w_vb_paired[i], then 2-part LSE merge with k_blk/v_blk
             cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * B, kMlaRank,
-                &one, w_vb_paired[i], CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
-                mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * B) * kMlaRank,
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * B, R,
+                &one, w_vb_paired[i], CUDA_R_16F, R, (long long) HD * R,
+                mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * B) * R,
                 &zero, mla_ctx, CUDA_R_32F, HD, (long long) (G * B) * HD,
                 HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             k_dfly2_mla_lse_merge_blk_gate<<<dim3(H, B), HD, 0, st>>>(
@@ -632,6 +637,7 @@ struct DFly2Runtime {
                                  int slot_idx, const float* d_prev_emb,
                                  uint8_t* c_kv_l59, uint8_t* kr_l59, float* ir_l59,
                                  const __half* w_kb_l59, const __half* w_vb_l59,
+                                 int rank_l59,
                                  int32_t* snap_top_l59, int32_t snap_nsel_l59,
                                  int anchor, int ctx, bool kv_q8, bool krope_q8) {
         const float* h_k = h_blk + (size_t) slot_idx * N;
@@ -659,22 +665,22 @@ struct DFly2Runtime {
 
             k_dfly2_mla_pack_q<<<dim3(H, 1), HD, 0, st>>>(corr_q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, 1);
             cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G, nope_dim,
-                &one, w_kb_l59, CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, rank_l59, G, nope_dim,
+                &one, w_kb_l59, CUDA_R_16F, nope_dim, (long long) rank_l59 * nope_dim,
                 mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) G * nope_dim,
-                &zero, mla_q_lat, CUDA_R_32F, kMlaRank, (long long) G * kMlaRank,
+                &zero, mla_q_lat, CUDA_R_32F, rank_l59, (long long) G * rank_l59,
                 HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
-            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), kMlaRank, 0, st>>>(
+            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), rank_l59, 0, st>>>(
                 mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
-                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8);
-            k_dfly2_mla_ctx_merge_lse<<<H, kMlaRank, 0, st>>>(
-                mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1);
+                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, rank_l59);
+            k_dfly2_mla_ctx_merge_lse<<<H, rank_l59, 0, st>>>(
+                mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1, rank_l59);
 
             cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G, kMlaRank,
-                &one, w_vb_l59, CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
-                mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) G * kMlaRank,
+                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G, rank_l59,
+                &one, w_vb_l59, CUDA_R_16F, rank_l59, (long long) HD * rank_l59,
+                mla_out_lat_f16, CUDA_R_16F, rank_l59, (long long) G * rank_l59,
                 &zero, mla_ctx, CUDA_R_32F, HD, (long long) G * HD,
                 HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 

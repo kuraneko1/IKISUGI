@@ -1548,26 +1548,28 @@ __global__ void k_f32_to_f16_flat(const float* __restrict__ src, __half* __restr
 }
 
 // Write compressed MLA KV cache:
-//  - Quantizes c_raw [T, 384] -> Q4_0 (216 B/tok) or Q8_0 (408 B/tok) into mla_c_kv
+//  - Quantizes c_raw [T, mla_rank] -> Q4_0 or Q8_0 into mla_c_kv
 //  - Computes exact pre-quant FP32 inv_rms[g] from (kr_raw[t,g,:64], u_raw[g,t,:192]) -> mla_k_inv_rms
-//  - Applies k_norm[:64] + RoPE to kr_raw -> F16 into mla_k_rope [HKV, ctx, 64]
+//  - Applies k_norm[:64] + RoPE to kr_raw -> F16/Q8_0 into mla_k_rope [HKV, ctx, 64]
 __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __restrict__ kr_raw,
                                const float* __restrict__ u_raw, const float* __restrict__ kw,
                                uint8_t* __restrict__ c_kv_cache, uint8_t* __restrict__ k_rope_cache,
                                float* __restrict__ k_inv_rms_cache,
                                const int32_t* __restrict__ d_pos, int T, int ctx, int HKV, int HD, int n_rot,
-                               float base, float eps, bool use_q8, bool krope_q8) {
+                               float base, float eps, bool use_q8, bool krope_q8, int mla_rank) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
     if (pos >= ctx) return;
 
-    const int tid = threadIdx.x;   // 0..383 (12 warps)
-    const int warp = tid >> 5;     // 0..11
-    const int lane = tid & 31;     // 0..31
+    const int tid = threadIdx.x;   // 0..mla_rank-1
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q4_row_bytes = (mla_rank / 32) * 18;
+    const int q8_row_bytes = (mla_rank / 32) * 34;
 
-    // Step A: Quantize c_raw[t, 0..383] (1 warp per 32-element block)
-    const float x = c_raw[(size_t) t * kMlaRank + tid];
+    // Step A: Quantize c_raw[t, 0..mla_rank-1] (1 warp per 32-element block)
+    const float x = c_raw[(size_t) t * mla_rank + tid];
     if (!use_q8) {
         // GGML Q4_0: 18 B/block (2B fp16 d + 16B nibbles)
         float mx = x;
@@ -1584,7 +1586,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         int q = (int) floorf(x * inv_d + 8.5f);
         q = q < 0 ? 0 : (q > 15 ? 15 : q);
         const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
-        uint8_t* dst = c_kv_cache + (size_t) pos * kMlaQ4RowBytes + (size_t) warp * 18;
+        uint8_t* dst = c_kv_cache + (size_t) pos * q4_row_bytes + (size_t) warp * 18;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1603,7 +1605,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
         int q = (int) rintf(x * inv_d);
         q = q < -128 ? -128 : (q > 127 ? 127 : q);
-        uint8_t* dst = c_kv_cache + (size_t) pos * kMlaQ8RowBytes + (size_t) warp * 34;
+        uint8_t* dst = c_kv_cache + (size_t) pos * q8_row_bytes + (size_t) warp * 34;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1676,21 +1678,21 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
     }
 }
 
-// Split-K Sparse Absorbed MLA Attention (384 threads = 12 warps, 1 warp per Q4_0/Q8_0 block!)
+// Split-K Sparse Absorbed MLA Attention (mla_rank threads = mla_rank/32 warps, 1 warp per Q4_0/Q8_0 block)
 // Zero register spill (1 acc reg/thread), zero 4-byte misalignment, FP32 inv_rms.
 __global__ void k_qsa_mla_sparse_attn_part(
     const float* __restrict__ q_rope,         // [T, H, 64]
-    const float* __restrict__ q_lat,          // [HKV, G*T, 384]
-    const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
+    const float* __restrict__ q_lat,          // [HKV, G*T, mla_rank]
+    const uint8_t* __restrict__ c_kv_cache,   // [ctx, q4_row_bytes or q8_row_bytes]
     const uint8_t* __restrict__ k_rope_cache, // [HKV, ctx, 68 (Q8_0) or 128 (F16)]
     const float* __restrict__ k_inv_rms,      // [HKV, ctx]
     const int32_t* __restrict__ top_blocks,
     const int32_t* __restrict__ n_sel_arr,
-    float* __restrict__ pacc,                 // [H*T*splits, 384]
+    float* __restrict__ pacc,                 // [H*T*splits, mla_rank]
     float* __restrict__ pm,                   // [H*T*splits]
     float* __restrict__ pl,                   // [H*T*splits]
     const int32_t* __restrict__ d_pos,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -1702,11 +1704,13 @@ __global__ void k_qsa_mla_sparse_attn_part(
     const int gh = h % G;
     const int pos = pos0 + t;
 
-    const int i = threadIdx.x;  // 0..383
-    const int warp = i >> 5;    // 0..11
-    const int lane = i & 31;    // 0..31
+    const int i = threadIdx.x;  // 0..mla_rank-1
+    const int warp = i >> 5;
+    const int lane = i & 31;
+    const int q4_row_bytes = (mla_rank / 32) * 18;
+    const int q8_row_bytes = (mla_rank / 32) * 34;
 
-    const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * kMlaRank + i];
+    const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * mla_rank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
     const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
@@ -1726,14 +1730,14 @@ __global__ void k_qsa_mla_sparse_attn_part(
     auto attend_token = [&](int p) {
         float c_val;
         if (!use_q8) {
-            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+            const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             const uint8_t qb = blk[2 + (lane & 15)];
             const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
             c_val = (float) (q - 8) * d;
         } else {
-            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+            const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             c_val = (float) ((int8_t) blk[2 + lane]) * d;
@@ -1774,19 +1778,19 @@ __global__ void k_qsa_mla_sparse_attn_part(
     }
 
     const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
-    pacc[pidx * kMlaRank + i] = acc;
+    pacc[pidx * mla_rank + i] = acc;
     if (i == 0) {
         pm[pidx] = m_max;
         pl[pidx] = l_sum;
     }
 }
 
-// Merge Split-K MLA latent outputs into F16 [HKV, G*T, 384] (grouped by KV head for cuBLAS W_uv)
+// Merge Split-K MLA latent outputs into F16 [HKV, G*T, mla_rank] (grouped by KV head for cuBLAS W_uv)
 __global__ void k_qsa_mla_sparse_attn_merge(const float* __restrict__ pacc, const float* __restrict__ pm,
                                             const float* __restrict__ pl, __half* __restrict__ out_lat_f16,
-                                            int H, int HKV, int T) {
+                                            int H, int HKV, int T, int mla_rank) {
     const int row = blockIdx.x;
-    const int i = threadIdx.x;  // 0..383
+    const int i = threadIdx.x;  // 0..mla_rank-1
     const int t = row / H;
     const int h = row % H;
     const int G = H / HKV;
@@ -1807,11 +1811,11 @@ __global__ void k_qsa_mla_sparse_attn_merge(const float* __restrict__ pacc, cons
         if (lsp > 0.0f) {
             const float w = __expf(pm[base + sp] - m_all);
             l_all += lsp * w;
-            acc += pacc[(base + sp) * kMlaRank + i] * w;
+            acc += pacc[(base + sp) * mla_rank + i] * w;
         }
     }
     const float o = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
-    out_lat_f16[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * kMlaRank + i] = __float2half(o);
+    out_lat_f16[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * mla_rank + i] = __float2half(o);
 }
 
 // Unpack cuBLAS ctx [HKV, G*T, 256] -> multiply sigmoid(gate) -> att [T, H, 256]
@@ -1852,15 +1856,15 @@ __global__ void k_dfly2_mla_pack_q(const float* __restrict__ q, float* __restric
 // DFly2 Context-Only Split-K MLA Attention over [0 .. anchor - 1] (used by both Backbone B=6 and Correction B=1)
 __global__ void k_dfly2_mla_ctx_part(
     const float* __restrict__ q_rope,         // [B, H, 64]
-    const float* __restrict__ q_lat,          // [HKV, G*B, 384]
-    const uint8_t* __restrict__ c_kv_cache,   // [ctx, 216 or 408]
+    const float* __restrict__ q_lat,          // [HKV, G*B, mla_rank]
+    const uint8_t* __restrict__ c_kv_cache,   // [ctx, q4_row_bytes or q8_row_bytes]
     const uint8_t* __restrict__ k_rope_cache, // [HKV, ctx, 68 (Q8_0) or 128 (F16)]
     const float* __restrict__ k_inv_rms,      // [HKV, ctx]
     const int32_t* __restrict__ snap_top,
     int32_t snap_nsel, int anchor, int B,
-    float* __restrict__ pacc,                 // [B*H*splits, 384]
+    float* __restrict__ pacc,                 // [B*H*splits, mla_rank]
     float* __restrict__ pm, float* __restrict__ pl,
-    int H, int HKV, int ctx, float scale, bool use_q8, bool krope_q8) {
+    int H, int HKV, int ctx, float scale, bool use_q8, bool krope_q8, int mla_rank) {
     __shared__ float sh[32];
     const int sp = blockIdx.x;
     const int row = blockIdx.y;
@@ -1870,11 +1874,13 @@ __global__ void k_dfly2_mla_ctx_part(
     const int kvh = h / G;
     const int gh = h % G;
 
-    const int i = threadIdx.x;  // 0..383
+    const int i = threadIdx.x;  // 0..mla_rank-1
     const int warp = i >> 5;
     const int lane = i & 31;
+    const int q4_row_bytes = (mla_rank / 32) * 18;
+    const int q8_row_bytes = (mla_rank / 32) * 34;
 
-    const float ql_i = q_lat[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * kMlaRank + i];
+    const float ql_i = q_lat[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * mla_rank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
     const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
@@ -1893,14 +1899,14 @@ __global__ void k_dfly2_mla_ctx_part(
         if (p < 0 || p >= anchor) return;
         float c_val;
         if (!use_q8) {
-            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+            const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             const uint8_t qb = blk[2 + (lane & 15)];
             const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
             c_val = (float) (q - 8) * d;
         } else {
-            const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+            const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             c_val = (float) ((int8_t) blk[2 + lane]) * d;
@@ -1941,19 +1947,19 @@ __global__ void k_dfly2_mla_ctx_part(
     }
 
     const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
-    pacc[pidx * kMlaRank + i] = acc;
+    pacc[pidx * mla_rank + i] = acc;
     if (i == 0) {
         pm[pidx] = m_max;
         pl[pidx] = l_sum;
     }
 }
 
-// Merge Split-K MLA context into F16 out_lat [HKV, G*B, 384] + FP32 lse_ctx [B*H] (-INFINITY if empty!)
+// Merge Split-K MLA context into F16 out_lat [HKV, G*B, mla_rank] + FP32 lse_ctx [B*H] (-INFINITY if empty!)
 __global__ void k_dfly2_mla_ctx_merge_lse(const float* __restrict__ pacc, const float* __restrict__ pm,
                                           const float* __restrict__ pl, __half* __restrict__ out_lat_f16,
-                                          float* __restrict__ lse_ctx, int H, int HKV, int B) {
+                                          float* __restrict__ lse_ctx, int H, int HKV, int B, int mla_rank) {
     const int row = blockIdx.x;
-    const int i = threadIdx.x;  // 0..383
+    const int i = threadIdx.x;  // 0..mla_rank-1
     const int t = row / H;
     const int h = row % H;
     const int G = H / HKV;
@@ -1974,12 +1980,12 @@ __global__ void k_dfly2_mla_ctx_merge_lse(const float* __restrict__ pacc, const 
         if (lsp > 0.0f) {
             const float w = __expf(pm[base + sp] - m_all);
             l_all += lsp * w;
-            acc += pacc[(base + sp) * kMlaRank + i] * w;
+            acc += pacc[(base + sp) * mla_rank + i] * w;
         }
     }
     // P0-6 empty-context guard: output 0.0f and -INFINITY to prevent 0 * NaN
     const float o = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
-    out_lat_f16[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * kMlaRank + i] = __float2half(o);
+    out_lat_f16[(((size_t) kvh * (G * B)) + (size_t) t * G + gh) * mla_rank + i] = __float2half(o);
     if (i == 0 && lse_ctx != nullptr) {
         lse_ctx[row] = (l_all > 0.0f) ? (m_all + logf(l_all)) : (-INFINITY);
     }
@@ -2077,27 +2083,29 @@ __global__ void k_dfly2_mla_corr_add_pre(
 
 // Milestone 14-6: Volta Tensor-Core Dense MLA Prefill helpers (L_cur <= kMaxDenseL)
 __global__ void k_mla_tc_dequant_c(const uint8_t* __restrict__ c_kv_cache, __half* __restrict__ c_f16,
-                                   int L_cur, bool use_q8) {
+                                   int L_cur, bool use_q8, int mla_rank) {
     const int p = blockIdx.x;
     if (p >= L_cur) return;
-    const int i = threadIdx.x;  // 0..383
+    const int i = threadIdx.x;  // 0..mla_rank-1
     const int warp = i >> 5;
     const int lane = i & 31;
+    const int q4_row_bytes = (mla_rank / 32) * 18;
+    const int q8_row_bytes = (mla_rank / 32) * 34;
     float c_val;
     if (!use_q8) {
-        const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ4RowBytes + (size_t) warp * 18;
+        const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
         const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
         const float d = __half2float(__ushort_as_half(raw));
         const uint8_t qb = blk[2 + (lane & 15)];
         const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
         c_val = (float) (q - 8) * d;
     } else {
-        const uint8_t* blk = c_kv_cache + (size_t) p * kMlaQ8RowBytes + (size_t) warp * 34;
+        const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
         const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
         const float d = __half2float(__ushort_as_half(raw));
         c_val = (float) ((int8_t) blk[2 + lane]) * d;
     }
-    c_f16[(size_t) p * kMlaRank + i] = __float2half(c_val);
+    c_f16[(size_t) p * mla_rank + i] = __float2half(c_val);
 }
 
 __global__ void k_mla_tc_dequant_kr(const uint8_t* __restrict__ k_rope_cache, __half* __restrict__ kr_f16,

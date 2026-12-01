@@ -74,10 +74,11 @@ struct Layer {
     const float* k_norm = nullptr;  // [256] f32
 
     // QSA-MLA weights (Milestone 14)
-    Mat w_dkv, w_kr;                       // [5120, 384], [5120, 256]
-    const __half* w_kb_f16 = nullptr;      // [4, 384, 192] fused w_uk_gamma^T
-    const __half* w_uk_raw_f16 = nullptr;  // [4, 192, 384] unfused w_uk (for pre-quant inv_rms)
-    const __half* w_vb_f16 = nullptr;      // [4, 256, 384] w_uv
+    Mat w_dkv, w_kr;                       // [5120, R], [5120, 256]
+    const __half* w_kb_f16 = nullptr;      // [4, R, 192] fused w_uk_gamma^T
+    const __half* w_uk_raw_f16 = nullptr;  // [4, 192, R] unfused w_uk (for pre-quant inv_rms)
+    const __half* w_vb_f16 = nullptr;      // [4, 256, R] w_uv
+    int mla_rank = 0;
 
     // QSA v2 Indexer weights (f32)
     const float* idx_q_proj = nullptr;      // [512, N]
@@ -116,6 +117,7 @@ struct Model {
 
     bool is_mla = false;
     int mla_rank = 0;
+    int mla_max_rank = 0;
     int mla_rope_heads = 0;
 
     float eps = 1e-6f;
@@ -275,8 +277,8 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
     if (m.mla_rank > 0) {
         m.is_mla = true;
         m.mla_rope_heads = get_u("attention.mla_num_rope_heads", m.n_head_kv);
-        if (m.mla_rank != kMlaRank || m.mla_rope_heads != m.n_head_kv) {
-            err = "unsupported MLA config (expected rank=384, rope_heads=n_head_kv)";
+        if (m.mla_rope_heads != m.n_head_kv) {
+            err = "unsupported MLA config (expected rope_heads=n_head_kv)";
             return false;
         }
     }
@@ -366,6 +368,12 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
                 y.wv = mat(L("attn_v.weight"));
             } else {
                 y.w_dkv = mat(L("attn_kv_a_mqa.weight"));
+                y.mla_rank = y.w_dkv.n_out;
+                if (y.mla_rank <= 0 || (y.mla_rank % 32) != 0 || y.mla_rank > 1024) {
+                    err = "unsupported per-layer MLA rank at layer " + std::to_string(l) + ": " + std::to_string(y.mla_rank);
+                    return false;
+                }
+                if (y.mla_rank > m.mla_max_rank) m.mla_max_rank = y.mla_rank;
                 y.w_kr = mat(L("attn_k_rope.weight"));
                 size_t skb = 0, svb = 0, skn = 0;
                 const auto* tkb = find(L("attn_k_b.weight"), skb);
@@ -375,17 +383,22 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
                 auto h_kb = dequant_to_host_f32(*tkb, gm.shard(skb).tensor_data(*tkb));
                 auto h_vb = dequant_to_host_f32(*tvb, gm.shard(svb).tensor_data(*tvb));
                 auto h_kn = dequant_to_host_f32(*tkn, gm.shard(skn).tensor_data(*tkn));
+                const int nope_dim = m.head_dim - m.n_rot;
+                if (h_kb.size() != (size_t) m.n_head_kv * nope_dim * y.mla_rank ||
+                    h_vb.size() != (size_t) m.n_head_kv * m.head_dim * y.mla_rank) {
+                    err = "MLA projection shape mismatch at layer " + std::to_string(l);
+                    return false;
+                }
                 y.w_kb_f16 = upload_f16_vec(m, h_kb);
                 y.w_vb_f16 = upload_f16_vec(m, h_vb);
-                // Reconstruct unfused w_uk_raw [4, 192, 384] from fused w_kb [4, 384, 192] / gamma_nope
-                const int nope_dim = m.head_dim - m.n_rot;
-                std::vector<float> h_uk_raw((size_t) m.n_head_kv * nope_dim * m.mla_rank);
+                // Reconstruct unfused w_uk_raw [4, 192, R] from fused w_kb [4, R, 192] / gamma_nope
+                std::vector<float> h_uk_raw((size_t) m.n_head_kv * nope_dim * y.mla_rank);
                 for (int g = 0; g < m.n_head_kv; ++g) {
-                    for (int c = 0; c < m.mla_rank; ++c) {
+                    for (int c = 0; c < y.mla_rank; ++c) {
                         for (int d = 0; d < nope_dim; ++d) {
                             const float gn = h_kn[m.n_rot + d];
-                            h_uk_raw[((size_t) g * nope_dim + d) * m.mla_rank + c] =
-                                h_kb[((size_t) g * m.mla_rank + c) * nope_dim + d] / gn;
+                            h_uk_raw[((size_t) g * nope_dim + d) * y.mla_rank + c] =
+                                h_kb[((size_t) g * y.mla_rank + c) * nope_dim + d] / gn;
                         }
                     }
                 }
@@ -589,9 +602,15 @@ public:
             mla_c_kv.resize((size_t) m->n_qsa);
             mla_k_rope.resize((size_t) m->n_qsa);
             mla_k_inv_rms.resize((size_t) m->n_qsa);
-            const size_t c_row_bytes = mla_kv_q8 ? (size_t) kMlaQ8RowBytes : (size_t) kMlaQ4RowBytes;
             const size_t kr_row_bytes = mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
-            for (int i = 0; i < m->n_qsa; ++i) {
+            size_t total_c_bytes = 0;
+            int rank_sum = 0;
+            for (const Layer& ly : m->layers) {
+                if (!ly.is_qsa) continue;
+                const int i = ly.qsa_idx;
+                const size_t c_row_bytes = mla_kv_q8 ? (size_t) (ly.mla_rank / 32) * 34 : (size_t) (ly.mla_rank / 32) * 18;
+                total_c_bytes += (size_t) ctx * c_row_bytes;
+                rank_sum += ly.mla_rank;
                 mla_c_kv[i] = (uint8_t*) dalloc((size_t) ctx * c_row_bytes);
                 mla_k_rope[i] = (uint8_t*) dalloc((size_t) HKV * ctx * kr_row_bytes);
                 mla_k_inv_rms[i] = (float*) dalloc((size_t) HKV * ctx * 4);
@@ -599,23 +618,24 @@ public:
                 idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
             }
             const int nope_dim = HD - m->n_rot;
-            mla_c_raw       = (float*) dalloc((size_t) T * kMlaRank * 4);
-            mla_c_f16       = (__half*) dalloc((size_t) T * kMlaRank * 2);
+            const int max_r = m->mla_max_rank > 0 ? m->mla_max_rank : kMlaRank;
+            mla_c_raw       = (float*) dalloc((size_t) T * max_r * 4);
+            mla_c_f16       = (__half*) dalloc((size_t) T * max_r * 2);
             mla_kr_raw      = (float*) dalloc((size_t) T * HKV * m->n_rot * 4);
             mla_u_f32       = (float*) dalloc((size_t) HKV * T * nope_dim * 4);
             mla_q_rope      = (float*) dalloc((size_t) T * H * m->n_rot * 4);
             mla_q_nope_f16  = (__half*) dalloc((size_t) H * T * nope_dim * 2);
-            mla_q_lat_f32   = (float*) dalloc((size_t) H * T * kMlaRank * 4);
-            mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * kMlaRank * 4);
-            mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
+            mla_q_lat_f32   = (float*) dalloc((size_t) H * T * max_r * 4);
+            mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * max_r * 4);
+            mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * max_r * 2);
             mla_ctx_f32     = (float*) dalloc((size_t) H * T * HD * 4);
-            mla_tc_c_f16    = (__half*) dalloc((size_t) kMaxDenseL * kMlaRank * 2);
+            mla_tc_c_f16    = (__half*) dalloc((size_t) kMaxDenseL * max_r * 2);
             mla_tc_kr_f16   = (__half*) dalloc((size_t) HKV * kMaxDenseL * 64 * 2);
             mla_tc_qr_f16   = (__half*) dalloc((size_t) H * T * 64 * 2);
-            mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * kMlaRank * 2);
-            const double kv_gib = (double) m->n_qsa * ctx * (c_row_bytes + HKV * kr_row_bytes + HKV * 4) / (1024.0 * 1024.0 * 1024.0);
-            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
-                         m->mla_rank, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
+            mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * max_r * 2);
+            const double kv_gib = ((double) total_c_bytes + (double) m->n_qsa * ctx * (HKV * kr_row_bytes + HKV * 4)) / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (avg_rank=%.1f, max_rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
+                         (double) rank_sum / m->n_qsa, max_r, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
         } else {
             for (int i = 0; i < m->n_qsa; ++i) {
                 kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
@@ -845,6 +865,7 @@ public:
                     qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
                     H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
             } else {
+                const int R = L.mla_rank;
                 const int nope_dim = HD - m->n_rot;
                 const float one = 1.0f, zero = 0.0f;
                 apply(L.w_dkv, mla_c_raw, T);
@@ -852,22 +873,22 @@ public:
                 k_mla_q_prep<<<dim3(H, T), kThreads, 0, st>>>(
                     qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
                     H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps);
-                k_f32_to_f16_flat<<<grid1((int64_t) T * kMlaRank), kThreads, 0, st>>>(
-                    mla_c_raw, mla_c_f16, (int64_t) T * kMlaRank);
+                k_f32_to_f16_flat<<<grid1((int64_t) T * R), kThreads, 0, st>>>(
+                    mla_c_raw, mla_c_f16, (int64_t) T * R);
                 // Pre-quant u_raw = w_uk_raw_f16 @ c_raw for Exact KNorm inv_rms
                 if (cublasGemmStridedBatchedEx(
-                        blas, CUBLAS_OP_T, CUBLAS_OP_N, nope_dim, T, kMlaRank,
-                        &one, L.w_uk_raw_f16, CUDA_R_16F, kMlaRank, (long long) nope_dim * kMlaRank,
-                        mla_c_f16, CUDA_R_16F, kMlaRank, 0LL,
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, nope_dim, T, R,
+                        &one, L.w_uk_raw_f16, CUDA_R_16F, R, (long long) nope_dim * R,
+                        mla_c_f16, CUDA_R_16F, R, 0LL,
                         &zero, mla_u_f32, CUDA_R_32F, nope_dim, (long long) T * nope_dim,
                         HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                     std::fprintf(stderr, "strata-qsa27b: MLA cublas u_raw failed\n");
                     std::exit(1);
                 }
-                k_mla_kv_write<<<T, kMlaRank, 0, st>>>(
+                k_mla_kv_write<<<T, R, 0, st>>>(
                     mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
                     mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8);
+                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R);
             }
 
             // QSA v2 Indexer
@@ -920,15 +941,16 @@ public:
             }
 
             if (m->is_mla) {
+                const int R = L.mla_rank;
                 const int G = H / HKV;
                 const int nope_dim = HD - m->n_rot;
                 const float one = 1.0f, zero = 0.0f;
                 // 1. Query absorption: q_lat = w_kb_f16 @ q_nope_f16
                 if (cublasGemmStridedBatchedEx(
-                        blas, CUBLAS_OP_T, CUBLAS_OP_N, kMlaRank, G * T, nope_dim,
-                        &one, L.w_kb_f16, CUDA_R_16F, nope_dim, (long long) kMlaRank * nope_dim,
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, R, G * T, nope_dim,
+                        &one, L.w_kb_f16, CUDA_R_16F, nope_dim, (long long) R * nope_dim,
                         mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * T) * nope_dim,
-                        &zero, mla_q_lat_f32, CUDA_R_32F, kMlaRank, (long long) (G * T) * kMlaRank,
+                        &zero, mla_q_lat_f32, CUDA_R_32F, R, (long long) (G * T) * R,
                         HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                     std::fprintf(stderr, "strata-qsa27b: MLA cublas q_lat failed\n");
                     std::exit(1);
@@ -937,15 +959,15 @@ public:
                 if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
                     const int L_cur = p0 + T;
                     const float sc = 1.0f / sqrtf((float) HD);
-                    k_mla_tc_dequant_c<<<L_cur, kMlaRank, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8);
+                    k_mla_tc_dequant_c<<<L_cur, R, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8, R);
                     k_mla_tc_dequant_kr<<<dim3(L_cur, HKV), 64, 0, st>>>(mla_k_rope[qi], mla_tc_kr_f16, HKV, L_cur, ctx, mla_krope_q8);
                     k_mla_tc_pack_qr<<<dim3(H, T), 64, 0, st>>>(mla_q_rope, mla_tc_qr_f16, H, HKV, T);
-                    k_f32_to_f16_flat<<<grid1((int64_t) H * T * kMlaRank), kThreads, 0, st>>>(
-                        mla_q_lat_f32, mla_tc_ql_f16, (int64_t) H * T * kMlaRank);
+                    k_f32_to_f16_flat<<<grid1((int64_t) H * T * R), kThreads, 0, st>>>(
+                        mla_q_lat_f32, mla_tc_ql_f16, (int64_t) H * T * R);
                     if (cublasGemmStridedBatchedEx(
-                            blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, kMlaRank,
-                            &sc, mla_tc_c_f16, CUDA_R_16F, kMlaRank, 0LL,
-                            mla_tc_ql_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                            blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, R,
+                            &sc, mla_tc_c_f16, CUDA_R_16F, R, 0LL,
+                            mla_tc_ql_f16, CUDA_R_16F, R, (long long) (G * T) * R,
                             &zero, attn_s_f32, CUDA_R_32F, L_cur, (long long) (G * T) * L_cur,
                             HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                         std::fprintf(stderr, "strata-qsa27b: MLA TC cublas QK_lat failed\n");
@@ -963,27 +985,27 @@ public:
                     k_mla_tc_causal_softmax<<<H * T, 256, 0, st>>>(
                         attn_s_f32, mla_k_inv_rms[qi], attn_p_f16, T, G, L_cur, ctx, p0);
                     if (cublasGemmStridedBatchedEx(
-                            blas, CUBLAS_OP_N, CUBLAS_OP_N, kMlaRank, G * T, L_cur,
-                            &one, mla_tc_c_f16, CUDA_R_16F, kMlaRank, 0LL,
+                            blas, CUBLAS_OP_N, CUBLAS_OP_N, R, G * T, L_cur,
+                            &one, mla_tc_c_f16, CUDA_R_16F, R, 0LL,
                             attn_p_f16, CUDA_R_16F, L_cur, (long long) (G * T) * L_cur,
-                            &zero, mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                            &zero, mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * T) * R,
                             HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                         std::fprintf(stderr, "strata-qsa27b: MLA TC cublas PC failed\n");
                         std::exit(1);
                     }
                 } else {
-                    k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), kMlaRank, 0, st>>>(
+                    k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                         top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
-                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8);
-                    k_qsa_mla_sparse_attn_merge<<<H * T, kMlaRank, 0, st>>>(
-                        mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T);
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                    k_qsa_mla_sparse_attn_merge<<<H * T, R, 0, st>>>(
+                        mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T, R);
                 }
                 // 3. Value reconstruction: ctx = w_vb_f16 @ out_lat_f16
                 if (cublasGemmStridedBatchedEx(
-                        blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * T, kMlaRank,
-                        &one, L.w_vb_f16, CUDA_R_16F, kMlaRank, (long long) HD * kMlaRank,
-                        mla_out_lat_f16, CUDA_R_16F, kMlaRank, (long long) (G * T) * kMlaRank,
+                        blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * T, R,
+                        &one, L.w_vb_f16, CUDA_R_16F, R, (long long) HD * R,
+                        mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * T) * R,
                         &zero, mla_ctx_f32, CUDA_R_32F, HD, (long long) (G * T) * HD,
                         HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                     std::fprintf(stderr, "strata-qsa27b: MLA cublas v_proj failed\n");
@@ -1382,7 +1404,8 @@ public:
             float* ir_p[3]  = {mla_k_inv_rms[12], mla_k_inv_rms[13], mla_k_inv_rms[14]};
             const __half* wkb_p[3] = {m->layers[51].w_kb_f16, m->layers[55].w_kb_f16, m->layers[59].w_kb_f16};
             const __half* wvb_p[3] = {m->layers[51].w_vb_f16, m->layers[55].w_vb_f16, m->layers[59].w_vb_f16};
-            df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p,
+            const int paired_ranks[3] = {m->layers[51].mla_rank, m->layers[55].mla_rank, m->layers[59].mla_rank};
+            df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
                                     snap_top_blocks, snap_n_sel, pos, ctx, mla_kv_q8, mla_krope_q8);
         } else {
             __half* kc_p[3] = {kc[12], kc[13], kc[14]};
@@ -1405,7 +1428,7 @@ public:
             const auto tc0 = Clock::now();
             const float* dh = m->is_mla
                 ? df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
-                                     m->layers[59].w_kb_f16, m->layers[59].w_vb_f16,
+                                     m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
                                      snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8, mla_krope_q8)
                 : df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
                                  snap_top_blocks[2], snap_n_sel[2], pos, ctx);
@@ -1709,7 +1732,7 @@ int run(int argc, char** argv) {
 
     DFly2Runtime dfly2;
     if (!dfly2_path.empty()) {
-        if (!dfly2.load(dfly2_path, err, dfly2_q8)) {
+        if (!dfly2.load(dfly2_path, err, dfly2_q8, model.is_mla ? model.mla_max_rank : strata::qsa27b::kMlaRank)) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }
