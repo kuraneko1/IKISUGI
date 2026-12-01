@@ -985,11 +985,12 @@ __global__ void k_qsa_sparse_attn_merge_f16(const float* pacc, const float* pm, 
 __global__ void k_dfly2_prep_qkv_blk(const float* qg, const float* kx, const float* vx,
                                      const float* qw, const float* kw,
                                      float* q_out, float* gate_out, float* k_blk, float* v_blk,
-                                     int H, int HKV, int HD, int n_rot, int anchor, float base, float eps) {
+                                     int H, int HKV, int HD, int n_rot, int anchor, float base, float eps,
+                                     const int32_t* d_anchor = nullptr) {
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int head = blockIdx.x, s = blockIdx.y;
-    const int pos = anchor + s;
+    const int pos = (d_anchor ? *d_anchor : anchor) + s;
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) s * H + head) * 2 * HD : kx + ((size_t) s * HKV + head - H) * HD;
     const int i = threadIdx.x;
@@ -1019,11 +1020,12 @@ __global__ void k_dfly2_prep_qkv_blk(const float* qg, const float* kx, const flo
 }
 
 __global__ void k_dfly2_norm_rope(const float* in, const float* w, float* out,
-                                  int n_heads, int HD, int n_rot, int pos0, float base, float eps) {
+                                  int n_heads, int HD, int n_rot, int pos0, float base, float eps,
+                                  const int32_t* d_anchor = nullptr, int anchor_off = 0) {
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int h = blockIdx.x, s = blockIdx.y;
-    const int pos = pos0 + s;
+    const int pos = (d_anchor ? (*d_anchor + anchor_off) : pos0) + s;
     const int i = threadIdx.x;
     const float* src = in + ((size_t) s * n_heads + h) * HD;
     const float v0 = i < HD ? src[i] : 0.0f;
@@ -1048,10 +1050,13 @@ __global__ void k_dfly2_block_attn_part_f16(const float* q, const __half* kc, co
                                             const int32_t* top_blocks, int n_sel, int anchor,
                                             const float* k_blk, const float* v_blk, int B,
                                             float* pacc, float* pm, float* pl,
-                                            int H, int HKV, int ctx, float scale) {
+                                            int H, int HKV, int ctx, float scale,
+                                            const int32_t* d_nsel = nullptr, const int32_t* d_anchor = nullptr) {
     constexpr int HD = 256;
     __shared__ float qs[HD];
     __shared__ float sh[32];
+    if (d_nsel) n_sel = *d_nsel;
+    if (d_anchor) anchor = *d_anchor;
     const int sp = blockIdx.x;
     const int row = blockIdx.y;
     const int s = row / H, h = row % H;
@@ -1125,10 +1130,13 @@ __global__ void k_dfly2_block_attn_part_f16(const float* q, const __half* kc, co
 __global__ void k_dfly2_corr_ctx_part_f16(const float* q, const __half* kc, const __half* vc,
                                           const int32_t* top_blocks, int n_sel, int anchor,
                                           float* pacc, float* pm, float* pl,
-                                          int H, int HKV, int ctx, float scale) {
+                                          int H, int HKV, int ctx, float scale,
+                                          const int32_t* d_nsel = nullptr, const int32_t* d_anchor = nullptr) {
     constexpr int HD = 256;
     __shared__ float qs[HD];
     __shared__ float sh[32];
+    if (d_nsel) n_sel = *d_nsel;
+    if (d_anchor) anchor = *d_anchor;
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
     const int kvh = h / (H / HKV);

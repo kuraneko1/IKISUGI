@@ -201,11 +201,19 @@ struct DFly2Runtime {
     int mla_max_rank = strata::qsa27b::kMlaRank;
     __half* x16 = nullptr;
     void* q8_buf = nullptr;
-    bool use_q8 = false;
+    void* q8_il_buf = nullptr;
+    int quant_mode = 0; // 0=FP16, 8=Q8_0, 2=Q4_0, 12=Q4_K
+    int32_t* d_anchor = nullptr;
+    int32_t* d_snap_nsel = nullptr; // [3]
+    bool use_graph = true;
+    cudaGraphExec_t graph_bb = nullptr;
+    cudaGraphExec_t graph_slot[8] = {};
 
     std::vector<void*> allocs;
 
     ~DFly2Runtime() {
+        if (graph_bb) cudaGraphExecDestroy(graph_bb);
+        for (int i = 0; i < 8; ++i) if (graph_slot[i]) cudaGraphExecDestroy(graph_slot[i]);
         for (void* p : allocs) cudaFree(p);
     }
 
@@ -263,27 +271,108 @@ struct DFly2Runtime {
         size_t n = 1;
         for (auto d : t.shape) n *= (size_t) d;
         const uint8_t* raw = buf.data() + t.off_begin;
-        if (use_q8 && (n % 32 == 0)) {
+        if (quant_mode == 12 && (n % 256 == 0)) {
+            const size_t nsb = n / 256;
+            const size_t qbytes = nsb * 144;
+            std::vector<uint8_t> q(qbytes, 0);
+            auto read_f = [&](size_t idx) -> float {
+                if (t.dtype == "BF16") return strata::bf16_to_fp32(strata::read_u16(raw + 2 * idx));
+                if (t.dtype == "F16") return strata::fp16_to_fp32(strata::read_u16(raw + 2 * idx));
+                return ((const float*) raw)[idx];
+            };
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                float vals[256];
+                const size_t base = sb * 256;
+                for (int i = 0; i < 256; ++i) vals[i] = read_f(base + i);
+                float sc_f[8], mn_f[8];
+                float max_sc = 0.0f, max_mn = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    float vmin = 0.0f, vmax = 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        float v = vals[j * 32 + l];
+                        if (v < vmin) vmin = v;
+                        if (v > vmax) vmax = v;
+                    }
+                    sc_f[j] = (vmax - vmin) / 15.0f;
+                    mn_f[j] = -vmin;
+                    if (sc_f[j] > max_sc) max_sc = sc_f[j];
+                    if (mn_f[j] > max_mn) max_mn = mn_f[j];
+                }
+                const float d = max_sc / 63.0f;
+                const float dmin = max_mn / 63.0f;
+                const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                const float inv_dm = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+                uint8_t* dst = q.data() + sb * 144;
+                const uint16_t d16 = __half_as_ushort(__float2half(d));
+                const uint16_t dm16 = __half_as_ushort(__float2half(dmin));
+                dst[0] = (uint8_t) (d16 & 0xFF); dst[1] = (uint8_t) (d16 >> 8);
+                dst[2] = (uint8_t) (dm16 & 0xFF); dst[3] = (uint8_t) (dm16 >> 8);
+                const float d_f16 = __half2float(__ushort_as_half(d16));
+                const float dm_f16 = __half2float(__ushort_as_half(dm16));
+                uint8_t sc_q[8], mn_q[8];
+                uint8_t* scales = dst + 4;
+                for (int j = 0; j < 8; ++j) {
+                    int sq = (int) lrintf(sc_f[j] * inv_d);
+                    int mq = (int) lrintf(mn_f[j] * inv_dm);
+                    if (sq < 0) sq = 0; else if (sq > 63) sq = 63;
+                    if (mq < 0) mq = 0; else if (mq > 63) mq = 63;
+                    sc_q[j] = (uint8_t) sq;
+                    mn_q[j] = (uint8_t) mq;
+                }
+                for (int j = 0; j < 4; ++j) {
+                    scales[j] = sc_q[j];
+                    scales[j + 4] = mn_q[j];
+                }
+                for (int j = 4; j < 8; ++j) {
+                    scales[j + 4] = (uint8_t) ((sc_q[j] & 0x0F) | ((mn_q[j] & 0x0F) << 4));
+                    scales[j - 4] |= (uint8_t) ((sc_q[j] >> 4) << 6);
+                    scales[j]     |= (uint8_t) ((mn_q[j] >> 4) << 6);
+                }
+                uint8_t* qs = dst + 16;
+                for (int g = 0; g < 4; ++g) {
+                    const float d1 = d_f16 * (float) sc_q[2 * g];
+                    const float m1 = dm_f16 * (float) mn_q[2 * g];
+                    const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+                    const float d2 = d_f16 * (float) sc_q[2 * g + 1];
+                    const float m2 = dm_f16 * (float) mn_q[2 * g + 1];
+                    const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        int q0 = (int) lrintf((vals[g * 64 + l] + m1) * id1);
+                        int q1 = (int) lrintf((vals[g * 64 + 32 + l] + m2) * id2);
+                        if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                        if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                        qs[g * 32 + l] = (uint8_t) ((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                    }
+                }
+            }
+            void* dev = dalloc(qbytes);
+            cudaMemcpy(dev, q.data(), qbytes, cudaMemcpyHostToDevice);
+            vram_bytes += qbytes;
+            return (const __half*) dev;
+        }
+        if ((quant_mode == 8 || quant_mode == 2) && (n % 32 == 0)) {
             const size_t nb = n / 32;
-            const size_t qbytes = nb * 34;
+            const size_t bbytes = (quant_mode == 2) ? 18 : 34;
+            const size_t qbytes = nb * bbytes;
             std::vector<uint8_t> q(qbytes);
             for (size_t b = 0; b < nb; ++b) {
                 float vals[32];
                 float amax = 0.0f;
+                float max_val = 0.0f;
                 const size_t base = b * 32;
                 if (t.dtype == "BF16") {
                     for (int i = 0; i < 32; ++i) {
                         float v = strata::bf16_to_fp32(strata::read_u16(raw + 2 * (base + i)));
                         vals[i] = v;
                         float av = fabsf(v);
-                        if (av > amax) amax = av;
+                        if (av > amax) { amax = av; max_val = v; }
                     }
                 } else if (t.dtype == "F16") {
                     for (int i = 0; i < 32; ++i) {
                         float v = strata::fp16_to_fp32(strata::read_u16(raw + 2 * (base + i)));
                         vals[i] = v;
                         float av = fabsf(v);
-                        if (av > amax) amax = av;
+                        if (av > amax) { amax = av; max_val = v; }
                     }
                 } else {
                     const float* f = (const float*) raw;
@@ -291,21 +380,36 @@ struct DFly2Runtime {
                         float v = f[base + i];
                         vals[i] = v;
                         float av = fabsf(v);
-                        if (av > amax) amax = av;
+                        if (av > amax) { amax = av; max_val = v; }
                     }
                 }
-                const float d = amax / 127.0f;
-                const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
-                const uint16_t d16 = __half_as_ushort(__float2half(d));
-                uint8_t* dst = q.data() + b * 34;
-                dst[0] = (uint8_t) (d16 & 0xFF);
-                dst[1] = (uint8_t) (d16 >> 8);
-                int8_t* qs = (int8_t*) (dst + 2);
-                for (int i = 0; i < 32; ++i) {
-                    int qi = (int) lrintf(vals[i] * inv_d);
-                    if (qi > 127) qi = 127;
-                    if (qi < -127) qi = -127;
-                    qs[i] = (int8_t) qi;
+                uint8_t* dst = q.data() + b * bbytes;
+                if (quant_mode == 2) {
+                    const float d = max_val / -8.0f;
+                    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                    const uint16_t d16 = __half_as_ushort(__float2half(d));
+                    dst[0] = (uint8_t) (d16 & 0xFF);
+                    dst[1] = (uint8_t) (d16 >> 8);
+                    for (int i = 0; i < 16; ++i) {
+                        int x0 = (int) (vals[i] * id + 8.5f);
+                        int x1 = (int) (vals[i + 16] * id + 8.5f);
+                        if (x0 < 0) x0 = 0; else if (x0 > 15) x0 = 15;
+                        if (x1 < 0) x1 = 0; else if (x1 > 15) x1 = 15;
+                        dst[2 + i] = (uint8_t) ((x0 & 0x0F) | ((x1 & 0x0F) << 4));
+                    }
+                } else {
+                    const float d = amax / 127.0f;
+                    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    const uint16_t d16 = __half_as_ushort(__float2half(d));
+                    dst[0] = (uint8_t) (d16 & 0xFF);
+                    dst[1] = (uint8_t) (d16 >> 8);
+                    int8_t* qs = (int8_t*) (dst + 2);
+                    for (int i = 0; i < 32; ++i) {
+                        int qi = (int) lrintf(vals[i] * inv_d);
+                        if (qi > 127) qi = 127;
+                        if (qi < -127) qi = -127;
+                        qs[i] = (int8_t) qi;
+                    }
                 }
             }
             void* dev = dalloc(qbytes);
@@ -328,9 +432,9 @@ struct DFly2Runtime {
         return d;
     }
 
-    bool load(const std::string& path, std::string& err, bool quant_q8 = false,
+    bool load(const std::string& path, std::string& err, int qmode = 0,
               int max_mla_rank = strata::qsa27b::kMlaRank) {
-        use_q8 = quant_q8;
+        quant_mode = qmode;
         mla_max_rank = max_mla_rank > 0 ? max_mla_rank : strata::qsa27b::kMlaRank;
         std::vector<uint8_t> buf;
         std::map<std::string, SfTensor> ts;
@@ -421,13 +525,17 @@ struct DFly2Runtime {
         mla_lse         = (float*) dalloc((size_t) B * H * 4);
         mla_ctx         = (float*) dalloc((size_t) B * H * HD * 4);
         x16 = (__half*) dalloc((size_t) B * FF * 2);
-        if (use_q8) {
+        if (quant_mode != 0) {
             q8_buf = dalloc(strata::kernels::native_q8_1_bytes(FF, B));
+            q8_il_buf = dalloc(strata::kernels::native_q8_1_il_bytes(FF, B));
         }
+        d_anchor = (int32_t*) dalloc(sizeof(int32_t));
+        d_snap_nsel = (int32_t*) dalloc(3 * sizeof(int32_t));
 
         loaded = true;
+        const char* qstr = (quant_mode == 12) ? "Q4_K" : ((quant_mode == 2) ? "Q4_0" : ((quant_mode == 8) ? "Q8_0" : "FP16"));
         std::fprintf(stderr, "strata-qsa27b: loaded DFly2 drafter (%s, %.2f GiB %s, inj=%d, corr=%d, corr_ctx=%d)\n",
-                     path.c_str(), (double) vb / (1 << 30), use_q8 ? "Q8_0" : "FP16",
+                     path.c_str(), (double) vb / (1 << 30), qstr,
                      (int) has_inj, (int) corr.present, (int) corr.has_ctx_attn);
         return true;
     }
@@ -435,16 +543,28 @@ struct DFly2Runtime {
     // Y [rows, n_out] (f32) = X [rows, n_in] (f32 -> f16) @ W^T [n_out, n_in] (f16)
     const float* last_prep_ptr = nullptr;
     int last_prep_elems = 0;
+    bool last_prep_has_il = false;
 
     void gemm_f16(cublasHandle_t blas, cudaStream_t st, const __half* W, const float* xin, float* out,
                   int n_in, int n_out, int rows, bool reuse_in = false) {
-        if (use_q8) {
-            if (!(reuse_in && last_prep_ptr == xin && last_prep_elems == n_in * rows)) {
+        if (quant_mode != 0) {
+            const bool use_il = (rows >= 2 && rows <= 8 && strata::kernels::native_mmvq_il_supported(quant_mode, rows, n_out));
+            const bool same_in = (reuse_in && last_prep_ptr == xin && last_prep_elems == n_in * rows);
+            if (!same_in) {
                 strata::kernels::native_quantize_q8_1(xin, q8_buf, n_in * rows, 1, st);
                 last_prep_ptr = xin;
                 last_prep_elems = n_in * rows;
+                last_prep_has_il = false;
             }
-            strata::kernels::native_mmvq(8, (const void*) W, q8_buf, out, n_in, n_out, rows, st);
+            if (use_il) {
+                if (!last_prep_has_il) {
+                    strata::kernels::native_q8_1_interleave(q8_buf, q8_il_buf, n_in, rows, st);
+                    last_prep_has_il = true;
+                }
+                strata::kernels::native_mmvq_il(quant_mode, (const void*) W, q8_buf, q8_il_buf, out, n_in, n_out, rows, st);
+            } else {
+                strata::kernels::native_mmvq(quant_mode, (const void*) W, q8_buf, out, n_in, n_out, rows, st);
+            }
             return;
         }
         if (!(reuse_in && last_prep_ptr == xin && last_prep_elems == n_in * rows)) {
@@ -459,13 +579,13 @@ struct DFly2Runtime {
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
-    // Run 3-layer parallel backbone + precompute IntraBlockCorrection k_pre/v_pre.
-    // Returns backbone hidden states in h_blk [B=6, N].
-    void forward_backbone(cublasHandle_t blas, cudaStream_t st,
-                          const float* d_anchor_emb, const float* d_last_hidden,
-                          __half* const kc_paired[3], __half* const vc_paired[3],
-                          int32_t* const snap_top[3], const int32_t snap_nsel[3],
-                          int anchor, int ctx) {
+    void forward_backbone_body(cublasHandle_t blas, cudaStream_t st,
+                               const float* d_anchor_emb, const float* d_last_hidden,
+                               __half* const kc_paired[3], __half* const vc_paired[3],
+                               int32_t* const snap_top[3], int ctx) {
+        last_prep_ptr = nullptr;
+        last_prep_elems = 0;
+        last_prep_has_il = false;
         // Slot 0: anchor_emb + inj_gate * inj_proj([norm(anchor_emb); norm(last_hidden)])
         if (has_inj && d_last_hidden != nullptr) {
             k_rms<<<1, kThreads, 0, st>>>(d_anchor_emb, inj_norm_emb, z_cat, N, eps);
@@ -488,11 +608,12 @@ struct DFly2Runtime {
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
-                H, HKV, HD, n_rot, anchor, rope_base, eps);
+                H, HKV, HD, n_rot, 0, rope_base, eps, d_anchor);
 
             k_dfly2_block_attn_part_f16<<<dim3(kQsaAttnSplits, H * B), HD, 0, st>>>(
-                q, kc_paired[i], vc_paired[i], snap_top[i], snap_nsel[i], anchor,
-                k_blk, v_blk, B, pacc, pm, pl, H, HKV, ctx, scale);
+                q, kc_paired[i], vc_paired[i], snap_top[i], 0, 0,
+                k_blk, v_blk, B, pacc, pm, pl, H, HKV, ctx, scale,
+                d_snap_nsel + i, d_anchor);
             k_qsa_sparse_attn_merge_f16<<<H * B, HD, 0, st>>>(pacc, pm, pl, gate, att);
 
             gemm_f16(blas, st, L.o_proj, att, y, H * HD, N, B);
@@ -510,11 +631,74 @@ struct DFly2Runtime {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
             gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B, true);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
-                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
+                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, 0, rope_base, eps, d_anchor, 0);
         }
     }
 
-    // Refine single draft slot k (1 <= slot_idx <= gamma) -> writes [N] to corr_out.
+    // Run 3-layer parallel backbone + precompute IntraBlockCorrection k_pre/v_pre (CUDA Graph accelerated).
+    void forward_backbone(cublasHandle_t blas, cudaStream_t st,
+                          const float* d_anchor_emb, const float* d_last_hidden,
+                          __half* const kc_paired[3], __half* const vc_paired[3],
+                          int32_t* const snap_top[3], const int32_t snap_nsel[3],
+                          int anchor, int ctx) {
+        const int32_t a_val = (int32_t) anchor;
+        cudaMemcpyAsync(d_anchor, &a_val, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_snap_nsel, snap_nsel, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        if (use_graph && quant_mode != 0) {
+            if (!graph_bb) {
+                cudaGraph_t g = nullptr;
+                cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                forward_backbone_body(blas, st, d_anchor_emb, d_last_hidden, kc_paired, vc_paired, snap_top, ctx);
+                cudaStreamEndCapture(st, &g);
+                cudaGraphInstantiate(&graph_bb, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+            }
+            cudaGraphLaunch(graph_bb, st);
+        } else {
+            forward_backbone_body(blas, st, d_anchor_emb, d_last_hidden, kc_paired, vc_paired, snap_top, ctx);
+        }
+    }
+
+    void refine_slot_body(cublasHandle_t blas, cudaStream_t st,
+                          int slot_idx, const float* d_prev_emb,
+                          __half* kc_l59, __half* vc_l59,
+                          int32_t* snap_top_l59, int ctx) {
+        last_prep_ptr = nullptr;
+        last_prep_elems = 0;
+        last_prep_has_il = false;
+        const float* h_k = h_blk + (size_t) slot_idx * N;
+        k_rms<<<1, kThreads, 0, st>>>(h_k, corr.norm_h, corr_z, N, eps);
+        k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
+
+        gemm_f16(blas, st, corr.swiglu_gate, corr_z, corr_g, 2 * N, N, 1);
+        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1, true);
+        if (corr.has_ctx_attn) {
+            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
+        }
+        k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
+        gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
+        k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
+
+        if (corr.has_ctx_attn) {
+            const float scale = 1.0f / sqrtf((float) HD);
+            k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
+                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, 0, rope_base, eps, d_anchor, slot_idx);
+
+            k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
+
+            k_dfly2_corr_ctx_part_f16<<<dim3(kQsaAttnSplits, H), HD, 0, st>>>(
+                corr_q, kc_l59, vc_l59, snap_top_l59, 0, 0,
+                pacc, pm, pl, H, HKV, ctx, scale, d_snap_nsel + 2, d_anchor);
+            k_dfly2_corr_merge_pre<<<H, HD, 0, st>>>(
+                pacc, pm, pl, corr_q, k_pre, v_pre, corr_gate_lin, corr.block_gate_bias, 16,
+                slot_idx, H, HKV, scale, corr_att);
+
+            gemm_f16(blas, st, corr.o_proj, corr_att, y, H * HD, N, 1);
+            k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, y, N);
+        }
+    }
+
+    // Refine single draft slot k (1 <= slot_idx <= gamma) -> writes [N] to corr_out (CUDA Graph accelerated).
     const float* refine_slot(cublasHandle_t blas, cudaStream_t st,
                              int slot_idx, const float* d_prev_emb,
                              __half* kc_l59, __half* vc_l59,
@@ -522,33 +706,19 @@ struct DFly2Runtime {
                              int anchor, int ctx) {
         const float* h_k = h_blk + (size_t) slot_idx * N;
         if (!corr.present) return h_k;
-
-        k_rms<<<1, kThreads, 0, st>>>(h_k, corr.norm_h, corr_z, N, eps);
-        k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
-
-        gemm_f16(blas, st, corr.swiglu_gate, corr_z, corr_g, 2 * N, N, 1);
-        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1, true);
-        k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
-        gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
-        k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
-
-        if (corr.has_ctx_attn) {
-            const float scale = 1.0f / sqrtf((float) HD);
-            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
-            k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
-                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
-
-            k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
-
-            k_dfly2_corr_ctx_part_f16<<<dim3(kQsaAttnSplits, H), HD, 0, st>>>(
-                corr_q, kc_l59, vc_l59, snap_top_l59, snap_nsel_l59, anchor,
-                pacc, pm, pl, H, HKV, ctx, scale);
-            k_dfly2_corr_merge_pre<<<H, HD, 0, st>>>(
-                pacc, pm, pl, corr_q, k_pre, v_pre, corr_gate_lin, corr.block_gate_bias, 16,
-                slot_idx, H, HKV, scale, corr_att);
-
-            gemm_f16(blas, st, corr.o_proj, corr_att, y, H * HD, N, 1);
-            k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, y, N);
+        (void) snap_nsel_l59; (void) anchor; // already uploaded in forward_backbone
+        if (use_graph && quant_mode != 0 && slot_idx >= 0 && slot_idx < 8) {
+            if (!graph_slot[slot_idx]) {
+                cudaGraph_t g = nullptr;
+                cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                refine_slot_body(blas, st, slot_idx, d_prev_emb, kc_l59, vc_l59, snap_top_l59, ctx);
+                cudaStreamEndCapture(st, &g);
+                cudaGraphInstantiate(&graph_slot[slot_idx], g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+            }
+            cudaGraphLaunch(graph_slot[slot_idx], st);
+        } else {
+            refine_slot_body(blas, st, slot_idx, d_prev_emb, kc_l59, vc_l59, snap_top_l59, ctx);
         }
         return corr_out;
     }
@@ -562,6 +732,9 @@ struct DFly2Runtime {
                               const int paired_ranks[3],
                               int32_t* const snap_top[3], const int32_t snap_nsel[3],
                               int anchor, int ctx, bool kv_q8, bool krope_q8) {
+        last_prep_ptr = nullptr;
+        last_prep_elems = 0;
+        last_prep_has_il = false;
         if (has_inj && d_last_hidden != nullptr) {
             k_rms<<<1, kThreads, 0, st>>>(d_anchor_emb, inj_norm_emb, z_cat, N, eps);
             k_rms<<<1, kThreads, 0, st>>>(d_last_hidden, inj_norm_hid, z_cat + N, N, eps);
@@ -580,8 +753,8 @@ struct DFly2Runtime {
             const DFly2LayerWeights& L = layers[i];
             k_rms<<<B, kThreads, 0, st>>>(h_blk, L.in_norm, h_norm, N, eps);
             gemm_f16(blas, st, L.q_proj, h_norm, qg, N, H * 2 * HD, B);
-            gemm_f16(blas, st, L.k_proj, h_norm, kx, N, HKV * HD, B);
-            gemm_f16(blas, st, L.v_proj, h_norm, vx, N, HKV * HD, B);
+            gemm_f16(blas, st, L.k_proj, h_norm, kx, N, HKV * HD, B, true);
+            gemm_f16(blas, st, L.v_proj, h_norm, vx, N, HKV * HD, B, true);
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
@@ -618,7 +791,7 @@ struct DFly2Runtime {
             k_add_rms<<<B, kThreads, 0, st>>>(h_blk, y, L.post_norm, h_norm, N, eps);
 
             gemm_f16(blas, st, L.gate_proj, h_norm, ff_g, N, FF, B);
-            gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B);
+            gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B, true);
             k_swiglu<<<grid1((int64_t) B * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) B * FF);
             gemm_f16(blas, st, L.down_proj, ff_h, y, FF, N, B);
             k_add<<<grid1((int64_t) B * N), kThreads, 0, st>>>(h_blk, y, (int64_t) B * N);
@@ -626,7 +799,7 @@ struct DFly2Runtime {
 
         if (corr.present && corr.has_ctx_attn) {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
-            gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B);
+            gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B, true);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
                 kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
         }
@@ -640,6 +813,9 @@ struct DFly2Runtime {
                                  int rank_l59,
                                  int32_t* snap_top_l59, int32_t snap_nsel_l59,
                                  int anchor, int ctx, bool kv_q8, bool krope_q8) {
+        last_prep_ptr = nullptr;
+        last_prep_elems = 0;
+        last_prep_has_il = false;
         const float* h_k = h_blk + (size_t) slot_idx * N;
         if (!corr.present) return h_k;
 
@@ -647,7 +823,10 @@ struct DFly2Runtime {
         k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
 
         gemm_f16(blas, st, corr.swiglu_gate, corr_z, corr_g, 2 * N, N, 1);
-        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1);
+        gemm_f16(blas, st, corr.swiglu_up, corr_z, corr_u, 2 * N, N, 1, true);
+        if (corr.has_ctx_attn) {
+            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
+        }
         k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
         gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
         k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
@@ -658,7 +837,6 @@ struct DFly2Runtime {
             const int nope_dim = HD - n_rot;
             const float one = 1.0f, zero = 0.0f;
 
-            gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1);
             k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
                 corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
             k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
