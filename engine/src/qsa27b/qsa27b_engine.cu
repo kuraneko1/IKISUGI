@@ -631,10 +631,13 @@ public:
     int prof_pp_calls = 0, prof_pp_toks = 0, prof_dec_calls = 0, prof_ver_calls = 0;
     int graph_hits_dec = 0, graph_hits_ver = 0, graph_misses = 0;
     bool adaptive_spec = true;
-    // Strata hy4_spec.hip.h-style online cost model (ms)
-    double ema_bb_ms = 7.5;
-    double ema_slot_ms = 1.6;
-    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 32.0, 36.0, 38.0, 40.0, 42.0, 44.0};
+    // Strata hy4_spec.hip.h-style online cost model (ms), calibrated to V100 post-Phase-4 + sm_70 table
+    static constexpr double kInitBbMs = 3.2;
+    static constexpr double kInitSlotMs = 0.45;
+    static constexpr double kInitVerMs[kDfly2BlockLen + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5};
+    double ema_bb_ms = kInitBbMs;
+    double ema_slot_ms = kInitSlotMs;
+    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5};
     static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
@@ -1018,9 +1021,8 @@ public:
     }
 
     void reset_spec_stats() {
-        ema_bb_ms = 7.5;
-        ema_slot_ms = 1.6;
-        static constexpr double kInitVerMs[kDfly2BlockLen + 1] = {0.0, 32.0, 36.0, 38.0, 40.0, 42.0, 44.0};
+        ema_bb_ms = kInitBbMs;
+        ema_slot_ms = kInitSlotMs;
         for (int i = 0; i <= kDfly2BlockLen; ++i) ema_ver_ms[i] = kInitVerMs[i];
         prof_bb_ms = 0.0;
         prof_corr_ms = 0.0;
@@ -2218,8 +2220,13 @@ int run(int argc, char** argv) {
         return 1;
     }
 
+    // Enable Volta (sm_70) interleaved MMVQ lookup tables by default (-4% to -5.4% verify latency, bit-exact);
+    // overwrite=0 preserves explicit user overrides such as STRATA_SM70_TABLE=0.
+    setenv("STRATA_SM70_TABLE", "1", 0);
+
     Engine eng;
-    K::native_mmvq_set_b6_rows(1);
+    if (const char* v = std::getenv("STRATA_B6_MMVQ_ROWS")) K::native_mmvq_set_b6_rows(std::atoi(v));
+    else K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.do_profile_detail = do_profile_detail;
     eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
