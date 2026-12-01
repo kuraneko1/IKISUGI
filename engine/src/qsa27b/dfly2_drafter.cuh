@@ -208,12 +208,16 @@ struct DFly2Runtime {
     bool use_graph = true;
     cudaGraphExec_t graph_bb = nullptr;
     cudaGraphExec_t graph_slot[8] = {};
+    cudaGraphExec_t graph_bb_mla = nullptr;
+    cudaGraphExec_t graph_slot_mla[8] = {};
 
     std::vector<void*> allocs;
 
     ~DFly2Runtime() {
         if (graph_bb) cudaGraphExecDestroy(graph_bb);
         for (int i = 0; i < 8; ++i) if (graph_slot[i]) cudaGraphExecDestroy(graph_slot[i]);
+        if (graph_bb_mla) cudaGraphExecDestroy(graph_bb_mla);
+        for (int i = 0; i < 8; ++i) if (graph_slot_mla[i]) cudaGraphExecDestroy(graph_slot_mla[i]);
         for (void* p : allocs) cudaFree(p);
     }
 
@@ -514,13 +518,14 @@ struct DFly2Runtime {
         corr_q = (float*) dalloc((size_t) H * HD * 4);
         corr_gate_lin = (float*) dalloc((size_t) H * 4);
         corr_att = (float*) dalloc((size_t) H * HD * 4);
+        const int max_splits = (kQsaAttnSplits > kMlaDecSplits) ? kQsaAttnSplits : kMlaDecSplits;
         pacc = (float*) dalloc((size_t) B * H * kQsaAttnSplits * HD * 4);
-        pm = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
-        pl = (float*) dalloc((size_t) B * H * kQsaAttnSplits * 4);
+        pm = (float*) dalloc((size_t) B * H * max_splits * 4);
+        pl = (float*) dalloc((size_t) B * H * max_splits * 4);
         mla_q_rope      = (float*) dalloc((size_t) B * H * n_rot * 4);
         mla_q_nope_f16  = (__half*) dalloc((size_t) B * H * (HD - n_rot) * 2);
         mla_q_lat       = (float*) dalloc((size_t) B * H * mla_max_rank * 4);
-        mla_pacc        = (float*) dalloc((size_t) B * H * kQsaAttnSplits * mla_max_rank * 4);
+        mla_pacc        = (float*) dalloc((size_t) B * H * max_splits * mla_max_rank * 4);
         mla_out_lat_f16 = (__half*) dalloc((size_t) B * H * mla_max_rank * 2);
         mla_lse         = (float*) dalloc((size_t) B * H * 4);
         mla_ctx         = (float*) dalloc((size_t) B * H * HD * 4);
@@ -531,6 +536,7 @@ struct DFly2Runtime {
         }
         d_anchor = (int32_t*) dalloc(sizeof(int32_t));
         d_snap_nsel = (int32_t*) dalloc(3 * sizeof(int32_t));
+        preconfigure_mla_wmma_kernels();
 
         loaded = true;
         const char* qstr = (quant_mode == 12) ? "Q4_K" : ((quant_mode == 2) ? "Q4_0" : ((quant_mode == 8) ? "Q8_0" : "FP16"));
@@ -579,6 +585,28 @@ struct DFly2Runtime {
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
+    // Fused SwiGLU(g, u) -> Q8_1 quant + MMVQ/MMVQ_IL down_proj (eliminates intermediate FP32 write+read when quantized)
+    void swiglu_down_mm(cublasHandle_t blas, cudaStream_t st, const __half* W_down,
+                        const float* g, const float* u, float* tmp_h, float* out,
+                        int n_in, int n_out, int rows) {
+        if (quant_mode != 0) {
+            strata::kernels::native_swiglu_quantize_q8_1(g, u, q8_buf, n_in, rows, st);
+            last_prep_ptr = nullptr;
+            last_prep_elems = 0;
+            last_prep_has_il = false;
+            const bool use_il = (rows >= 2 && rows <= 8 && strata::kernels::native_mmvq_il_supported(quant_mode, rows, n_out));
+            if (use_il) {
+                strata::kernels::native_q8_1_interleave(q8_buf, q8_il_buf, n_in, rows, st);
+                strata::kernels::native_mmvq_il(quant_mode, (const void*) W_down, q8_buf, q8_il_buf, out, n_in, n_out, rows, st);
+            } else {
+                strata::kernels::native_mmvq(quant_mode, (const void*) W_down, q8_buf, out, n_in, n_out, rows, st);
+            }
+            return;
+        }
+        k_swiglu<<<grid1((int64_t) rows * n_in), kThreads, 0, st>>>(g, u, tmp_h, (int64_t) rows * n_in);
+        gemm_f16(blas, st, W_down, tmp_h, out, n_in, n_out, rows);
+    }
+
     void forward_backbone_body(cublasHandle_t blas, cudaStream_t st,
                                const float* d_anchor_emb, const float* d_last_hidden,
                                __half* const kc_paired[3], __half* const vc_paired[3],
@@ -621,8 +649,7 @@ struct DFly2Runtime {
 
             gemm_f16(blas, st, L.gate_proj, h_norm, ff_g, N, FF, B);
             gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B, true);
-            k_swiglu<<<grid1((int64_t) B * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) B * FF);
-            gemm_f16(blas, st, L.down_proj, ff_h, y, FF, N, B);
+            swiglu_down_mm(blas, st, L.down_proj, ff_g, ff_u, ff_h, y, FF, N, B);
             k_add<<<grid1((int64_t) B * N), kThreads, 0, st>>>(h_blk, y, (int64_t) B * N);
         }
 
@@ -675,8 +702,7 @@ struct DFly2Runtime {
         if (corr.has_ctx_attn) {
             gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
         }
-        k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
-        gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
+        swiglu_down_mm(blas, st, corr.swiglu_down, corr_g, corr_u, corr_h, corr_out, N, N, 1);
         k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
 
         if (corr.has_ctx_attn) {
@@ -723,15 +749,15 @@ struct DFly2Runtime {
         return corr_out;
     }
 
-    // Milestone 14-3: MLA KV Share backbone (2-part LSE merge with target compressed KV)
-    void forward_backbone_mla(cublasHandle_t blas, cudaStream_t st,
-                              const float* d_anchor_emb, const float* d_last_hidden,
-                              uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
-                              float* const ir_paired[3],
-                              const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
-                              const int paired_ranks[3],
-                              int32_t* const snap_top[3], const int32_t snap_nsel[3],
-                              int anchor, int ctx, bool kv_q8, bool krope_q8) {
+    // Milestone 14-3: MLA KV Share backbone (Split-K Shared-KV WMMA + CUDA Graph accelerated)
+    void forward_backbone_mla_body(cublasHandle_t blas, cudaStream_t st,
+                                   const float* d_anchor_emb, const float* d_last_hidden,
+                                   uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
+                                   float* const ir_paired[3],
+                                   const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
+                                   const int paired_ranks[3],
+                                   int32_t* const snap_top[3], const int32_t snap_nsel[3],
+                                   int anchor, int ctx, bool kv_q8, bool krope_q8, bool use_wmma) {
         last_prep_ptr = nullptr;
         last_prep_elems = 0;
         last_prep_has_il = false;
@@ -758,32 +784,51 @@ struct DFly2Runtime {
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
-                H, HKV, HD, n_rot, anchor, rope_base, eps);
+                H, HKV, HD, n_rot, 0, rope_base, eps, d_anchor);
 
             // 1. Pack Q -> Absorb via target w_kb_paired[i]
             const int R = paired_ranks[i];
             k_dfly2_mla_pack_q<<<dim3(H, B), HD, 0, st>>>(q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, B);
-            cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, R, G * B, nope_dim,
-                &one, w_kb_paired[i], CUDA_R_16F, nope_dim, (long long) R * nope_dim,
-                mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * B) * nope_dim,
-                &zero, mla_q_lat, CUDA_R_32F, R, (long long) (G * B) * R,
-                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if ((nope_dim & 1) == 0) {
+                k_mla_small_bmm<false><<<dim3(rows8(R), G * B, HKV), 256, 0, st>>>(
+                    w_kb_paired[i], mla_q_nope_f16, mla_q_lat, R, nope_dim, G * B);
+            } else {
+                cublasGemmStridedBatchedEx(
+                    blas, CUBLAS_OP_T, CUBLAS_OP_N, R, G * B, nope_dim,
+                    &one, w_kb_paired[i], CUDA_R_16F, nope_dim, (long long) R * nope_dim,
+                    mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) (G * B) * nope_dim,
+                    &zero, mla_q_lat, CUDA_R_32F, R, (long long) (G * B) * R,
+                    HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
 
             // 2. Context-only Split-K MLA attention -> out_lat + lse_ctx
-            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), R, 0, st>>>(
-                mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
-                snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, R);
-            k_dfly2_mla_ctx_merge_lse<<<H * B, R, 0, st>>>(
-                mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B, R);
+            if (use_wmma) {
+                launch_qsa_mla_decode_splitk_wmma<true>(
+                    mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
+                    snap_top[i], d_snap_nsel + i, mla_pacc, pm, pl, d_anchor,
+                    B, ctx, kQsaTopBlocks, scale, kv_q8, krope_q8, R, st);
+                k_qsa_mla_splitk_merge_lse<<<H * B, R, 0, st>>>(
+                    mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B, R);
+            } else {
+                k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H * B), R, 0, st>>>(
+                    mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
+                    snap_top[i], snap_nsel[i], anchor, B, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, R);
+                k_dfly2_mla_ctx_merge_lse<<<H * B, R, 0, st>>>(
+                    mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B, R);
+            }
 
             // 3. Reconstruct 256-dim context values via target w_vb_paired[i], then 2-part LSE merge with k_blk/v_blk
-            cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * B, R,
-                &one, w_vb_paired[i], CUDA_R_16F, R, (long long) HD * R,
-                mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * B) * R,
-                &zero, mla_ctx, CUDA_R_32F, HD, (long long) (G * B) * HD,
-                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if ((R & 1) == 0) {
+                k_mla_small_bmm<false><<<dim3(rows8(HD), G * B, HKV), 256, 0, st>>>(
+                    w_vb_paired[i], mla_out_lat_f16, mla_ctx, HD, R, G * B);
+            } else {
+                cublasGemmStridedBatchedEx(
+                    blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G * B, R,
+                    &one, w_vb_paired[i], CUDA_R_16F, R, (long long) HD * R,
+                    mla_out_lat_f16, CUDA_R_16F, R, (long long) (G * B) * R,
+                    &zero, mla_ctx, CUDA_R_32F, HD, (long long) (G * B) * HD,
+                    HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
             k_dfly2_mla_lse_merge_blk_gate<<<dim3(H, B), HD, 0, st>>>(
                 mla_ctx, mla_lse, q, k_blk, v_blk, gate, att, H, HKV, B, scale);
 
@@ -792,8 +837,7 @@ struct DFly2Runtime {
 
             gemm_f16(blas, st, L.gate_proj, h_norm, ff_g, N, FF, B);
             gemm_f16(blas, st, L.up_proj, h_norm, ff_u, N, FF, B, true);
-            k_swiglu<<<grid1((int64_t) B * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) B * FF);
-            gemm_f16(blas, st, L.down_proj, ff_h, y, FF, N, B);
+            swiglu_down_mm(blas, st, L.down_proj, ff_g, ff_u, ff_h, y, FF, N, B);
             k_add<<<grid1((int64_t) B * N), kThreads, 0, st>>>(h_blk, y, (int64_t) B * N);
         }
 
@@ -801,24 +845,69 @@ struct DFly2Runtime {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
             gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B, true);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
-                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
+                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, 0, rope_base, eps, d_anchor, 0);
         }
     }
 
-    // Milestone 14-3: MLA KV Share IntraBlockCorrection (Layer 59, independent softmax + tanh gate add)
-    const float* refine_slot_mla(cublasHandle_t blas, cudaStream_t st,
-                                 int slot_idx, const float* d_prev_emb,
-                                 uint8_t* c_kv_l59, uint8_t* kr_l59, float* ir_l59,
-                                 const __half* w_kb_l59, const __half* w_vb_l59,
-                                 int rank_l59,
-                                 int32_t* snap_top_l59, int32_t snap_nsel_l59,
-                                 int anchor, int ctx, bool kv_q8, bool krope_q8) {
+    void forward_backbone_mla(cublasHandle_t blas, cudaStream_t st,
+                              const float* d_anchor_emb, const float* d_last_hidden,
+                              uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
+                              float* const ir_paired[3],
+                              const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
+                              const int paired_ranks[3],
+                              int32_t* const snap_top[3], const int32_t snap_nsel[3],
+                              int anchor, int ctx, bool kv_q8, bool krope_q8) {
+        const int32_t a_val = (int32_t) anchor;
+        cudaMemcpyAsync(d_anchor, &a_val, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_snap_nsel, snap_nsel, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
+        const bool use_wmma = !scalar_sparse && H == 24 && HKV == 4 &&
+                              (paired_ranks[0] == 256 || paired_ranks[0] == 384 || paired_ranks[0] == 512) &&
+                              (paired_ranks[1] == 256 || paired_ranks[1] == 384 || paired_ranks[1] == 512) &&
+                              (paired_ranks[2] == 256 || paired_ranks[2] == 384 || paired_ranks[2] == 512);
+        if (use_graph && quant_mode != 0 && use_wmma && d_last_hidden != nullptr) {
+            if (!graph_bb_mla) {
+                cudaGraph_t g = nullptr;
+                cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla BeginCapture failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                forward_backbone_mla_body(blas, st, d_anchor_emb, d_last_hidden, c_kv_paired, kr_paired, ir_paired,
+                                          w_kb_paired, w_vb_paired, paired_ranks, snap_top, snap_nsel,
+                                          anchor, ctx, kv_q8, krope_q8, use_wmma);
+                err = cudaStreamEndCapture(st, &g);
+                if (err != cudaSuccess || !g) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla EndCapture failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                err = cudaGraphInstantiate(&graph_bb_mla, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla Instantiate failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+            }
+            cudaGraphLaunch(graph_bb_mla, st);
+        } else {
+            forward_backbone_mla_body(blas, st, d_anchor_emb, d_last_hidden, c_kv_paired, kr_paired, ir_paired,
+                                      w_kb_paired, w_vb_paired, paired_ranks, snap_top, snap_nsel,
+                                      anchor, ctx, kv_q8, krope_q8, use_wmma);
+        }
+    }
+
+    // Milestone 14-3: MLA KV Share IntraBlockCorrection (Layer 59, independent softmax + tanh gate add, CUDA Graph accelerated)
+    void refine_slot_mla_body(cublasHandle_t blas, cudaStream_t st,
+                              int slot_idx, const float* d_prev_emb,
+                              uint8_t* c_kv_l59, uint8_t* kr_l59, float* ir_l59,
+                              const __half* w_kb_l59, const __half* w_vb_l59,
+                              int rank_l59,
+                              int32_t* snap_top_l59, int32_t snap_nsel_l59,
+                              int anchor, int ctx, bool kv_q8, bool krope_q8, bool use_wmma) {
         last_prep_ptr = nullptr;
         last_prep_elems = 0;
         last_prep_has_il = false;
         const float* h_k = h_blk + (size_t) slot_idx * N;
-        if (!corr.present) return h_k;
-
         k_rms<<<1, kThreads, 0, st>>>(h_k, corr.norm_h, corr_z, N, eps);
         k_rms<<<1, kThreads, 0, st>>>(d_prev_emb, corr.norm_e, corr_z + N, N, eps);
 
@@ -827,8 +916,7 @@ struct DFly2Runtime {
         if (corr.has_ctx_attn) {
             gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
         }
-        k_swiglu<<<grid1(N), kThreads, 0, st>>>(corr_g, corr_u, corr_h, N);
-        gemm_f16(blas, st, corr.swiglu_down, corr_h, corr_out, N, N, 1);
+        swiglu_down_mm(blas, st, corr.swiglu_down, corr_g, corr_u, corr_h, corr_out, N, N, 1);
         k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, h_k, N);
 
         if (corr.has_ctx_attn) {
@@ -838,29 +926,48 @@ struct DFly2Runtime {
             const float one = 1.0f, zero = 0.0f;
 
             k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
-                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
+                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, 0, rope_base, eps, d_anchor, slot_idx);
             k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
 
             k_dfly2_mla_pack_q<<<dim3(H, 1), HD, 0, st>>>(corr_q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, 1);
-            cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, rank_l59, G, nope_dim,
-                &one, w_kb_l59, CUDA_R_16F, nope_dim, (long long) rank_l59 * nope_dim,
-                mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) G * nope_dim,
-                &zero, mla_q_lat, CUDA_R_32F, rank_l59, (long long) G * rank_l59,
-                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if ((nope_dim & 1) == 0) {
+                k_mla_small_bmm<false><<<dim3(rows8(rank_l59), G, HKV), 256, 0, st>>>(
+                    w_kb_l59, mla_q_nope_f16, mla_q_lat, rank_l59, nope_dim, G);
+            } else {
+                cublasGemmStridedBatchedEx(
+                    blas, CUBLAS_OP_T, CUBLAS_OP_N, rank_l59, G, nope_dim,
+                    &one, w_kb_l59, CUDA_R_16F, nope_dim, (long long) rank_l59 * nope_dim,
+                    mla_q_nope_f16, CUDA_R_16F, nope_dim, (long long) G * nope_dim,
+                    &zero, mla_q_lat, CUDA_R_32F, rank_l59, (long long) G * rank_l59,
+                    HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
 
-            k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), rank_l59, 0, st>>>(
-                mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
-                snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, rank_l59);
-            k_dfly2_mla_ctx_merge_lse<<<H, rank_l59, 0, st>>>(
-                mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1, rank_l59);
+            if (use_wmma) {
+                launch_qsa_mla_decode_splitk_wmma<true>(
+                    mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
+                    snap_top_l59, d_snap_nsel + 2, mla_pacc, pm, pl, d_anchor,
+                    1, ctx, kQsaTopBlocks, scale, kv_q8, krope_q8, rank_l59, st);
+                k_qsa_mla_splitk_merge_lse<<<H, rank_l59, 0, st>>>(
+                    mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1, rank_l59);
+            } else {
+                k_dfly2_mla_ctx_part<<<dim3(kQsaAttnSplits, H), rank_l59, 0, st>>>(
+                    mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
+                    snap_top_l59, snap_nsel_l59, anchor, 1, mla_pacc, pm, pl, H, HKV, ctx, scale, kv_q8, krope_q8, rank_l59);
+                k_dfly2_mla_ctx_merge_lse<<<H, rank_l59, 0, st>>>(
+                    mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1, rank_l59);
+            }
 
-            cublasGemmStridedBatchedEx(
-                blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G, rank_l59,
-                &one, w_vb_l59, CUDA_R_16F, rank_l59, (long long) HD * rank_l59,
-                mla_out_lat_f16, CUDA_R_16F, rank_l59, (long long) G * rank_l59,
-                &zero, mla_ctx, CUDA_R_32F, HD, (long long) G * HD,
-                HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if ((rank_l59 & 1) == 0) {
+                k_mla_small_bmm<false><<<dim3(rows8(HD), G, HKV), 256, 0, st>>>(
+                    w_vb_l59, mla_out_lat_f16, mla_ctx, HD, rank_l59, G);
+            } else {
+                cublasGemmStridedBatchedEx(
+                    blas, CUBLAS_OP_T, CUBLAS_OP_N, HD, G, rank_l59,
+                    &one, w_vb_l59, CUDA_R_16F, rank_l59, (long long) HD * rank_l59,
+                    mla_out_lat_f16, CUDA_R_16F, rank_l59, (long long) G * rank_l59,
+                    &zero, mla_ctx, CUDA_R_32F, HD, (long long) G * HD,
+                    HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
 
             k_dfly2_mla_corr_add_pre<<<H, HD, 0, st>>>(
                 mla_ctx, corr_q, k_pre, v_pre, corr_gate_lin, corr.block_gate_bias, 16,
@@ -868,6 +975,52 @@ struct DFly2Runtime {
 
             gemm_f16(blas, st, corr.o_proj, corr_att, y, H * HD, N, 1);
             k_add<<<grid1(N), kThreads, 0, st>>>(corr_out, y, N);
+        }
+    }
+
+    const float* refine_slot_mla(cublasHandle_t blas, cudaStream_t st,
+                                 int slot_idx, const float* d_prev_emb,
+                                 uint8_t* c_kv_l59, uint8_t* kr_l59, float* ir_l59,
+                                 const __half* w_kb_l59, const __half* w_vb_l59,
+                                 int rank_l59,
+                                 int32_t* snap_top_l59, int32_t snap_nsel_l59,
+                                 int anchor, int ctx, bool kv_q8, bool krope_q8) {
+        const float* h_k = h_blk + (size_t) slot_idx * N;
+        if (!corr.present) return h_k;
+        static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
+        const bool use_wmma = !scalar_sparse && H == 24 && HKV == 4 &&
+                              (rank_l59 == 256 || rank_l59 == 384 || rank_l59 == 512);
+        if (use_graph && quant_mode != 0 && use_wmma && slot_idx >= 0 && slot_idx < 8) {
+            if (!graph_slot_mla[slot_idx]) {
+                cudaGraph_t g = nullptr;
+                cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_slot_mla[%d] BeginCapture failed: %s\n",
+                                 slot_idx, cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                refine_slot_mla_body(blas, st, slot_idx, d_prev_emb, c_kv_l59, kr_l59, ir_l59,
+                                     w_kb_l59, w_vb_l59, rank_l59, snap_top_l59, snap_nsel_l59,
+                                     anchor, ctx, kv_q8, krope_q8, use_wmma);
+                err = cudaStreamEndCapture(st, &g);
+                if (err != cudaSuccess || !g) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_slot_mla[%d] EndCapture failed: %s\n",
+                                 slot_idx, cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                err = cudaGraphInstantiate(&graph_slot_mla[slot_idx], g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_slot_mla[%d] Instantiate failed: %s\n",
+                                 slot_idx, cudaGetErrorString(err));
+                    std::exit(1);
+                }
+            }
+            cudaGraphLaunch(graph_slot_mla[slot_idx], st);
+        } else {
+            refine_slot_mla_body(blas, st, slot_idx, d_prev_emb, c_kv_l59, kr_l59, ir_l59,
+                                 w_kb_l59, w_vb_l59, rank_l59, snap_top_l59, snap_nsel_l59,
+                                 anchor, ctx, kv_q8, krope_q8, use_wmma);
         }
         return corr_out;
     }

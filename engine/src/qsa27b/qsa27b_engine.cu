@@ -691,6 +691,8 @@ public:
     bool use_hmma_verify = false;
     cudaGraphExec_t graph_dec = nullptr;
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
+    cudaGraphExec_t graph_dec_long = nullptr;
+    cudaGraphExec_t graph_ver_long[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
     // Native MTP (blk.64) 1-layer FP16 KV cache + scratch buffers (allocated only when m->mtp.loaded)
@@ -783,7 +785,20 @@ public:
         vc.resize((size_t) m->n_qsa);
         idx_k_pre.resize((size_t) m->n_qsa);
         idx_pooled.resize((size_t) m->n_qsa);
+        const bool scalar_sparse_env = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
+        bool all_wmma_ranks = m->is_mla && (H == 24 && HKV == 4);
+        if (all_wmma_ranks) {
+            for (const Layer& ly : m->layers) {
+                if (ly.is_qsa && ly.mla_rank != 256 && ly.mla_rank != 384 && ly.mla_rank != 512) {
+                    all_wmma_ranks = false;
+                    break;
+                }
+            }
+        }
+        const int mla_splits_alloc = std::max(kQsaAttnSplits, kMlaDecSplits);
+
         if (m->is_mla) {
+            preconfigure_mla_wmma_kernels();
             mla_c_kv.resize((size_t) m->n_qsa);
             mla_k_rope.resize((size_t) m->n_qsa);
             mla_k_inv_rms.resize((size_t) m->n_qsa);
@@ -804,6 +819,7 @@ public:
             }
             const int nope_dim = HD - m->n_rot;
             const int max_r = m->mla_max_rank > 0 ? m->mla_max_rank : kMlaRank;
+            const int mla_pacc_t = (!scalar_sparse_env && all_wmma_ranks) ? kMaxVerify : T;
             mla_c_raw       = (float*) dalloc((size_t) T * max_r * 4);
             mla_c_f16       = (__half*) dalloc((size_t) T * max_r * 2);
             mla_kr_raw      = (float*) dalloc((size_t) T * HKV * m->n_rot * 4);
@@ -811,7 +827,7 @@ public:
             mla_q_rope      = (float*) dalloc((size_t) T * H * m->n_rot * 4);
             mla_q_nope_f16  = (__half*) dalloc((size_t) H * T * nope_dim * 2);
             mla_q_lat_f32   = (float*) dalloc((size_t) H * T * max_r * 4);
-            mla_pacc        = (float*) dalloc((size_t) H * T * kQsaAttnSplits * max_r * 4);
+            mla_pacc        = (float*) dalloc((size_t) H * mla_pacc_t * mla_splits_alloc * max_r * 4);
             mla_out_lat_f16 = (__half*) dalloc((size_t) H * T * max_r * 2);
             mla_ctx_f32     = (float*) dalloc((size_t) H * T * HD * 4);
             mla_tc_c_f16    = (__half*) dalloc((size_t) kMaxDenseL * max_r * 2);
@@ -870,9 +886,15 @@ public:
         gate = (float*) dalloc((size_t) T * H * HD * 4);
         att = (float*) dalloc((size_t) T * H * HD * 4);
 
-        pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
-        pm = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
-        pl = (float*) dalloc((size_t) T * H * kQsaAttnSplits * 4);
+        if (!m->is_mla) {
+            pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
+        } else if (m->mtp.loaded) {
+            pacc = (float*) dalloc((size_t) H * kQsaAttnSplits * HD * 4);
+        }
+        const int pm_t = (m->is_mla && !scalar_sparse_env && all_wmma_ranks) ? kMaxVerify : T;
+        const int pm_splits = m->is_mla ? mla_splits_alloc : kQsaAttnSplits;
+        pm = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
+        pl = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
         q_tc_f16 = (__half*) dalloc((size_t) H * T * HD * 2);
         attn_s_f32 = (float*) dalloc((size_t) H * T * kMaxDenseL * 4);
         attn_p_f16 = (__half*) dalloc((size_t) H * T * kMaxDenseL * 2);
@@ -922,6 +944,8 @@ public:
         if (blas) cublasDestroy(blas);
         if (graph_dec) cudaGraphExecDestroy(graph_dec);
         for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver[i]) cudaGraphExecDestroy(graph_ver[i]);
+        if (graph_dec_long) cudaGraphExecDestroy(graph_dec_long);
+        for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver_long[i]) cudaGraphExecDestroy(graph_ver_long[i]);
         if (h_embd_pin) cudaFreeHost(h_embd_pin);
         if (ev_ver_done) cudaEventDestroy(ev_ver_done);
         if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
@@ -966,27 +990,29 @@ public:
     }
 
     void print_profile_detail() const {
-        if (!do_profile_detail) return;
-        static const char* kNames[PB_COUNT] = {
-            "gdn_proj", "gdn_recur", "qsa_proj", "idx_prep", "idx_score",
-            "idx_topk", "mla_proj", "mla_attn", "ffn", "lm_head", "other"
-        };
-        auto dump_tbl = [&](const char* title, const double* arr, int calls, int toks) {
-            if (calls == 0) return;
-            double sum = 0.0;
-            for (int i = 0; i < PB_COUNT; ++i) sum += arr[i];
-            std::fprintf(stderr, "\n=== PROFILE_DETAIL [%s] calls=%d toks=%d total_gpu=%.2f ms (%.3f ms/call, %.2f tok/s) ===\n",
-                         title, calls, toks, sum, sum / calls,
-                         (toks > 0 && sum > 0.0) ? ((double) toks / (sum * 1e-3)) : 0.0);
-            for (int i = 0; i < PB_COUNT; ++i) {
-                if (arr[i] <= 0.0) continue;
-                std::fprintf(stderr, "  %-12s: %9.2f ms (%5.1f%%) | %.3f ms/call\n",
-                             kNames[i], arr[i], sum > 0.0 ? (100.0 * arr[i] / sum) : 0.0, arr[i] / calls);
-            }
-        };
-        dump_tbl("PREFILL", prof_pp_ms, prof_pp_calls, prof_pp_toks);
-        dump_tbl("DECODE_T1", prof_dec_ms, prof_dec_calls, prof_dec_calls);
-        dump_tbl("VERIFY_TN", prof_ver_bms, prof_ver_calls, prof_ver_calls);
+        if (!do_profile && !do_profile_detail) return;
+        if (do_profile_detail) {
+            static const char* kNames[PB_COUNT] = {
+                "gdn_proj", "gdn_recur", "qsa_proj", "idx_prep", "idx_score",
+                "idx_topk", "mla_proj", "mla_attn", "ffn", "lm_head", "other"
+            };
+            auto dump_tbl = [&](const char* title, const double* arr, int calls, int toks) {
+                if (calls == 0) return;
+                double sum = 0.0;
+                for (int i = 0; i < PB_COUNT; ++i) sum += arr[i];
+                std::fprintf(stderr, "\n=== PROFILE_DETAIL [%s] calls=%d toks=%d total_gpu=%.2f ms (%.3f ms/call, %.2f tok/s) ===\n",
+                             title, calls, toks, sum, sum / calls,
+                             (toks > 0 && sum > 0.0) ? ((double) toks / (sum * 1e-3)) : 0.0);
+                for (int i = 0; i < PB_COUNT; ++i) {
+                    if (arr[i] <= 0.0) continue;
+                    std::fprintf(stderr, "  %-12s: %9.2f ms (%5.1f%%) | %.3f ms/call\n",
+                                 kNames[i], arr[i], sum > 0.0 ? (100.0 * arr[i] / sum) : 0.0, arr[i] / calls);
+                }
+            };
+            dump_tbl("PREFILL", prof_pp_ms, prof_pp_calls, prof_pp_toks);
+            dump_tbl("DECODE_T1", prof_dec_ms, prof_dec_calls, prof_dec_calls);
+            dump_tbl("VERIFY_TN", prof_ver_bms, prof_ver_calls, prof_ver_calls);
+        }
         std::fprintf(stderr, "=== GRAPH_STATS dec_hits=%d ver_hits=%d eager_misses=%d ===\n",
                      graph_hits_dec, graph_hits_ver, graph_misses);
     }
@@ -1037,10 +1063,14 @@ public:
             if (use_hmma_verify && T >= 2 && T <= kMaxVerify) {
                 k_to_f16<<<grid1((int64_t) n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) n_in * T);
             }
-            if (T >= 2 && T <= 4) {
+            const bool any_il = (T >= 2 && T <= kMaxMmvqT) &&
+                                (K::native_mmvq_il_supported(12, T, 5120) ||
+                                 K::native_mmvq_il_supported(13, T, 5120) ||
+                                 K::native_mmvq_il_supported(14, T, 5120));
+            if (any_il && T <= 4) {
                 K::native_quantize_q8_1_il(xin, q8, q8_il, n_in, T, st);
                 q8_il_cols = T;
-            } else if (T >= 5 && T <= kMaxMmvqT) {
+            } else if (any_il) {
                 K::native_quantize_q8_1(xin, q8, n_in * T, 1, st);
                 K::native_q8_1_interleave(q8, q8_il, n_in, T, st);
                 q8_il_cols = T;
@@ -1222,6 +1252,9 @@ public:
                 if (!scalar_sparse && T > gemm_t) {
                     k_qsa_v2_score_wmma<<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
                         idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
+                } else if (T <= kMaxVerify) {
+                    k_qsa_v2_score_decode<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
                 } else {
                     k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
                         idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
@@ -1318,6 +1351,13 @@ public:
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                         top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
                         1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                } else if (!scalar_sparse && T <= kMaxVerify && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
+                    launch_qsa_mla_decode_splitk_wmma<false>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                    k_qsa_mla_splitk_merge_lse<<<H * T, R, 0, st>>>(
+                        mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, T, R);
                 } else {
                     k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
@@ -1469,11 +1509,13 @@ public:
         const int32_t p0_val = (int32_t) pos;
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
-        const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits && (T <= kMaxVerify) &&
-                               ((pos + T - 1) / kQsaBlock <= kQsaTopBlocks) &&
-                               (verify || T == 1);
+        const bool is_long_idx = ((pos + T - 1) / kQsaBlock > kQsaTopBlocks);
+        const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits &&
+                               (T <= kMaxVerify) && (T <= gemm_t) && (verify || T == 1);
         if (can_graph) {
-            cudaGraphExec_t& slot = verify ? graph_ver[T] : graph_dec;
+            cudaGraphExec_t& slot = is_long_idx
+                ? (verify ? graph_ver_long[T] : graph_dec_long)
+                : (verify ? graph_ver[T] : graph_dec);
             if (!slot) {
                 cudaGraph_t g = nullptr;
                 CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
