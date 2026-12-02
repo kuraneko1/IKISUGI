@@ -733,6 +733,7 @@ public:
     int32_t* d_pos = nullptr;
     bool use_cuda_graph = true;
     bool use_hmma_verify = false;
+    bool loop_skip_prefill = false;
     cudaGraphExec_t graph_dec = nullptr;
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
     cudaGraphExec_t graph_dec_long = nullptr;
@@ -1887,9 +1888,9 @@ public:
     }
 
     void run_forward_body(int T, int p0, bool compute_logits, bool verify,
-                          bool is_tree = false, int tree_max_depth = 0) {
+                          bool is_tree = false, int tree_max_depth = 0, bool skip_loop = false) {
         const int N = m->n_embd;
-        if (!m->loop.loaded || m->loop.num_passes <= 1) {
+        if (!m->loop.loaded || m->loop.num_passes <= 1 || skip_loop) {
             for (int l = 0; l < m->n_layers; ++l) {
                 run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0, is_tree, tree_max_depth);
             }
@@ -1982,7 +1983,7 @@ public:
         mark_embd_dma();
     }
 
-    void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify) {
+    void forward_tokens(const int32_t* toks, int T, bool compute_logits, bool verify, bool skip_loop = false) {
         wait_async_gdn();
         wait_embd_dma();
         const int N = m->n_embd;
@@ -1993,7 +1994,7 @@ public:
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
         const bool is_long_idx = ((pos + T - 1) / kQsaBlock > kQsaTopBlocks);
-        const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits &&
+        const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits && !skip_loop &&
                                (T <= kMaxVerify) && (T <= gemm_t) && (verify || T == 1);
         if (can_graph) {
             cudaGraphExec_t& slot = is_long_idx
@@ -2011,7 +2012,7 @@ public:
             if (verify) ++graph_hits_ver; else ++graph_hits_dec;
         } else {
             if (compute_logits && T <= kMaxVerify && (verify || T == 1)) ++graph_misses;
-            run_forward_body(T, pos, compute_logits, verify);
+            run_forward_body(T, pos, compute_logits, verify, false, 0, skip_loop);
             if (do_profile_detail) {
                 if (verify) {
                     prof_flush(prof_ver_bms);
@@ -2147,20 +2148,110 @@ public:
         CK(cudaStreamSynchronize(st));
     }
 
+    void sync_loop_prefill_state(int p_start, int p_end) {
+        if (!m->loop.loaded || m->loop.num_passes <= 1 || p_end <= p_start) return;
+        wait_async_gdn();
+        const int cs = m->loop.core_start;
+        const int ce = m->loop.core_end;
+        const int LT = m->loop.num_passes;
+        const int HKV = m->n_head_kv, HD = m->head_dim;
+        const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
+        const size_t s_bytes = (size_t) Sdim * HV * Sdim * 2;
+        const size_t c_bytes = (size_t) C * 3 * 4;
+        const int n_tok = p_end - p_start;
+        const int b0 = p_start / kQsaBlock;
+        const int b1 = p_end / kQsaBlock;
+        const int t0 = std::max(p_start, b1 * kQsaBlock);
+        const int n_tail = p_end - t0;
+        const int tail_ring_off = t0 & (kQsaIdxPreRing - 1);
+        const size_t kr_row_bytes = mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
+
+        for (int lid = cs; lid < ce; ++lid) {
+            const Layer& ly = m->layers[(size_t) lid];
+            if (!ly.is_qsa) {
+                const int gi_src = ly.gdn_idx;
+                for (int pass = 1; pass < LT; ++pass) {
+                    const int gi_dst = m->loop.core_gdn_slot(lid, pass);
+                    CK(cudaMemcpyAsync(S[gi_dst], S[gi_src], s_bytes, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(conv[gi_dst], conv[gi_src], c_bytes, cudaMemcpyDeviceToDevice, st));
+                }
+            } else {
+                const int qi_src = ly.qsa_idx;
+                const size_t c_row_bytes = m->is_mla
+                    ? (mla_kv_q8 ? (size_t) (ly.mla_rank / 32) * 34 : (size_t) (ly.mla_rank / 32) * 18)
+                    : 0;
+                for (int pass = 1; pass < LT; ++pass) {
+                    const int qi_dst = m->loop.core_qsa_slot(lid, pass);
+                    if (m->is_mla) {
+                        CK(cudaMemcpyAsync(mla_c_kv[qi_dst] + (size_t) p_start * c_row_bytes,
+                                           mla_c_kv[qi_src] + (size_t) p_start * c_row_bytes,
+                                           (size_t) n_tok * c_row_bytes, cudaMemcpyDeviceToDevice, st));
+                        for (int g = 0; g < HKV; ++g) {
+                            const size_t kr_off = ((size_t) g * ctx + p_start) * kr_row_bytes;
+                            CK(cudaMemcpyAsync(mla_k_rope[qi_dst] + kr_off, mla_k_rope[qi_src] + kr_off,
+                                               (size_t) n_tok * kr_row_bytes, cudaMemcpyDeviceToDevice, st));
+                            const size_t ir_off = (size_t) g * ctx + p_start;
+                            CK(cudaMemcpyAsync(mla_k_inv_rms[qi_dst] + ir_off, mla_k_inv_rms[qi_src] + ir_off,
+                                               (size_t) n_tok * 4, cudaMemcpyDeviceToDevice, st));
+                        }
+                    } else {
+                        for (int kh = 0; kh < HKV; ++kh) {
+                            const size_t kv_off = ((size_t) kh * ctx + p_start) * HD;
+                            CK(cudaMemcpyAsync(kc[qi_dst] + kv_off, kc[qi_src] + kv_off,
+                                               (size_t) n_tok * HD * 2, cudaMemcpyDeviceToDevice, st));
+                            CK(cudaMemcpyAsync(vc[qi_dst] + kv_off, vc[qi_src] + kv_off,
+                                               (size_t) n_tok * HD * 2, cudaMemcpyDeviceToDevice, st));
+                        }
+                    }
+                    if (b1 > b0) {
+                        CK(cudaMemcpyAsync(idx_pooled[qi_dst] + (size_t) b0 * kQsaIdxDim,
+                                           idx_pooled[qi_src] + (size_t) b0 * kQsaIdxDim,
+                                           (size_t) (b1 - b0) * kQsaIdxDim * 2, cudaMemcpyDeviceToDevice, st));
+                    }
+                    if (n_tail > 0) {
+                        CK(cudaMemcpyAsync(idx_k_pre[qi_dst] + (size_t) tail_ring_off * kQsaIdxDim,
+                                           idx_k_pre[qi_src] + (size_t) tail_ring_off * kQsaIdxDim,
+                                           (size_t) n_tail * kQsaIdxDim * 2, cudaMemcpyDeviceToDevice, st));
+                    }
+                }
+            }
+        }
+    }
+
     int32_t prefill_slice_and_sample(const int32_t* ptr, int n_fresh, int start_pos, int total_p,
                                      const Clock::time_point& t_pp0) {
-        for (int i = 0; i < n_fresh; i += max_chunk) {
-            const int nt = std::min(max_chunk, n_fresh - i);
-            const bool last = (i + nt == n_fresh);
-            forward_tokens(ptr + i, nt, last, false);
-            if (m->mtp.loaded) {
-                const int n_pairs = std::min(nt, n_fresh - 1 - i);
-                if (n_pairs > 0) mtp_kv_only(ptr + i + 1, x, n_pairs, start_pos + i);
+        const bool skip_pre = loop_skip_prefill && m->loop.loaded && m->loop.num_passes > 1 && n_fresh > 1;
+        if (skip_pre) {
+            const int n_pre = n_fresh - 1;
+            for (int i = 0; i < n_pre; i += max_chunk) {
+                const int nt = std::min(max_chunk, n_pre - i);
+                forward_tokens(ptr + i, nt, false, false, true);
+                if (m->mtp.loaded) mtp_kv_only(ptr + i + 1, x, nt, start_pos + i);
+                const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
+                const double tps = (double) (i + nt) / std::max(1e-6, el_ms * 1e-3);
+                std::printf("PP %d %d %.0f %.1f\n", start_pos + i + nt, total_p, el_ms, tps);
+                std::fflush(stdout);
             }
+            sync_loop_prefill_state(start_pos, start_pos + n_pre);
+            forward_tokens(ptr + n_pre, 1, true, false, false);
             const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
-            const double tps = (double) (i + nt) / std::max(1e-6, el_ms * 1e-3);
-            std::printf("PP %d %d %.0f %.1f\n", start_pos + i + nt, total_p, el_ms, tps);
+            const double tps = (double) n_fresh / std::max(1e-6, el_ms * 1e-3);
+            std::printf("PP %d %d %.0f %.1f\n", start_pos + n_fresh, total_p, el_ms, tps);
             std::fflush(stdout);
+        } else {
+            for (int i = 0; i < n_fresh; i += max_chunk) {
+                const int nt = std::min(max_chunk, n_fresh - i);
+                const bool last = (i + nt == n_fresh);
+                forward_tokens(ptr + i, nt, last, false);
+                if (m->mtp.loaded) {
+                    const int n_pairs = std::min(nt, n_fresh - 1 - i);
+                    if (n_pairs > 0) mtp_kv_only(ptr + i + 1, x, n_pairs, start_pos + i);
+                }
+                const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
+                const double tps = (double) (i + nt) / std::max(1e-6, el_ms * 1e-3);
+                std::printf("PP %d %d %.0f %.1f\n", start_pos + i + nt, total_p, el_ms, tps);
+                std::fflush(stdout);
+            }
         }
         int32_t pick = 0;
         CK(cudaMemcpyAsync(&pick, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
@@ -2367,13 +2458,25 @@ public:
 
     int32_t prefill_and_sample(const std::vector<int32_t>& prompt) {
         const int n = (int) prompt.size();
-        for (int i = 0; i < n; i += max_chunk) {
-            const int nt = std::min(max_chunk, n - i);
-            const bool last = (i + nt == n);
-            forward_tokens(prompt.data() + i, nt, last, false);
-            if (m->mtp.loaded) {
-                const int n_pairs = std::min(nt, n - 1 - i);
-                if (n_pairs > 0) mtp_kv_only(prompt.data() + i + 1, x, n_pairs, i);
+        const bool skip_pre = loop_skip_prefill && m->loop.loaded && m->loop.num_passes > 1 && n > 1;
+        if (skip_pre) {
+            const int n_pre = n - 1;
+            for (int i = 0; i < n_pre; i += max_chunk) {
+                const int nt = std::min(max_chunk, n_pre - i);
+                forward_tokens(prompt.data() + i, nt, false, false, true);
+                if (m->mtp.loaded) mtp_kv_only(prompt.data() + i + 1, x, nt, i);
+            }
+            sync_loop_prefill_state(0, n_pre);
+            forward_tokens(prompt.data() + n_pre, 1, true, false, false);
+        } else {
+            for (int i = 0; i < n; i += max_chunk) {
+                const int nt = std::min(max_chunk, n - i);
+                const bool last = (i + nt == n);
+                forward_tokens(prompt.data() + i, nt, last, false);
+                if (m->mtp.loaded) {
+                    const int n_pairs = std::min(nt, n - 1 - i);
+                    if (n_pairs > 0) mtp_kv_only(prompt.data() + i + 1, x, n_pairs, i);
+                }
             }
         }
         int32_t pick = 0;
@@ -3692,6 +3795,7 @@ int run(int argc, char** argv) {
     int loop_passes = -1;
     float loop_cd_omega = 0.0f;
     bool loop_cd_ref_first = false;
+    bool loop_skip_prefill = false;
     bool no_cuda_graph = false;
     std::string tokens_str = "9707";
     std::string tokens_file;
@@ -3746,6 +3850,7 @@ int run(int argc, char** argv) {
             else if (r == "first") loop_cd_ref_first = true;
             else { std::fprintf(stderr, "invalid --loop-cd-ref %s (use prev|first)\n", r.c_str()); return 1; }
         }
+        else if (a == "--loop-skip-prefill") loop_skip_prefill = true;
         else if (a == "--no-cuda-graph") no_cuda_graph = true;
         else if (a == "--dfly2-q8") dfly2_qmode = 8;
         else if (a == "--dfly2-q4") dfly2_qmode = 2;
@@ -3848,6 +3953,7 @@ int run(int argc, char** argv) {
     else K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.do_profile_detail = do_profile_detail;
+    eng.loop_skip_prefill = loop_skip_prefill;
     eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     eng.fore_mode = fore_mode;
@@ -3869,6 +3975,10 @@ int run(int argc, char** argv) {
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
+    }
+    if (loop_skip_prefill && model.loop.loaded && model.loop.num_passes > 1) {
+        std::fprintf(stderr, "strata-qsa27b: --loop-skip-prefill enabled (T=1 single-pass prefill + D2D state sync, full T=%d decode)\n",
+                     model.loop.num_passes);
     }
 
     DFly2Runtime dfly2;
@@ -4046,9 +4156,10 @@ int run(int argc, char** argv) {
             int32_t next_tok = 0;
             if (split_pre > reuse && split_pre < n_p) {
                 const int n_pre = split_pre - reuse;
+                const bool do_skip_pre = eng.loop_skip_prefill && model.loop.loaded && model.loop.num_passes > 1;
                 for (int i = 0; i < n_pre; i += eng.max_chunk) {
                     const int nt = std::min(eng.max_chunk, n_pre - i);
-                    eng.forward_tokens(sprompt.data() + reuse + i, nt, false, false);
+                    eng.forward_tokens(sprompt.data() + reuse + i, nt, false, false, do_skip_pre);
                     if (model.mtp.loaded) {
                         eng.mtp_kv_only(sprompt.data() + reuse + i + 1, eng.x, nt, reuse + i);
                     }
@@ -4057,6 +4168,7 @@ int run(int argc, char** argv) {
                                 (double) (i + nt) / std::max(1e-6, el_ms * 1e-3));
                     std::fflush(stdout);
                 }
+                if (do_skip_pre) eng.sync_loop_prefill_state(reuse, split_pre);
                 live_tokens.insert(live_tokens.end(), sprompt.begin() + reuse, sprompt.begin() + split_pre);
                 save_ckpt(live_tokens);
                 next_tok = eng.prefill_slice_and_sample(sprompt.data() + split_pre, n_p - split_pre, split_pre, n_p, t_pp0);
