@@ -1411,6 +1411,169 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
     return sample_tokens_spec_impl<true>(logits, n_tokens, n_vocab, history, history_len, p, dtok, qbuf, n_q, out, stream);
 }
 
+__global__ void __launch_bounds__(32)
+rrsw2_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
+                          int32_t d1, const int32_t* __restrict__ q1_row,
+                          int32_t d2, const int32_t* __restrict__ q2_row,
+                          int* __restrict__ out) {
+    const int lane = (int) threadIdx.x;
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    __shared__ double rw[kSelMax];
+    for (int e = lane; e < n_blocks * k; e += 32) lists[e] = cand[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, k, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+
+    int acc1 = 0;
+    if (lane == 0 && d1 >= 0) {
+        double pd1 = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            if (sel_ids[i] == d1) { pd1 = ex[i]; break; }
+        }
+        double q1d = -1.0;
+        if (q1_row != nullptr) {
+            const float* q1p = (const float*) (q1_row + strata::core::kSpecQEntries);
+            for (int i = 0; i < strata::core::kSpecQEntries && q1_row[i] >= 0; ++i) {
+                if (q1_row[i] == d1) { q1d = (double) q1p[i]; break; }
+            }
+        }
+        const float u1 = philox_uniform(p.seed, p.counter | strata::core::kSpecCtrAccept);
+        acc1 = (pd1 > 0.0 && (q1d > 0.0 ? (double) u1 * q1d < pd1 : (double) u1 < pd1)) ? 1 : 0;
+    }
+    acc1 = __shfl_sync(kFullMask, acc1, 0);
+    if (acc1) {
+        if (lane == 0) *out = d1;
+        return;
+    }
+
+    for (int i = lane; i < n_keep; i += 32) {
+        double wi;
+        if (q1_row == nullptr) {
+            wi = (sel_ids[i] == d1) ? 0.0 : ex[i];
+        } else {
+            const float* q1p = (const float*) (q1_row + strata::core::kSpecQEntries);
+            double qi = 0.0;
+            for (int j = 0; j < strata::core::kSpecQEntries && q1_row[j] >= 0; ++j) {
+                if (q1_row[j] == sel_ids[i]) { qi = (double) q1p[j]; break; }
+            }
+            wi = ex[i] - qi;
+            if (wi < 0.0) wi = 0.0;
+        }
+        rw[i] = wi;
+    }
+    __syncwarp();
+    double Z1 = 0.0;
+    if (lane == 0) {
+        for (int i = 0; i < n_keep; ++i) Z1 += rw[i];
+    }
+    Z1 = __shfl_sync(kFullMask, Z1, 0);
+    if (!(Z1 > 0.0)) {
+        if (lane == 0) {
+            const float u = philox_uniform(p.seed, p.counter | strata::core::kSpecCtrResid);
+            double cum = 0.0;
+            int tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { tok = sel_ids[i]; break; }
+            }
+            *out = tok;
+        }
+        return;
+    }
+    for (int i = lane; i < n_keep; i += 32) rw[i] /= Z1;
+    __syncwarp();
+
+    int acc2 = 0;
+    if (lane == 0 && d2 >= 0) {
+        double r1d = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            if (sel_ids[i] == d2) { r1d = rw[i]; break; }
+        }
+        double q2d = -1.0;
+        if (q2_row != nullptr) {
+            const float* q2p = (const float*) (q2_row + strata::core::kSpecQEntries);
+            for (int i = 0; i < strata::core::kSpecQEntries && q2_row[i] >= 0; ++i) {
+                if (q2_row[i] == d2) { q2d = (double) q2p[i]; break; }
+            }
+        }
+        const float u2 = philox_uniform(p.seed, p.counter | strata::core::kSpecCtrAccept2);
+        acc2 = (r1d > 0.0 && (q2d > 0.0 ? (double) u2 * q2d < r1d : (double) u2 < r1d)) ? 1 : 0;
+    }
+    acc2 = __shfl_sync(kFullMask, acc2, 0);
+    if (acc2) {
+        if (lane == 0) *out = d2;
+        return;
+    }
+
+    for (int i = lane; i < n_keep; i += 32) {
+        const double r1i = rw[i];
+        double wi;
+        if (q2_row == nullptr) {
+            wi = (sel_ids[i] == d2) ? 0.0 : r1i;
+        } else {
+            const float* q2p = (const float*) (q2_row + strata::core::kSpecQEntries);
+            double qi = 0.0;
+            for (int j = 0; j < strata::core::kSpecQEntries && q2_row[j] >= 0; ++j) {
+                if (q2_row[j] == sel_ids[i]) { qi = (double) q2p[j]; break; }
+            }
+            wi = r1i - qi;
+            if (wi < 0.0) wi = 0.0;
+        }
+        ex[i] = wi;
+    }
+    __syncwarp();
+    if (lane == 0) {
+        double Z2 = 0.0;
+        for (int i = 0; i < n_keep; ++i) Z2 += ex[i];
+        const double* dist = (Z2 > 0.0) ? ex : rw;
+        const double denom = (Z2 > 0.0) ? Z2 : 1.0;
+        const float u3 = philox_uniform(p.seed, p.counter | strata::core::kSpecCtrResid);
+        double cum = 0.0;
+        int last = -1;
+        int tok = sel_ids[0];
+        bool done = false;
+        for (int i = 0; i < n_keep; ++i) {
+            if (!(dist[i] > 0.0)) continue;
+            last = i;
+            cum += dist[i] / denom;
+            if ((double) u3 < cum) { tok = sel_ids[i]; done = true; break; }
+        }
+        if (!done && last >= 0) tok = sel_ids[last];
+        *out = tok;
+    }
+}
+
+bool sample_token_rrsw2(const float* logits, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, int32_t d1, const int32_t* q1_row,
+                        int32_t d2, const int32_t* q2_row, int32_t* out, void* stream) {
+    if (n_vocab <= 0 || p.greedy || p.temperature <= 0.0f) return false;
+    if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || stream_capturing(stream)) return false;
+    int2* scratch = split_scratch(stream, (size_t) 16 * n_blocks * kSelMax);
+    if (scratch == nullptr) return false;
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0,
+                                (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
+    rrsw2_verify_merge_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        scratch, n_blocks, n_vocab, p, k, d1, q1_row, d2, q2_row, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_token_rrsw2 launch: %s\n", cudaGetErrorString(e));
+        return false;
+    }
+    if (stream == nullptr) {
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    }
+    return true;
+}
+
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream) {

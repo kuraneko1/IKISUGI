@@ -91,6 +91,12 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream);
 
+// 2-branch without-replacement root verifier (RRSw2): tests d1 ~ Q1 against target P, then on rejection
+// draws from R1 = norm(max(0, P - Q1)) by testing d2 ~ Q2 against R1, then R2 = norm(max(0, R1 - Q2)).
+bool sample_token_rrsw2(const float* logits, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, int32_t d1, const int32_t* q1_row,
+                        int32_t d2, const int32_t* q2_row, int32_t* out, void* stream);
+
 // #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
 // tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).
 // The prompt, including earlier assistant turns in it, is not counted, so a number or a quoted answer in the new

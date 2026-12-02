@@ -76,6 +76,8 @@ inline float spec_min_temp() {
 inline constexpr int kSpecQEntries = 64;
 inline constexpr int kSpecQStride = 2 * kSpecQEntries;
 
+inline constexpr uint64_t kSpecCtrDraft2 = 1ull << 59;
+inline constexpr uint64_t kSpecCtrAccept2 = 1ull << 60;
 inline constexpr uint64_t kSpecCtrAccept = 1ull << 62;
 inline constexpr uint64_t kSpecCtrResid = 1ull << 63;
 inline constexpr uint64_t kSpecCtrDraft = 1ull << 61;

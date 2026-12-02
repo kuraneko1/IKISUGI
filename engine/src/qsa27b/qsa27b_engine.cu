@@ -31,6 +31,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -628,6 +629,81 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
     return true;
 }
 
+static float host_splitmix_uniform(uint64_t seed, uint64_t ctr) {
+    uint64_t z = (seed ^ 0x9e3779b97f4a7c15ULL) + ctr * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    return (float) (z >> 40) * (1.0f / 16777216.0f);
+}
+
+static void qrow_top2_stats(const int32_t* qrow, float& p1, float& p2, int& count) {
+    p1 = 0.0f;
+    p2 = 0.0f;
+    count = 0;
+    const float* qp = reinterpret_cast<const float*>(qrow + strata::core::kSpecQEntries);
+    for (int i = 0; i < strata::core::kSpecQEntries && qrow[i] >= 0; ++i) {
+        const float pr = qp[i];
+        ++count;
+        if (pr > p1) {
+            p2 = p1;
+            p1 = pr;
+        } else if (pr > p2) {
+            p2 = pr;
+        }
+    }
+}
+
+static bool build_masked_q2_and_draw(const int32_t* h_q_raw, int32_t forbid_tok,
+                                     uint64_t seed, uint64_t ctr, int32_t* h_q2_out,
+                                     int32_t& out_tok, float& out_pmax, float& out_rem_mass) {
+    const float* q_pr = reinterpret_cast<const float*>(h_q_raw + strata::core::kSpecQEntries);
+    int32_t ids[strata::core::kSpecQEntries];
+    double prs[strata::core::kSpecQEntries];
+    int cnt = 0;
+    double rem_mass = 0.0;
+    for (int i = 0; i < strata::core::kSpecQEntries && h_q_raw[i] >= 0; ++i) {
+        const int32_t id = h_q_raw[i];
+        const float pr = q_pr[i];
+        if (id == forbid_tok || !(pr > 0.0f)) continue;
+        ids[cnt] = id;
+        prs[cnt] = (double) pr;
+        rem_mass += (double) pr;
+        ++cnt;
+    }
+    out_rem_mass = (float) rem_mass;
+    float* q2_pr = reinterpret_cast<float*>(h_q2_out + strata::core::kSpecQEntries);
+    if (cnt == 0 || rem_mass <= 1e-7) {
+        for (int i = 0; i < strata::core::kSpecQEntries; ++i) {
+            h_q2_out[i] = -1;
+            q2_pr[i] = 0.0f;
+        }
+        out_pmax = 0.0f;
+        return false;
+    }
+    double pmax = 0.0;
+    for (int i = 0; i < cnt; ++i) {
+        prs[i] /= rem_mass;
+        if (prs[i] > pmax) pmax = prs[i];
+        h_q2_out[i] = ids[i];
+        q2_pr[i] = (float) prs[i];
+    }
+    for (int i = cnt; i < strata::core::kSpecQEntries; ++i) {
+        h_q2_out[i] = -1;
+        q2_pr[i] = 0.0f;
+    }
+    const float u = host_splitmix_uniform(seed, ctr);
+    double cum = 0.0;
+    int pick = cnt - 1;
+    for (int i = 0; i < cnt; ++i) {
+        cum += prs[i];
+        if ((double) u < cum) { pick = i; break; }
+    }
+    out_tok = ids[pick];
+    out_pmax = (float) pmax;
+    return true;
+}
+
 class Engine {
 public:
     int gemm_t = 8;
@@ -737,6 +813,7 @@ public:
     bool fore_vis = false;
     bool fore_mtp_shortlist = false;
     float fore_fork_p1 = 0.65f;
+    float fore_sampled_fork_p1 = 0.0f;
     float fore_fork_p2 = 0.15f;
     double prof_fore_mtp_ms = 0.0;
     int fore_forks = 0, fore_a_hits = 0, fore_b_hits = 0, fore_misses = 0, fore_b_bonus_toks = 0;
@@ -2751,16 +2828,43 @@ public:
                 }
             }
         } else if (eff_cap > 0 && fore_mode == 3) {
-            // Mode 2a-mtp: MTP-1 top-2 fork + DFly2 completion (PR #8 literal 2-branch hybrid tree).
+            // Mode 2a-mtp: MTP-1 top-2 fork + DFly2 completion (PR #8 literal 2-branch hybrid tree, RRSw2 when sampled).
             int32_t m_tok1 = 0, m_tok2 = 0;
             float m_p1 = 0.0f, m_p2 = 0.0f;
-            mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
-            mtp_ran = true;
+            bool do_fork = false;
+            if (sampled) {
+                mtp_step1(pos0, false, do_sp, true, d_spec_qrows, &m_tok1, &m_p1, nullptr, nullptr, &mtp_ms, &h_ms);
+                mtp_ran = true;
+                if (fore_sampled_fork_p1 > 0.0f && eff_cap >= 1) {
+                    int32_t h_q1[strata::core::kSpecQStride] = {};
+                    CK(cudaMemcpyAsync(h_q1, d_spec_qrows, sizeof(h_q1), cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+                    float q1_p1 = 0.0f, q1_p2 = 0.0f;
+                    int n_q1 = 0;
+                    qrow_top2_stats(h_q1, q1_p1, q1_p2, n_q1);
+                    m_p1 = q1_p1;
+                    do_fork = (q1_p1 < fore_sampled_fork_p1) && (q1_p2 >= fore_fork_p2) && (n_q1 >= 2);
+                    if (do_fork) {
+                        int32_t h_q2[strata::core::kSpecQStride] = {};
+                        float rem_mass = 0.0f;
+                        if (build_masked_q2_and_draw(h_q1, m_tok1, seed, (uint64_t) pos0 | strata::core::kSpecCtrDraft2,
+                                                     h_q2, m_tok2, m_p2, rem_mass) &&
+                            rem_mass >= fore_fork_p2) {
+                            CK(cudaMemcpyAsync(d_spec_qrows_b, h_q2, sizeof(h_q2), cudaMemcpyHostToDevice, st));
+                        } else {
+                            do_fork = false;
+                        }
+                    }
+                }
+            } else {
+                mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
+                mtp_ran = true;
+                do_fork = (m_p1 < fore_fork_p1) && (m_p2 >= fore_fork_p2) &&
+                          (m_tok2 >= 0) && (m_tok2 != m_tok1) && (eff_cap >= 1);
+            }
 
             cand_a[1] = m_tok1;
             len_a = 1;
-            const bool do_fork = (m_p1 < fore_fork_p1) && (m_p2 >= fore_fork_p2) &&
-                                 (m_tok2 >= 0) && (m_tok2 != m_tok1) && (eff_cap >= 1);
             const bool stop1 = !do_fork && (draft_thresh > 0.0f && !sampled &&
                                             (double) m_p1 < std::min((double) draft_thresh, 0.25));
             const int max_a = do_fork ? std::min(eff_cap, 4) : std::min(eff_cap, kDfly2Gamma);
@@ -2912,7 +3016,18 @@ public:
                 if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
 
                 if (fore_mode == 2 && s == 1) {
-                    want_fork = ((double) d_p < (double) fore_fork_p1) && (eff_cap >= 1);
+                    if (sampled) {
+                        int32_t h_q1[strata::core::kSpecQStride] = {};
+                        CK(cudaMemcpyAsync(h_q1, d_spec_qrows, sizeof(h_q1), cudaMemcpyDeviceToHost, st));
+                        CK(cudaStreamSynchronize(st));
+                        float q1_p1 = 0.0f, q1_p2 = 0.0f;
+                        int n_q1 = 0;
+                        qrow_top2_stats(h_q1, q1_p1, q1_p2, n_q1);
+                        d_p = q1_p1;
+                        want_fork = (q1_p1 < fore_fork_p1) && (q1_p2 >= fore_fork_p2) && (n_q1 >= 2) && (eff_cap >= 1);
+                    } else {
+                        want_fork = ((double) d_p < (double) fore_fork_p1) && (eff_cap >= 1);
+                    }
                     if (want_fork) {
                         max_a = std::min(eff_cap, 4); // reserve up to 3 nodes for Branch B (1+4+3 <= 8)
                         cand_a[1] = d_tok;
@@ -2932,15 +3047,37 @@ public:
 
             const int room_b_2a = std::min(kMaxVerify - 1 - len_a, std::max(0, ctx - pos0 - 1 - len_a));
             if (fore_mode == 2 && want_fork && len_a >= 1 && room_b_2a >= 1) {
-                int32_t m_tok1 = 0, m_tok2 = 0;
-                float m_p1 = 0.0f, m_p2 = 0.0f;
-                mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
-                mtp_ran = true;
-
-                const int32_t b1 = (m_tok1 != cand_a[1]) ? m_tok1 : m_tok2;
-                const float p_b1 = (m_tok1 != cand_a[1]) ? m_p1 : m_p2;
+                int32_t b1 = 0;
+                float p_b1 = 0.0f;
+                bool ok_b1 = false;
                 const int max_b = std::min({eff_cap, kDfly2Gamma, room_b_2a});
-                if (max_b >= 1 && b1 >= 0 && b1 != cand_a[1] && p_b1 >= fore_fork_p2) {
+                if (sampled) {
+                    int32_t m_tok_unused = 0;
+                    float m_p_unused = 0.0f;
+                    mtp_step1(pos0, false, do_sp, true, d_spec_qrows_b, &m_tok_unused, &m_p_unused, nullptr, nullptr, &mtp_ms, &h_ms);
+                    mtp_ran = true;
+                    int32_t h_q2_raw[strata::core::kSpecQStride] = {};
+                    int32_t h_q2[strata::core::kSpecQStride] = {};
+                    CK(cudaMemcpyAsync(h_q2_raw, d_spec_qrows_b, sizeof(h_q2_raw), cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+                    float rem_mass = 0.0f;
+                    if (max_b >= 1 &&
+                        build_masked_q2_and_draw(h_q2_raw, cand_a[1], seed, (uint64_t) pos0 | strata::core::kSpecCtrDraft2,
+                                                 h_q2, b1, p_b1, rem_mass) &&
+                        rem_mass >= fore_fork_p2) {
+                        CK(cudaMemcpyAsync(d_spec_qrows_b, h_q2, sizeof(h_q2), cudaMemcpyHostToDevice, st));
+                        ok_b1 = true;
+                    }
+                } else {
+                    int32_t m_tok1 = 0, m_tok2 = 0;
+                    float m_p1 = 0.0f, m_p2 = 0.0f;
+                    mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
+                    mtp_ran = true;
+                    b1 = (m_tok1 != cand_a[1]) ? m_tok1 : m_tok2;
+                    p_b1 = (m_tok1 != cand_a[1]) ? m_p1 : m_p2;
+                    ok_b1 = (max_b >= 1 && b1 >= 0 && b1 != cand_a[1] && p_b1 >= fore_fork_p2);
+                }
+                if (ok_b1) {
                     cand_b[1] = b1;
                     len_b = 1;
                     if (max_b >= 2) {
@@ -3001,7 +3138,7 @@ public:
         int win_branch = -1; // -1=miss, 0=A, 1=B
         TreePath win_path{};
         int32_t win_cand[kMaxVerify] = {};
-        const bool use_tree_ver = (len_b > 0) || (len_a > 0 && fore_mode <= 1) || ((fore_mode == 2 || fore_mode == 3) && sampled && len_a > 0);
+        const bool use_tree_ver = (len_b > 0);
 
         const auto tv0 = Clock::now();
         int T_ver = 1;
@@ -3071,22 +3208,6 @@ public:
                     win_path.n_kept = 1;
                 }
                 out_tokens.push_back(next_anchor);
-            } else if (len_b == 0 && (!sampled || fore_mode <= 1)) {
-                // Single-branch in tree buffer (`1a`/`1b`): nodes 0..len_a are contiguous [0 .. len_a].
-                int32_t target_picks[kMaxVerify] = {};
-                verify_sample_picks(cand_a, td.n, len_a, pos0, true, sampled, sp, seed, pen_tail, pen_tail_n, target_picks);
-                while (n_acc < len_a && target_picks[n_acc] == cand_a[n_acc + 1]) {
-                    out_tokens.push_back(cand_a[n_acc + 1]);
-                    ++n_acc;
-                }
-                next_anchor = target_picks[n_acc];
-                out_tokens.push_back(next_anchor);
-                if (n_acc > 0) {
-                    win_branch = 0;
-                    for (int k = 0; k <= n_acc; ++k) win_cand[k] = cand_a[k];
-                }
-                win_path.n_kept = 1 + n_acc;
-                for (int k = 0; k < win_path.n_kept; ++k) win_path.node[k] = k;
             } else {
                 // Two-stage Appendix A.5 tree verify: exact P_target root draw y_0, then coupled branch rows.
                 const int V = m->vocab_size;
@@ -3097,7 +3218,16 @@ public:
                     CK(cudaMemcpyAsync(d_spec_hist, h_spec_hist_buf.data(), (size_t) h_pen * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, st));
                 }
-                K::sample_tokens(logits, 1, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen, ksp_root, d_pick, st);
+                if (sampled && len_b > 0) {
+                    const bool ok_rrsw2 = K::sample_token_rrsw2(
+                        logits, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen, ksp_root,
+                        cand_a[1], d_spec_qrows, cand_b[1], d_spec_qrows_b, d_pick, st);
+                    if (!ok_rrsw2) {
+                        K::sample_tokens(logits, 1, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen, ksp_root, d_pick, st);
+                    }
+                } else {
+                    K::sample_tokens(logits, 1, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen, ksp_root, d_pick, st);
+                }
                 int32_t y0 = 0;
                 CK(cudaMemcpyAsync(&y0, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
                 CK(cudaStreamSynchronize(st));
@@ -3453,6 +3583,279 @@ struct SpecBackoff {
     }
 };
 
+static bool run_rrsw_self_test() {
+    struct Regime {
+        const char* name;
+        int V;
+        int K;
+        std::vector<int32_t> ids;
+        std::vector<float> logits;
+        std::vector<float> q1;
+        bool use_q2_mask_q1;
+        std::vector<float> q2_fixed;
+        int top_k;
+        float top_p;
+        float min_p;
+        float temp;
+    };
+
+    auto make_chain_p = [&](const std::vector<float>& logits, const std::vector<int32_t>& ids,
+                            int top_k, float top_p, float min_p, float temp, std::vector<double>& p_out) {
+        const int K = (int) logits.size();
+        std::vector<int> ord(K);
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+            if (logits[(size_t) a] != logits[(size_t) b]) return logits[(size_t) a] > logits[(size_t) b];
+            return ids[(size_t) a] < ids[(size_t) b];
+        });
+        int k_cut = std::min(K, (top_k > 0) ? std::min(top_k, 64) : 64);
+        ord.resize((size_t) k_cut);
+        double mx = logits[(size_t) ord[0]];
+        int n_keep = k_cut;
+        if (top_p < 1.0f) {
+            std::vector<double> ex(k_cut);
+            double s = 0.0;
+            for (int i = 0; i < k_cut; ++i) {
+                ex[i] = std::exp((double) logits[(size_t) ord[i]] - mx);
+                s += ex[i];
+            }
+            double cum = 0.0;
+            for (int i = 0; i < k_cut; ++i) {
+                cum += ex[i] / s;
+                if (cum >= (double) top_p) { n_keep = i + 1; break; }
+            }
+        }
+        if (min_p > 0.0f) {
+            const float thresh = logits[(size_t) ord[0]] + std::log(min_p);
+            for (int i = 0; i < n_keep; ++i) {
+                if (logits[(size_t) ord[i]] < thresh) { n_keep = i; break; }
+            }
+        }
+        if (n_keep < 1) n_keep = 1;
+        const double inv_t = 1.0 / (double) temp;
+        const double smx = (double) logits[(size_t) ord[0]] * inv_t;
+        std::vector<double> w((size_t) n_keep);
+        double sum = 0.0;
+        for (int i = 0; i < n_keep; ++i) {
+            w[(size_t) i] = std::exp((double) logits[(size_t) ord[i]] * inv_t - smx);
+            sum += w[(size_t) i];
+        }
+        p_out.assign((size_t) K, 0.0);
+        for (int i = 0; i < n_keep; ++i) p_out[(size_t) ord[(size_t) i]] = w[(size_t) i] / sum;
+    };
+
+    std::vector<Regime> regimes = {
+        {"1_peaked_masked", 8192, 10,
+         {13, 107, 421, 902, 1500, 2300, 3400, 4800, 5900, 7700},
+         {4.20f, 3.60f, 3.10f, 2.75f, 2.40f, 2.00f, 1.50f, 1.10f, 0.70f, 0.20f},
+         {0.42f, 0.24f, 0.14f, 0.08f, 0.05f, 0.03f, 0.02f, 0.01f, 0.005f, 0.005f},
+         true, {}, 20, 0.95f, 0.0f, 1.0f},
+        {"2_uncertain_fork_masked", 8192, 12,
+         {5, 88, 256, 700, 1200, 1999, 2500, 3100, 4100, 5200, 6100, 7900},
+         {3.20f, 2.95f, 2.65f, 2.30f, 1.95f, 1.60f, 1.25f, 0.90f, 0.60f, 0.30f, 0.0f, -0.4f},
+         {0.34f, 0.26f, 0.16f, 0.09f, 0.05f, 0.03f, 0.025f, 0.02f, 0.01f, 0.008f, 0.004f, 0.003f},
+         true, {}, 20, 0.95f, 0.0f, 1.0f},
+        {"3_mismatched_2a_separate_q2", 8192, 10,
+         {42, 310, 888, 1777, 2400, 3333, 4444, 5555, 6666, 7777},
+         {3.50f, 3.20f, 2.90f, 2.50f, 2.10f, 1.70f, 1.30f, 0.80f, 0.30f, -0.2f},
+         {0.10f, 0.35f, 0.25f, 0.05f, 0.12f, 0.05f, 0.04f, 0.02f, 0.01f, 0.01f},
+         false, {0.30f, 0.10f, 0.15f, 0.20f, 0.08f, 0.07f, 0.04f, 0.03f, 0.02f, 0.01f}, 20, 0.95f, 0.0f, 1.0f},
+        {"4_chain_cut_topk_topp_minp_temp", 8192, 14,
+         {11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 222, 333, 444, 555},
+         {4.00f, 3.60f, 3.20f, 2.85f, 2.50f, 2.15f, 1.80f, 1.10f, 0.70f, 0.30f, 0.10f, -0.2f, -0.6f, -1.0f},
+         {0.28f, 0.22f, 0.18f, 0.12f, 0.08f, 0.05f, 0.04f, 0.03f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+         true, {}, 8, 0.85f, 0.05f, 0.8f},
+        {"5_qwen248k_near_exact_q1", 248320, 8,
+         {19, 198, 220, 760, 48120, 96026, 150869, 248046},
+         {4.00f, 3.30f, 2.70f, 2.20f, 1.80f, 1.30f, 0.80f, 0.20f},
+         {}, true, {}, 20, 0.95f, 0.0f, 1.0f},
+    };
+
+    const int max_V = 248320;
+    const int N_MC = 200000;
+    float* d_logits = nullptr;
+    int32_t* d_q1 = nullptr;
+    int32_t* d_q2_table = nullptr;
+    int32_t* d_out = nullptr;
+    CK(cudaMalloc(&d_logits, (size_t) max_V * sizeof(float)));
+    CK(cudaMalloc(&d_q1, (size_t) strata::core::kSpecQStride * sizeof(int32_t)));
+    CK(cudaMalloc(&d_q2_table, (size_t) 32 * strata::core::kSpecQStride * sizeof(int32_t)));
+    CK(cudaMalloc(&d_out, (size_t) N_MC * sizeof(int32_t)));
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+
+    auto pack_qrow = [](const std::vector<int32_t>& ids, const std::vector<double>& probs, int32_t* dst) {
+        float* qp = reinterpret_cast<float*>(dst + strata::core::kSpecQEntries);
+        int w = 0;
+        for (size_t i = 0; i < ids.size() && w < strata::core::kSpecQEntries; ++i) {
+            if (probs[i] > 0.0) {
+                dst[w] = ids[i];
+                qp[w] = (float) probs[i];
+                ++w;
+            }
+        }
+        for (int i = w; i < strata::core::kSpecQEntries; ++i) {
+            dst[i] = -1;
+            qp[i] = 0.0f;
+        }
+    };
+
+    std::vector<float> h_logits((size_t) max_V);
+    std::vector<int32_t> h_out((size_t) N_MC);
+    for (size_t ri = 0; ri < regimes.size(); ++ri) {
+        auto& reg = regimes[ri];
+        std::vector<double> P;
+        make_chain_p(reg.logits, reg.ids, reg.top_k, reg.top_p, reg.min_p, reg.temp, P);
+        std::vector<double> Q1((size_t) reg.K);
+        if (reg.q1.empty()) {
+            Q1 = P;
+        } else {
+            double qs = 0.0;
+            for (int i = 0; i < reg.K; ++i) { Q1[(size_t) i] = reg.q1[(size_t) i]; qs += Q1[(size_t) i]; }
+            for (int i = 0; i < reg.K; ++i) Q1[(size_t) i] /= qs;
+        }
+
+        // Build Q2(. | d1_idx) for every possible d1_idx in [0..K)
+        std::vector<std::vector<double>> Q2_cond((size_t) reg.K, std::vector<double>((size_t) reg.K, 0.0));
+        std::vector<int32_t> h_q1(strata::core::kSpecQStride);
+        pack_qrow(reg.ids, Q1, h_q1.data());
+        std::vector<int32_t> h_q2_tbl((size_t) reg.K * strata::core::kSpecQStride, 0);
+        for (int a = 0; a < reg.K; ++a) {
+            int32_t* q2r = h_q2_tbl.data() + (size_t) a * strata::core::kSpecQStride;
+            const std::vector<double>* src = &Q1;
+            std::vector<double> q2_raw((size_t) reg.K, 0.0);
+            if (!reg.use_q2_mask_q1) {
+                double s2 = 0.0;
+                for (int i = 0; i < reg.K; ++i) { q2_raw[(size_t) i] = reg.q2_fixed[(size_t) i]; s2 += q2_raw[(size_t) i]; }
+                for (int i = 0; i < reg.K; ++i) q2_raw[(size_t) i] /= s2;
+                src = &q2_raw;
+            }
+            double rem = 0.0;
+            for (int i = 0; i < reg.K; ++i) if (i != a) rem += (*src)[(size_t) i];
+            for (int i = 0; i < reg.K; ++i) Q2_cond[(size_t) a][(size_t) i] = (i != a && rem > 0.0) ? ((*src)[(size_t) i] / rem) : 0.0;
+            pack_qrow(reg.ids, Q2_cond[(size_t) a], q2r);
+        }
+
+        // 1. Exact analytical TV check across all (d1, d2) outcomes
+        std::vector<double> r1((size_t) reg.K, 0.0);
+        double Z1 = 0.0;
+        for (int i = 0; i < reg.K; ++i) {
+            r1[(size_t) i] = std::max(0.0, P[(size_t) i] - (double) (float) Q1[(size_t) i]);
+            Z1 += r1[(size_t) i];
+        }
+        std::vector<double> R1((size_t) reg.K, 0.0);
+        if (Z1 > 0.0) for (int i = 0; i < reg.K; ++i) R1[(size_t) i] = r1[(size_t) i] / Z1;
+
+        std::vector<double> P_ana((size_t) reg.K, 0.0);
+        for (int a = 0; a < reg.K; ++a) {
+            const double qa = Q1[(size_t) a];
+            if (!(qa > 0.0)) continue;
+            const double q1f = (double) (float) qa;
+            const double alpha1 = (P[(size_t) a] > 0.0) ? std::min(1.0, P[(size_t) a] / q1f) : 0.0;
+            P_ana[(size_t) a] += qa * alpha1;
+            const double w_rej1 = qa * (1.0 - alpha1);
+            if (!(w_rej1 > 0.0)) continue;
+            if (!(Z1 > 0.0)) {
+                for (int x = 0; x < reg.K; ++x) P_ana[(size_t) x] += w_rej1 * P[(size_t) x];
+                continue;
+            }
+            std::vector<double> r2((size_t) reg.K, 0.0);
+            double Z2 = 0.0;
+            for (int i = 0; i < reg.K; ++i) {
+                r2[(size_t) i] = std::max(0.0, R1[(size_t) i] - (double) (float) Q2_cond[(size_t) a][(size_t) i]);
+                Z2 += r2[(size_t) i];
+            }
+            for (int b = 0; b < reg.K; ++b) {
+                const double qb = Q2_cond[(size_t) a][(size_t) b];
+                if (!(qb > 0.0)) continue;
+                const double q2f = (double) (float) qb;
+                const double alpha2 = (R1[(size_t) b] > 0.0) ? std::min(1.0, R1[(size_t) b] / q2f) : 0.0;
+                P_ana[(size_t) b] += w_rej1 * qb * alpha2;
+                const double w_rej2 = w_rej1 * qb * (1.0 - alpha2);
+                for (int x = 0; x < reg.K; ++x) {
+                    const double rx = (Z2 > 0.0) ? (r2[(size_t) x] / Z2) : R1[(size_t) x];
+                    P_ana[(size_t) x] += w_rej2 * rx;
+                }
+            }
+        }
+        double tv_ana = 0.0;
+        for (int i = 0; i < reg.K; ++i) tv_ana += 0.5 * std::fabs(P_ana[(size_t) i] - P[(size_t) i]);
+
+        // 2. GPU Monte Carlo across real sample_token_rrsw2 kernel
+        std::fill(h_logits.begin(), h_logits.begin() + reg.V, -1e9f);
+        for (int i = 0; i < reg.K; ++i) h_logits[(size_t) reg.ids[(size_t) i]] = reg.logits[(size_t) i];
+        CK(cudaMemcpyAsync(d_logits, h_logits.data(), (size_t) reg.V * sizeof(float), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_q1, h_q1.data(), sizeof(int32_t) * strata::core::kSpecQStride, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_q2_table, h_q2_tbl.data(), (size_t) reg.K * strata::core::kSpecQStride * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        K::SamplerParams sp;
+        sp.top_k = reg.top_k;
+        sp.top_p = reg.top_p;
+        sp.min_p = reg.min_p;
+        sp.temperature = reg.temp;
+        sp.min_keep = 1;
+        sp.seed = 0x517cc1b727220a95ULL + (uint64_t) ri * 10007ULL;
+
+        for (int t = 0; t < N_MC; ++t) {
+            const float u_d1 = host_splitmix_uniform(sp.seed, (uint64_t) t | strata::core::kSpecCtrDraft);
+            double c1 = 0.0;
+            int a_idx = reg.K - 1;
+            for (int i = 0; i < reg.K; ++i) { c1 += Q1[(size_t) i]; if ((double) u_d1 < c1) { a_idx = i; break; } }
+            const float u_d2 = host_splitmix_uniform(sp.seed, (uint64_t) t | strata::core::kSpecCtrDraft2);
+            double c2 = 0.0;
+            int b_idx = 0;
+            for (int i = 0; i < reg.K; ++i) {
+                if (Q2_cond[(size_t) a_idx][(size_t) i] > 0.0) b_idx = i;
+            }
+            for (int i = 0; i < reg.K; ++i) {
+                c2 += Q2_cond[(size_t) a_idx][(size_t) i];
+                if ((double) u_d2 < c2) { b_idx = i; break; }
+            }
+            sp.counter = (uint64_t) t;
+            const bool ok = K::sample_token_rrsw2(
+                d_logits, reg.V, nullptr, 0, sp,
+                reg.ids[(size_t) a_idx], d_q1,
+                reg.ids[(size_t) b_idx], d_q2_table + (size_t) a_idx * strata::core::kSpecQStride,
+                d_out + t, st);
+            if (!ok) {
+                std::fprintf(stderr, "rrsw-self-test FAIL: sample_token_rrsw2 returned false at regime %s\n", reg.name);
+                return false;
+            }
+        }
+        CK(cudaMemcpyAsync(h_out.data(), d_out, (size_t) N_MC * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+
+        std::vector<double> counts((size_t) reg.K, 0.0);
+        int oob = 0;
+        for (int t = 0; t < N_MC; ++t) {
+            const int32_t tok = h_out[(size_t) t];
+            bool found = false;
+            for (int i = 0; i < reg.K; ++i) {
+                if (reg.ids[(size_t) i] == tok) { counts[(size_t) i] += 1.0; found = true; break; }
+            }
+            if (!found) ++oob;
+        }
+        double tv_emp = 0.5 * (double) oob / (double) N_MC;
+        for (int i = 0; i < reg.K; ++i) tv_emp += 0.5 * std::fabs((counts[(size_t) i] / (double) N_MC) - P[(size_t) i]);
+
+        std::printf("PASS regime=%-32s V=%6d tv_ana=%.2e tv_emp=%.5f oob=%d\n",
+                    reg.name, reg.V, tv_ana, tv_emp, oob);
+        if (oob != 0 || tv_ana > 1e-6 || tv_emp > 0.005) {
+            std::fprintf(stderr, "rrsw-self-test FAIL at regime %s: tv_ana=%.3e tv_emp=%.6f oob=%d\n",
+                         reg.name, tv_ana, tv_emp, oob);
+            return false;
+        }
+    }
+
+    CK(cudaFree(d_logits));
+    CK(cudaFree(d_q1));
+    CK(cudaFree(d_q2_table));
+    CK(cudaFree(d_out));
+    CK(cudaStreamDestroy(st));
+    std::printf("RRSW_SELF_TEST PASS (all 5 regimes: tv_ana < 1e-6, tv_emp < 0.005 over N=%d trials)\n", N_MC);
+    return true;
+}
+
 static std::vector<int32_t> parse_ids(const std::string& s) {
     std::vector<int32_t> out;
     std::stringstream ss(s);
@@ -3506,8 +3909,10 @@ int run(int argc, char** argv) {
     bool fore_vis = false;
     bool fore_mtp_shortlist = false;
     float fore_fork_p1 = 0.65f;
+    float fore_sampled_fork_p1 = 0.0f;
     float fore_fork_p2 = 0.15f;
     bool fore_self_test = false;
+    bool rrsw_self_test = false;
     int mtp_k_fmt = kMtpKvQ8_0;
     int mtp_v_fmt = kMtpKvQ8_0;
     bool idx_pin_enable = true;
@@ -3554,8 +3959,10 @@ int run(int argc, char** argv) {
         else if (a == "--fore-vis") { use_fore = true; use_mtp = true; fore_vis = true; }
         else if (a == "--fore-mtp-shortlist") { use_fore = true; use_mtp = true; fore_mtp_shortlist = true; }
         else if (a == "--fore-fork-p1") { use_fore = true; use_mtp = true; fore_fork_p1 = std::stof(need()); }
+        else if (a == "--fore-sampled-fork-p1") { use_fore = true; use_mtp = true; fore_sampled_fork_p1 = std::stof(need()); }
         else if (a == "--fore-fork-p2") { use_fore = true; use_mtp = true; fore_fork_p2 = std::stof(need()); }
         else if (a == "--fore-self-test") { use_fore = true; use_mtp = true; fore_self_test = true; }
+        else if (a == "--rrsw-self-test") { rrsw_self_test = true; }
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--mtp-kv-q8") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ8_0; }
         else if (a == "--mtp-kv-k8v4") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ4_0; }
@@ -3598,6 +4005,9 @@ int run(int argc, char** argv) {
             return 0;
         }
     }
+    if (rrsw_self_test) {
+        return run_rrsw_self_test() ? 0 : 1;
+    }
     if (model_path.empty()) {
         std::fprintf(stderr, "strata-qsa27b: -m <model.gguf> required\n");
         return 1;
@@ -3625,6 +4035,7 @@ int run(int argc, char** argv) {
     eng.fore_vis = fore_vis;
     eng.fore_mtp_shortlist = fore_mtp_shortlist;
     eng.fore_fork_p1 = fore_fork_p1;
+    eng.fore_sampled_fork_p1 = fore_sampled_fork_p1;
     eng.fore_fork_p2 = fore_fork_p2;
     if (!chunk_explicit && ctx >= 524288 && chunk > 512) {
         std::fprintf(stderr, "strata-qsa27b: auto-clamping --chunk %d -> 512 for ctx=%d\n", chunk, ctx);
