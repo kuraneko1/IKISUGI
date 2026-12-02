@@ -324,6 +324,8 @@ from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
+from serve.bg_jobs import BackgroundJobManager  # noqa: E402
+from serve.webpush import WebPushStore  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
 from strata_control.childenv import arena_env, limit_own_arenas, quiet_crash_env  # noqa: E402
@@ -3933,6 +3935,8 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
+        self.bg_jobs = BackgroundJobManager(state_dir=None, on_finish=self._on_bg_job_finished)
+        self.webpush = WebPushStore(state_dir=None)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -4009,6 +4013,34 @@ class Service:
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
+
+    def configure_webui_state(self, state_dir) -> None:
+        p = Path(state_dir) if state_dir is not None else None
+        self.bg_jobs.configure_dir(p)
+        self.webpush.configure_dir(p)
+
+    def _on_bg_job_finished(self, job) -> None:
+        if job.status == "completed":
+            s = job.summary()
+            rate_txt = f" · {s['tok_s']} tok/s" if s.get("tok_s") else ""
+            preview = (job.content or job.reasoning or "").strip().replace("\n", " ")[:120]
+            self.webpush.broadcast_async(
+                title=f"IKISUGI: {job.title}",
+                body=f"Done ({s.get('elapsed_s', 0):.1f}s{rate_txt})" + (f" — {preview}" if preview else ""),
+                event="job_done",
+                url=f"/?job={job.id}",
+                tag=f"ikisugi-{job.id}",
+                job_id=job.id,
+            )
+        elif job.status == "error":
+            self.webpush.broadcast_async(
+                title=f"IKISUGI: Error ({job.title})",
+                body=(job.error or "Unknown inference error")[:160],
+                event="job_error",
+                url=f"/?job={job.id}",
+                tag=f"ikisugi-{job.id}",
+                job_id=job.id,
+            )
 
     def admission_limit(self) -> int | None:
         if self.max_queue is None:
@@ -4832,7 +4864,8 @@ class Service:
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+                tel["static"], "history": tel["history"],
+                "bg_jobs_active": self.bg_jobs.active_count(), "time": now}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -6650,9 +6683,78 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/api/jobs/"):
+                if self._foreign_origin():
+                    self._json(403, {"error": {"message": "inference jobs can be removed only from IKISUGI's own page (or an origin in the config's trusted_origins)"}})
+                    return
+                job_id = path[len("/api/jobs/"):]
+                ok, reason = svc.bg_jobs.delete(job_id)
+                if ok:
+                    self._json(200, {"ok": True, "id": job_id})
+                elif reason == "active":
+                    self._json(409, {"error": {"type": "conflict", "message": "cannot delete a running job; stop it first"}})
+                else:
+                    self._json(404, {"error": {"message": "job not found"}})
+                return
+            self._json(404, {"error": {"message": "not found"}})
+
+        def _send_static_bytes(self, body: bytes, ctype: str, cache_control: str = "no-cache", extra_headers: dict | None = None):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", cache_control)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if path in ("/manifest.webmanifest", "/site.webmanifest"):
+                manifest = {
+                    "name": "IKISUGI",
+                    "short_name": "IKISUGI",
+                    "description": "IKISUGI local CUDA inference & background PWA workspace",
+                    "start_url": "/",
+                    "scope": "/",
+                    "display": "standalone",
+                    "background_color": "#09090b",
+                    "theme_color": "#09090b",
+                    "icons": [
+                        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+                    ],
+                }
+                self._send_static_bytes(json.dumps(manifest).encode("utf-8"), "application/manifest+json; charset=utf-8",
+                                        "no-cache, no-store, must-revalidate")
+                return
+            if path == "/sw.js":
+                f = ROOT / "serve" / "web" / "sw.js"
+                if not f.is_file():
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
+                self._send_static_bytes(f.read_bytes(), "application/javascript; charset=utf-8", "no-cache",
+                                        {"Service-Worker-Allowed": "/"})
+                return
+            if path in ("/icon-192.png", "/icon-512.png"):
+                f = ROOT / "serve" / "web" / path.lstrip("/")
+                if not f.is_file():
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
+                self._send_static_bytes(f.read_bytes(), "image/png", "no-cache, no-store, must-revalidate")
+                return
+            if path in ("/favicon.svg", "/favicon.ico"):
+                f = ROOT / "serve" / "web" / "favicon.svg"
+                if not f.is_file():
+                    self._json(404, {"error": {"message": "not found"}})
+                    return
+                self._send_static_bytes(f.read_bytes(), "image/svg+xml; charset=utf-8", "no-cache")
                 return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
@@ -6710,7 +6812,8 @@ def make_handler(svc: Service):
                 # the web app's own files (serve/web): styles, script, icon sprite - same origin, no CDN
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml"}
+                         ".svg": "image/svg+xml", ".png": "image/png",
+                         ".webmanifest": "application/manifest+json; charset=utf-8"}
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():
@@ -6923,6 +7026,47 @@ def make_handler(svc: Service):
                                                         "mem_total": None, "util": None, "temp": None, "power": None})
                     self._json(200, snapshot)
                 return
+            if path == "/api/push/vapid-key":
+                if self._foreign_page(body=False):
+                    return
+                if self._authorized():
+                    self._json(200, {
+                        "supported": svc.webpush.supported(),
+                        "public_key": svc.webpush.public_key(),
+                        "subscribers": len(svc.webpush.load_subscriptions()),
+                        "prefs": svc.webpush.load_prefs(),
+                    })
+                return
+            if path == "/api/jobs":
+                if self._foreign_page(body=False):
+                    return
+                if self._authorized():
+                    chat_id = parse_qs(urlsplit(self.path).query).get("chat_id", [None])[0]
+                    self._json(200, {
+                        "jobs": svc.bg_jobs.list_jobs(chat_id=chat_id),
+                        "active": svc.bg_jobs.active_count(),
+                        "server_now": time.time(),
+                    })
+                return
+            if path.startswith("/api/jobs/"):
+                if self._foreign_page(body=False):
+                    return
+                if not self._authorized():
+                    return
+                tail = path[len("/api/jobs/"):]
+                if tail.endswith("/stream"):
+                    job = svc.bg_jobs.get(tail[:-len("/stream")])
+                    if job is None:
+                        self._json(404, {"error": {"message": "job not found"}})
+                        return
+                    self._stream_bg_job(job)
+                    return
+                job = svc.bg_jobs.get(tail)
+                if job is None:
+                    self._json(404, {"error": {"message": "job not found"}})
+                    return
+                self._json(200, {"job": job.snapshot()})
+                return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
                     request_id = parse_qs(urlsplit(self.path).query).get("id", [None])[0]
@@ -6968,7 +7112,8 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata",
+                                 "app": "ikisugi", "background_jobs": True})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -7106,9 +7251,17 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
+            if path == "/api/jobs" and self._foreign_page():
+                return
+            if path.startswith("/api/jobs/") and path.endswith("/cancel") and not self._own_page("inference jobs can be stopped"):
+                return
+            if path.startswith("/api/jobs/") and path.endswith("/delete") and not self._own_page("inference jobs can be removed"):
+                return
+            if path.startswith("/api/push/") and not self._own_page("push notifications can be configured"):
+                return
             reserved = False
             try:
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/api/jobs"):
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -7187,6 +7340,43 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path == "/api/jobs":
+                    if self._bg_job_create(req):
+                        reserved = False
+                elif path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                    job_id = path[len("/api/jobs/"):-len("/cancel")]
+                    job = svc.bg_jobs.cancel(job_id, interrupted=bool(req.get("interrupted")))
+                    if job is None:
+                        self._json(404, {"error": {"message": "job not found"}})
+                    else:
+                        self._json(200, {"ok": True, "job": job.summary()})
+                elif path.startswith("/api/jobs/") and path.endswith("/delete"):
+                    job_id = path[len("/api/jobs/"):-len("/delete")]
+                    ok, reason = svc.bg_jobs.delete(job_id)
+                    if ok:
+                        self._json(200, {"ok": True, "id": job_id})
+                    elif reason == "active":
+                        self._json(409, {"error": {"type": "conflict", "message": "cannot delete a running job; stop it first"}})
+                    else:
+                        self._json(404, {"error": {"message": "job not found"}})
+                elif path == "/api/push/subscribe":
+                    count = svc.webpush.save_subscription(req)
+                    self._json(200, {"ok": True, "count": count})
+                elif path == "/api/push/prefs":
+                    saved = svc.webpush.save_prefs(req)
+                    self._json(200, {"ok": True, "prefs": saved})
+                elif path == "/api/push/clear-all":
+                    cleared = svc.webpush.clear_all_subscriptions()
+                    self._json(200, {"ok": True, "cleared": cleared, "count": 0})
+                elif path == "/api/push/test":
+                    res = svc.webpush.broadcast_push(
+                        title="IKISUGI",
+                        body="Web Push notification test succeeded.",
+                        event="test",
+                        url="/",
+                        force=True,
+                    )
+                    self._json(200, res)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
@@ -7501,7 +7691,7 @@ def make_handler(svc: Service):
             finally:
                 items.close()
 
-        def _openai(self, req):
+        def _validate_openai_spec(self, req):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
@@ -7513,7 +7703,6 @@ def make_handler(svc: Service):
             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
-            svc.load()
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
@@ -7537,21 +7726,219 @@ def make_handler(svc: Service):
                 if bad:
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
-            bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+            bias_api.validate_request(req, svc.engine, n_vocab)
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
-            if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+            if use_mcp and not self._own_page("MCP tools can be used"):          # tools run with the user's rights on this PC
+                return None
+            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            return {
+                "req": req,
+                "messages": messages,
+                "tools": tools,
+                "kw": kw,
+                "force": force,
+                "validator": validator,
+                "max_req": max_req,
+                "max_new": max_new,
+                "use_mcp": use_mcp,
+                "own": own,
+            }
+
+        def _bg_job_create(self, req: dict) -> bool:
+            spec = self._validate_openai_spec(req)
+            if spec is None:
+                return False
+            last_user = next((m for m in reversed(spec["messages"]) if m.get("role") == "user"), None)
+            raw_content = last_user.get("content") if last_user else ""
+            if isinstance(raw_content, list):
+                prompt_preview = " ".join(
+                    p.get("text", "")
+                    for p in raw_content
+                    if isinstance(p, dict) and p.get("type") in ("text", "input_text", None)
+                )
+            else:
+                prompt_preview = str(raw_content or "")
+            explicit_title = str(req.get("ikisugi_title") or "").strip()
+            first_line = next((ln.strip() for ln in prompt_preview.splitlines() if ln.strip()), "")
+            title = explicit_title or first_line[:80] or "Chat inference"
+            proj = spec["req"].get("experimental_speed_projection") if "experimental_speed_projection" in spec["req"] else None
+            job = svc.bg_jobs.create(
+                chat_id=str(req.get("ikisugi_chat_id") or "")[:128],
+                client_msg_id=str(req.get("ikisugi_msg_id") or "")[:128],
+                title=title,
+                prompt_preview=prompt_preview,
+                model=svc.model_for(spec["req"]),
+                from_thinking=bool(req.get("ikisugi_from_thinking")),
+                projection=proj,
+            )
+            snap = job.snapshot()
+            t = threading.Thread(
+                target=self._run_bg_job,
+                args=(job, spec),
+                daemon=True,
+                name=f"ikisugi-job-{job.id}",
+            )
+            t.start()
+            try:
+                self._json(201, {"job": snap})
+            except OSError:
+                pass
+            return True
+
+        @staticmethod
+        def _run_bg_job(job, spec: dict) -> None:
+            req = dict(spec["req"])
+            req["return_progress"] = True
+            messages = spec["messages"]
+            tools = spec["tools"]
+            kw = spec["kw"]
+            force = spec["force"]
+            validator = spec["validator"]
+            max_req = spec["max_req"]
+            max_new = spec["max_new"]
+            use_mcp = spec["use_mcp"]
+            own = spec["own"]
+            cancel = job.cancel_event
+            record = svc.begin_request("/api/jobs", req)
+            with svc.status_lock:
+                svc.active_cancels.add(cancel)
+            try:
+                if not svc.loaded() or svc._vision_down():
+                    job.set_status("loading")
+                svc.load()
+                if cancel.is_set():
+                    job.finish_ok(cancelled=True)
                     return
+                extra = []
+                if use_mcp and svc.mcp is not None:
+                    svc.mcp.wait(10)
+                    extra = svc.mcp.template_tools(exclude=own)
+                    use_mcp = bool(extra)
+                    tools = (tools or []) + extra or None
+                if force and use_mcp:
+                    raise ValueError("a forced tool_choice with MCP tools is not supported")
+                job.set_status("reading")
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                _debug_req("bg_job", req, messages, tools, max_new, thinking, len(ids))
+                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                   {t["name"] for t in extra}) if use_mcp else None
+                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                if validator is not None:
+                    chunks = structured_chunks(chunks, validator)
+                try:
+                    for c in chunks:
+                        if c is None:
+                            continue
+                        job.apply_chunk(c)
+                        svc.bg_jobs.persist(job)
+                        if record is not None:
+                            delta = (c.get("choices") or [{}])[0].get("delta") or {}
+                            with svc.status_lock:
+                                for name, val in (("output", delta.get("content", "")),
+                                                  ("reasoning", delta.get("reasoning_content", ""))):
+                                    if val:
+                                        combined = record[name] + val
+                                        record[name] = combined[:262144]
+                                        record[name + "_truncated"] |= len(combined) > 262144
+                                if c.get("usage"):
+                                    record["usage"] = c["usage"]
+                                if c.get("timings"):
+                                    record["timings"] = c["timings"]
+                finally:
+                    chunks.close()
+                job.finish_ok(cancelled=cancel.is_set())
+            except ClientGone:
+                job.finish_ok(cancelled=True)
+            except EngineDied as e:
+                job.finish_error(died_note(e))
+            except Exception as e:
+                job.finish_error(str(e))
+            finally:
+                svc.bg_jobs.notify_finished(job)
+                svc.drop_embeddings()
+                with svc.status_lock:
+                    svc.active_cancels.discard(cancel)
+                if record is not None:
+                    with svc.status_lock:
+                        record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
+                        record["finished_at"] = time.time()
+                        record["state"] = ("error" if job.status == "error"
+                                           else ("cancelled" if job.status == "stopped" else "completed"))
+                        if job.error:
+                            record["error"] = {"type": "server_error", "message": job.error}
+                    svc.request_trace.record = None
+                svc.release_inference()
+
+        def _stream_bg_job(self, job):
+            try:
+                after = int((parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0])
+            except ValueError:
+                after = 0
+            self._sse()
+            last_seq = max(0, after)
+            sent_initial = after > 0
+            sent_terminal = False
+            try:
+                while True:
+                    needs_snap, events, is_done = job.wait_events(
+                        last_seq, timeout=15.0, need_initial=not sent_initial
+                    )
+                    if needs_snap:
+                        snap = job.snapshot()
+                        payload = {"type": "snapshot", "job": snap, "seq": snap["seq"]}
+                        self.wfile.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.flush()
+                        sent_initial = True
+                        last_seq = snap["seq"]
+                        if snap["status"] in ("completed", "stopped", "error"):
+                            sent_terminal = True
+                            break
+                        continue
+                    if events:
+                        for ev in events:
+                            self.wfile.write(b"data: " + json.dumps(ev, ensure_ascii=False).encode() + b"\n\n")
+                            last_seq = max(last_seq, int(ev.get("seq") or last_seq))
+                            if ev.get("type") in ("done", "error"):
+                                sent_terminal = True
+                        self.wfile.flush()
+                        if is_done or sent_terminal:
+                            break
+                    elif is_done:
+                        if not sent_terminal:
+                            snap = job.snapshot()
+                            payload = {"type": "snapshot", "job": snap, "seq": snap["seq"]}
+                            self.wfile.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.flush()
+                        break
+                    else:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                # Intentional: disconnecting the browser/PWA must NOT cancel the background job.
+                return
+
+        def _openai(self, req):
+            spec = self._validate_openai_spec(req)
+            if spec is None:
+                return
+            req, messages, tools, kw = spec["req"], spec["messages"], spec["tools"], spec["kw"]
+            force, validator = spec["force"], spec["validator"]
+            max_req, max_new = spec["max_req"], spec["max_new"]
+            use_mcp, own = spec["use_mcp"], spec["own"]
+            svc.load()
+            extra = []
+            if use_mcp:
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -8531,6 +8918,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    state_dir = os.environ.get("IKISUGI_STATE_DIR") or str(Path.home() / ".cache" / "ikisugi-webui")
+    svc.configure_webui_state(Path(state_dir))
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue
@@ -8784,6 +9173,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         notify_lifecycle("stopping", {"reason": termination, "instance_id": svc.instance_id})
         print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
+        svc.bg_jobs.cancel_all()
         cancelled = 0
         if a.shutdown_timeout is not None:
             pending = svc.begin_drain()

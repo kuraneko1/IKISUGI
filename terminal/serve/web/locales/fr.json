@@ -14,6 +14,9 @@
   "chat.deleted": "Conversation supprimée",
   "chat.empty": "Posez n’importe quelle question",
   "chat.emptyModel": "{model} tourne sur ce PC. Rien n’en sort.",
+  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
+  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
+  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée",
   "chat.image": "image",
   "chat.interrupted": "Interrompue",
   "chat.interruptedLower": "interrompue",
@@ -24,7 +27,10 @@
   "chat.projectionOn": "projection activée",
   "chat.stopped": "Arrêtée",
   "chat.stoppedLower": "arrêtée",
-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
+  "chat.tokens": {
+    "one": "{n} token",
+    "other": "{n} tokens"
+  },
   "chat.toolCalls": {
     "one": "{n} appel d’outil",
     "other": "{n} appels d’outils"
@@ -112,7 +118,7 @@
   "group.today": "Aujourd’hui",
   "group.week": "7 derniers jours",
   "group.yesterday": "Hier",
-  "header.github": "Strata sur GitHub",
+  "header.github": "IKISUGI sur GitHub",
   "hist.editAnswer": "Modifier la réponse",
   "hist.editAnswerTitle": "Corrigez le texte de la réponse. Aucune requête n’est envoyée.",
   "hist.editLabel": "Modifier la réponse",
@@ -223,6 +229,10 @@
     "one": "{n} conversation · gardée dans ce navigateur",
     "other": "{n} conversations · gardées dans ce navigateur"
   },
+  "sidebar.import": "Récupérer une conversation enregistrée",
+  "sidebar.importFailed": "Rien à récupérer",
+  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
+  "sidebar.imported": "Conversation récupérée",
   "sidebar.nameFor": "Nom de cette conversation",
   "sidebar.noMatch": "Aucune conversation ne correspond",
   "sidebar.none": "Aucune conversation pour l’instant",
@@ -237,6 +247,7 @@
   "tab.about": "À propos",
   "tab.chat": "Chat",
   "tab.images": "Images",
+  "tab.jobs": "Tâches",
   "tab.monitor": "Moniteur",
   "tab.views": "Vues",
   "theme.label": "Basculer entre clair et sombre",
@@ -261,12 +272,5 @@
   "tool.running": "En cours",
   "tool.skipped": "Non exécuté",
   "tool.writing": "Écriture",
-  "undo": "Annuler",
-  "sidebar.import": "Récupérer une conversation enregistrée",
-  "sidebar.imported": "Conversation récupérée",
-  "sidebar.importFailed": "Rien à récupérer",
-  "sidebar.importFailedText": "Ce fichier ne contient aucun échange de conversation. Choisissez un fichier enregistré avec « Enregistrer cette conversation en Markdown ».",
-  "chat.finishFromThinking": "Répondre à partir de cette réflexion",
-  "chat.finishFromThinkingTitle": "Rédige une réponse à partir de ce que le modèle avait trouvé avant que vous ne l’arrêtiez. Il ne réfléchit pas davantage.",
-  "chat.fromStoppedThinking": "réponse tirée de la réflexion arrêtée"
+  "undo": "Annuler"
 }

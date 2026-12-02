@@ -1,87 +1,94 @@
-/* Strata UI — tokens. Derived from the Gainsty design system.
-   Light is default; dark via <html data-theme="dark">.
-   Values marked (derived) are not in the Gainsty source and were added for the app. */
+/* IKISUGI Obsidian Minimalist PWA UI — tokens (adapted from qsa-dfly2 modal_monitor_webui.py).
+   Dark Obsidian (#09090b) is the default theme; Light is available via <html data-theme="light">. */
 
-/* Outfit (SIL Open Font License 1.1, serve/web/fonts/OFL.txt): one variable font, weights 100-900 */
+/* Outfit (SIL Open Font License 1.1, serve/web/fonts/OFL.txt) */
 @font-face{font-family:"Outfit";src:url("../fonts/outfit-latin-wght.woff2") format("woff2-variations");font-weight:100 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 @font-face{font-family:"Outfit";src:url("../fonts/outfit-latin-ext-wght.woff2") format("woff2-variations");font-weight:100 900;font-display:swap;unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}
 
 :root{
   /* type */
-  --st-font:"Outfit",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-  --st-font-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace; /* (derived) */
-  --st-fs-xs:12px;  --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:16px;
-  --st-fs-lg:18px;  --st-fs-xl:24px; --st-fs-stat:32px; --st-fs-display:40px;
-  --st-fw-regular:400; --st-fw-medium:500; --st-fw-bold:700; --st-fw-black:900;
-  --st-lh-tight:1.1; --st-lh-body:1.55;
+  --st-font:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Hiragino Sans","Outfit",system-ui,sans-serif;
+  --st-font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --st-fs-xs:11.5px; --st-fs-sm:13px; --st-fs-md:14px; --st-fs-base:15.5px;
+  --st-fs-lg:17px;   --st-fs-xl:24px; --st-fs-stat:30px; --st-fs-display:38px;
+  --st-fw-regular:400; --st-fw-medium:500; --st-fw-bold:600; --st-fw-black:700;
+  --st-lh-tight:1.15; --st-lh-body:1.55;
 
   /* spacing (4pt) */
   --st-s-1:4px; --st-s-2:8px; --st-s-3:12px; --st-s-4:16px; --st-s-5:20px;
   --st-s-6:24px; --st-s-8:32px; --st-s-10:40px; --st-s-12:48px; --st-s-16:64px;
 
+  /* safe areas for iOS standalone PWA */
+  --safe-top:env(safe-area-inset-top,0px);
+  --safe-bot:env(safe-area-inset-bottom,0px);
+
   /* radius */
-  --st-r-sm:8px; --st-r-md:14px; --st-r-lg:20px; --st-r-xl:24px; --st-r-pill:9999px;
+  --st-r-sm:9px; --st-r-md:12px; --st-r-lg:14px; --st-r-xl:18px; --st-r-pill:999px;
 
-  /* motion (derived) */
-  --st-ease:cubic-bezier(.2,.7,.2,1); --st-dur:160ms;
+  /* motion */
+  --st-ease:cubic-bezier(.2,.7,.2,1); --st-dur:150ms;
 
-  /* color — light */
-  --st-bg:#f9fafb;
+  /* color — Zinc light */
+  --st-bg:#fafafa;
   --st-surface:#ffffff;
-  --st-surface-2:#f7f7f7;
-  --st-line:#dee5ee;
-  --st-line-soft:#eeeeee;
-  --st-ink:#221e1f;
-  --st-ink-soft:#303030;
-  --st-ink-muted:#6f6f6f;        /* Gainsty #7a7a7a darkened slightly for 4.5:1 on white */
-  --st-icon:#2F384C;             /* Anron default */
+  --st-surface-2:#f4f4f5;
+  --st-line:rgba(24,24,27,.10);
+  --st-line-soft:rgba(24,24,27,.06);
+  --st-border-strong:rgba(24,24,27,.18);
+  --st-ink:#18181b;
+  --st-ink-soft:#3f3f46;
+  --st-ink-muted:#71717a;
+  --st-icon:#3f3f46;
 
   --st-accent:#10b981;
-  --st-accent-hover:#0c8a60;
+  --st-accent-hover:#059669;
   --st-accent-ink:#ffffff;
-  --st-accent-tint:#ecfdf5;
-  --st-accent-text:#0c8a60;      /* accent used as text on light */
-  --st-focus:#405de6;
+  --st-accent-tint:rgba(16,185,129,.10);
+  --st-accent-text:#059669;
+  --st-focus:#38bdf8;
 
-  --st-info:#0f97ff;     --st-info-tint:#e8f4ff;    --st-info-text:#0668c2;
-  --st-warn:#e39b0b;     --st-warn-tint:#fff6e0;    --st-warn-text:#8a5a00;   /* (derived) */
-  --st-danger:#e0283f;   --st-danger-tint:#fdecee;  --st-danger-text:#b01a2e; /* (derived) */
+  --st-info:#0284c7;     --st-info-tint:rgba(2,132,199,.10);    --st-info-text:#0369a1;
+  --st-warn:#d97706;     --st-warn-tint:rgba(217,119,6,.10);    --st-warn-text:#b45309;
+  --st-danger:#dc2626;   --st-danger-tint:rgba(220,38,38,.10);  --st-danger-text:#b91c1c;
 
-  --st-code-bg:#1b1f23;  --st-code-ink:#e6e9ec;  /* code blocks stay dark in both themes (derived) */
+  --st-code-bg:#09090b;  --st-code-ink:#e4e4e7;
+  --st-header-bg:rgba(250,250,250,.88);
 
-  --st-sh-card:0 18px 7px rgba(0,0,0,.01),0 10px 6px rgba(0,0,0,.02),0 4px 4px rgba(0,0,0,.03),0 1px 2px rgba(0,0,0,.04);
-  --st-sh-bar:0 54px 21px rgba(0,0,0,.01),0 30px 18px rgba(0,0,0,.03),0 13px 13px rgba(0,0,0,.05),0 3px 7px rgba(0,0,0,.06);
-  --st-sh-pop:0 10px 40px rgba(15,23,42,.08),0 1px 3px rgba(15,23,42,.06);
+  --st-sh-card:0 1px 2px rgba(0,0,0,.04);
+  --st-sh-bar:0 8px 28px rgba(0,0,0,.07),0 1px 3px rgba(0,0,0,.04);
+  --st-sh-pop:0 12px 36px rgba(0,0,0,.12),0 1px 3px rgba(0,0,0,.06);
   color-scheme:light;
 }
 
-/* color — dark (all derived) */
+/* color — Obsidian Minimalist Dark (primary IKISUGI look) */
 [data-theme="dark"]{
-  --st-bg:#0e1113;
-  --st-surface:#161a1d;
-  --st-surface-2:#1d2226;
-  --st-line:#2a3036;
-  --st-line-soft:#22272c;
-  --st-ink:#eef1f3;
-  --st-ink-soft:#c7cdd3;
-  --st-ink-muted:#8e979f;
-  --st-icon:#c7cdd3;
+  --st-bg:#09090b;
+  --st-surface:#111114;
+  --st-surface-2:#18181b;
+  --st-line:rgba(255,255,255,.08);
+  --st-line-soft:rgba(255,255,255,.05);
+  --st-border-strong:rgba(255,255,255,.14);
+  --st-ink:#f4f4f5;
+  --st-ink-soft:#d4d4d8;
+  --st-ink-muted:#71717a;
+  --st-icon:#a1a1aa;
 
   --st-accent:#34d399;
   --st-accent-hover:#4ade80;
-  --st-accent-ink:#052e20;
-  --st-accent-tint:rgba(52,211,153,.12);
-  --st-accent-text:#4ade80;
-  --st-focus:#7b93ff;
+  --st-accent-ink:#09090b;
+  --st-accent-tint:rgba(52,211,153,.10);
+  --st-accent-text:#34d399;
+  --st-focus:#38bdf8;
 
-  --st-info:#3aa9ff;     --st-info-tint:rgba(58,169,255,.12);  --st-info-text:#7cc4ff;
-  --st-warn:#f5b53d;     --st-warn-tint:rgba(245,181,61,.12);  --st-warn-text:#f8c96a;
-  --st-danger:#ff5a6e;   --st-danger-tint:rgba(255,90,110,.12);--st-danger-text:#ff8a98;
+  --st-info:#38bdf8;     --st-info-tint:rgba(56,189,248,.10);   --st-info-text:#38bdf8;
+  --st-warn:#fbbf24;     --st-warn-tint:rgba(251,191,36,.10);   --st-warn-text:#fbbf24;
+  --st-danger:#ef4444;   --st-danger-tint:rgba(239,68,68,.10);  --st-danger-text:#f87171;
 
-  --st-code-bg:#0a0c0e;  --st-code-ink:#e6e9ec;
+  --st-code-bg:#060608;  --st-code-ink:#d4d4d8;
+  --st-header-bg:rgba(9,9,11,.86);
 
-  --st-sh-card:0 1px 2px rgba(0,0,0,.4);
-  --st-sh-bar:0 12px 32px rgba(0,0,0,.45),0 2px 6px rgba(0,0,0,.35);
-  --st-sh-pop:0 16px 48px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.4);
+  --st-sh-card:0 1px 2px rgba(0,0,0,.35);
+  --st-sh-bar:0 12px 32px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.35);
+  --st-sh-pop:0 16px 44px rgba(0,0,0,.68),0 1px 3px rgba(0,0,0,.45);
   color-scheme:dark;
 }

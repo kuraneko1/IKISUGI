@@ -57,6 +57,8 @@ async function copyText(text, btn) {
 // the system's theme until the user picks one (only a click is saved)
 function setTheme(t, save) {
   document.documentElement.dataset.theme = t;
+  const mc = $("theme-color-meta");
+  if (mc) mc.content = t === "light" ? "#fafafa" : "#09090b";
   if (save) try { localStorage.setItem("strata.theme", t); } catch (e) { /* ignore */ }
   $("theme-icon").setAttribute("href", `${SPRITE}#i-${t === "dark" ? "sun" : "moon"}`);
   $("dark-toggle").setAttribute("aria-checked", String(t === "dark"));
@@ -65,7 +67,7 @@ function setTheme(t, save) {
 const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 $("theme-btn").onclick = flipTheme;
 $("dark-toggle").onclick = flipTheme;
-setTheme(document.documentElement.dataset.theme || "light", false);
+setTheme(document.documentElement.dataset.theme || "dark", false);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
   let saved = null;
   try { saved = localStorage.getItem("strata.theme"); } catch (err) { /* ignore */ }
@@ -75,16 +77,18 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 let tab = "chat";
 const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
 function showTab(name) {
-  tab = ["chat", "images", "monitor", "experts", "about"].includes(name) ? name : "chat";
+  tab = ["chat", "jobs", "images", "monitor", "experts", "about"].includes(name) ? name : "chat";
   if (tab === "experts" && $("tab-btn-experts").hidden) tab = "chat";          // only when the model saves its expert profile (#5723)
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
-  for (const v of ["chat", "images", "monitor", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
+  for (const b of document.querySelectorAll(".ik-nav-btn")) b.classList.toggle("active", b.dataset.mtab === tab);
+  for (const v of ["chat", "jobs", "images", "monitor", "experts", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
   if (tab === "monitor") loadMcp();
   if (tab === "about") loadConfig();
+  if (window.IkisugiApp) IkisugiApp.onTab(tab);
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -216,7 +220,10 @@ async function poll() {
 }
 
 function setPill(state, text) {
-  $("pill").dataset.state = state === "error" ? "queued" : state;
+  const norm = state === "error" ? "queued" : state;
+  $("pill").dataset.state = norm;
+  const liveDot = $("ik-live-dot");
+  if (liveDot) liveDot.className = `ik-dot ${norm}`;
   $("pill-text").textContent = text;
   // a poll re-sets the sentence every second; refit only when its text changed
   if (text !== lastPillText) { lastPillText = text; fitHeader(); }
@@ -379,6 +386,7 @@ function render(m) {
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+  if (window.IkisugiApp) IkisugiApp.onMetrics(m);
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -1459,6 +1467,16 @@ async function generateReply(opts = {}) {
   if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
+  if (window.IkisugiApp && typeof IkisugiApp.runBackgroundJob === "function") {
+    return IkisugiApp.runBackgroundJob({
+      body,
+      msg: m,
+      el,
+      finishing,
+      chatId: typeof chatId === "string" ? chatId : "",
+    });
+  }
+
   let firstAt = null, thinkStart = null, usage = null, frame = 0;
   const paint = () => { frame = 0; updateAssistant(el, m, true); scrollDown(); };
   try {
@@ -1576,7 +1594,7 @@ $("export-btn").onclick = () => {
     `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
-  a.download = `strata-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
+  a.download = `ikisugi-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 };

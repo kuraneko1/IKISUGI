@@ -1,28 +1,42 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Strata</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" id="theme-color-meta" content="#09090b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="IKISUGI">
+<title>IKISUGI</title>
+<link rel="manifest" href="/manifest.webmanifest?v=1">
+<link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png?v=1">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1">
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="web/tokens.css">
 <link rel="stylesheet" href="web/components.css">
 <link rel="stylesheet" href="web/app.css">
 <script>
-  // the theme before the first paint: the saved choice, else the system's
+  // Obsidian dark is the default IKISUGI appearance; respect explicit user override.
   try {
-    const t = localStorage.getItem("strata.theme") ||
-      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    const t = localStorage.getItem("strata.theme") || "dark";
     document.documentElement.dataset.theme = t;
+    const mc = document.getElementById("theme-color-meta");
+    if (mc) mc.content = t === "light" ? "#fafafa" : "#09090b";
   } catch (e) {}
 </script>
 </head>
 <body>
 <header class="st-header">
-  <a class="st-header__brand" href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer" title="Strata on GitHub" data-i18n-title="header.github">Strata</a>
+  <a class="st-header__brand" href="https://github.com/kuraneko1/IKISUGI" target="_blank" rel="noopener noreferrer" title="IKISUGI on GitHub" data-i18n-title="header.github">
+    <span class="ik-dot idle" id="ik-live-dot"></span>
+    <span>IKISUGI</span>
+  </a>
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg><span data-i18n="tab.chat">Chat</span></button>
+    <button class="st-tab" role="tab" id="tab-btn-jobs" aria-controls="view-jobs" aria-selected="false" data-tab="jobs">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-clock"/></svg><span data-i18n="tab.jobs">Jobs</span>
+      <span class="ik-tab-badge" id="jobs-badge" hidden>0</span></button>
     <button class="st-tab" role="tab" id="tab-btn-images" aria-controls="view-images" aria-selected="false" data-tab="images" hidden>
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-image"/></svg><span data-i18n="tab.images">Images</span></button>
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="false" data-tab="monitor">
@@ -37,13 +51,12 @@
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
-    <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
+    <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-sun"/></svg></button>
 </header>
 
 <main>
   <!-- ============================ Chat ============================ -->
   <section class="view view--chat" id="view-chat" role="tabpanel" aria-labelledby="tab-btn-chat">
-    <!-- the chats kept in this browser (Chat settings > Chats): the open one is the chat on the right -->
     <aside class="chat-sidebar" id="sidebar" data-open="true" aria-label="Chats" data-i18n-label="sidebar.title" hidden>
       <div class="sidebar-head">
         <button class="st-btn st-btn--icon" id="sidebar-toggle" type="button" title="Collapse the chat list" aria-label="Collapse the chat list" aria-expanded="true">
@@ -65,12 +78,25 @@
       <div class="chat-scroll" id="chat-scroll">
         <div class="chat" id="chat">
           <div class="chat-empty" id="chat-empty">
+            <div class="chat-empty__badge"><span class="ik-dot"></span><span>IKISUGI · Background PWA Engine</span></div>
             <div class="chat-empty__title" data-i18n="chat.empty">Ask anything</div>
             <div class="chat-empty__sub" id="chat-empty-sub">The model runs on this PC. Nothing leaves it.</div>
           </div>
         </div>
       </div>
       <div class="composer-wrap">
+        <div class="bg-job-bar" id="bg-job-bar" hidden>
+          <div class="bg-job-bar__top">
+            <span class="ik-dot" id="bg-job-dot"></span>
+            <span class="bg-job-bar__title" id="bg-job-status">Background job active</span>
+            <span class="bg-job-bar__meta" id="bg-job-meta">Safe to close browser or lock screen — inference continues on server</span>
+            <div class="bg-job-bar__actions">
+              <button type="button" class="st-btn st-btn--secondary" id="bg-job-view-btn">Jobs</button>
+              <button type="button" class="st-btn st-btn--warn" id="bg-job-stop-btn">Stop</button>
+            </div>
+          </div>
+          <div class="st-progress" id="bg-job-prog"><div class="st-progress__bar" id="bg-job-fill" style="width:0%"></div></div>
+        </div>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
           <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
@@ -93,6 +119,71 @@
               <svg class="st-icon"><use href="web/sprite.svg#i-send"/></svg></button>
           </div>
         </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ Background Jobs ============================ -->
+  <section class="view view--jobs" id="view-jobs" role="tabpanel" aria-labelledby="tab-btn-jobs" hidden>
+    <div class="jobs-wrap">
+      <div class="ik-strip">
+        <div class="ik-strip-item"><span class="ik-strip-lbl">Active Jobs</span><span class="ik-strip-val" style="color:var(--st-accent)" id="jobs-stat-active">0</span></div>
+        <div class="ik-strip-item"><span class="ik-strip-lbl">Completed</span><span class="ik-strip-val" id="jobs-stat-done">0</span></div>
+        <div class="ik-strip-item"><span class="ik-strip-lbl">Total Retained</span><span class="ik-strip-val" id="jobs-stat-total">0</span></div>
+        <div class="ik-strip-item"><span class="ik-strip-lbl">Execution Mode</span><span class="ik-strip-val" style="color:var(--st-info)">Server Background</span></div>
+      </div>
+
+      <div class="jobs-head-row">
+        <div class="dom-pills" id="jobs-filter-pills">
+          <button type="button" class="dom-pill active" data-jfilter="all">All</button>
+          <button type="button" class="dom-pill" data-jfilter="active">Running</button>
+          <button type="button" class="dom-pill" data-jfilter="completed">Completed</button>
+          <button type="button" class="dom-pill" data-jfilter="error">Errors</button>
+        </div>
+        <button type="button" class="st-btn st-btn--secondary" id="jobs-refresh-btn" style="height:30px;padding:0 12px;font-size:12px">Refresh</button>
+      </div>
+
+      <div class="jobs-grid">
+        <div class="jobs-list" id="jobs-list">
+          <div class="st-card"><span class="muted small">No background jobs yet. Send a message in Chat to start one.</span></div>
+        </div>
+        <div class="st-card job-detail" id="job-detail-empty">
+          <span class="card-title">Background Inference Inspector</span>
+          <p class="muted small">Select a job on the left to watch live output, inspect thinking, resume in Chat, or cancel/delete it. Jobs keep running on the server even when you close your browser or PWA.</p>
+        </div>
+        <div class="st-card job-detail" id="job-detail" hidden>
+          <div class="job-detail__head">
+            <div>
+              <h3 class="job-detail__title" id="jd-title">-</h3>
+              <div class="muted small" id="jd-sub">-</div>
+            </div>
+            <div class="job-detail__actions">
+              <button type="button" class="st-btn st-btn--primary" id="jd-open-chat">Open in Chat</button>
+              <button type="button" class="st-btn st-btn--warn" id="jd-stop" hidden>Stop</button>
+              <button type="button" class="st-btn st-btn--danger" id="jd-delete" hidden>Delete</button>
+            </div>
+          </div>
+          <div class="st-progress" id="jd-prog" hidden><div class="st-progress__bar" id="jd-fill" style="width:0%"></div></div>
+          <div class="job-kpis">
+            <div class="job-kpi"><span>Status</span><strong id="jd-status">-</strong></div>
+            <div class="job-kpi"><span>Decode Speed</span><strong id="jd-tps">-</strong></div>
+            <div class="job-kpi"><span>Tokens</span><strong id="jd-tokens">-</strong></div>
+            <div class="job-kpi"><span>Elapsed</span><strong id="jd-elapsed">-</strong></div>
+          </div>
+          <div id="jd-error-box" class="msg-error" hidden></div>
+          <details class="st-collapse" id="jd-prompt-wrap">
+            <summary><span>Prompt Preview</span><svg class="st-icon st-icon--sm st-chev"><use href="web/sprite.svg#i-chevron"/></svg></summary>
+            <div class="st-collapse__body"><pre class="ik-logbox" style="min-height:60px;max-height:20vh" id="jd-prompt"></pre></div>
+          </details>
+          <details class="st-collapse" id="jd-think-wrap" hidden>
+            <summary><span>Thinking</span><svg class="st-icon st-icon--sm st-chev"><use href="web/sprite.svg#i-chevron"/></svg></summary>
+            <div class="st-collapse__body"><pre class="ik-logbox" style="min-height:80px;max-height:28vh" id="jd-think"></pre></div>
+          </details>
+          <div>
+            <div class="card-title" style="margin-bottom:6px">Output</div>
+            <pre class="ik-logbox" id="jd-output">(waiting for output...)</pre>
+          </div>
+        </div>
       </div>
     </div>
   </section>
@@ -137,8 +228,35 @@
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
 
-      <div class="metrics" id="metrics">
-        <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
+      <div class="metrics" id="metrics"></div>
+
+      <!-- Obsidian Interactive SVG Telemetry Curve (from qsa-dfly2 modal_monitor_webui.py) -->
+      <div class="st-card" id="ik-telemetry-card">
+        <div class="req-head" style="margin-bottom:8px">
+          <span class="card-title">Interactive Telemetry Curve</span>
+          <span class="muted small" id="ik-chart-range" style="font-variant-numeric:tabular-nums">-</span>
+        </div>
+        <div class="chart-toolbar">
+          <div class="dom-pills" id="ik-chart-metric-pills">
+            <button type="button" class="dom-pill active" data-cmetric="tok_s">Decode tok/s</button>
+            <button type="button" class="dom-pill" data-cmetric="prefill_tok_s_mean">Prefill tok/s</button>
+            <button type="button" class="dom-pill" data-cmetric="gpu_util">GPU Load %</button>
+            <button type="button" class="dom-pill" data-cmetric="gpu_mem_used">VRAM GB</button>
+            <button type="button" class="dom-pill" data-cmetric="gpu_temp">Temp &deg;C</button>
+            <button type="button" class="dom-pill" data-cmetric="gpu_power">Power W</button>
+          </div>
+          <div class="dom-pills" id="ik-chart-ema-pills">
+            <span class="muted small" style="margin-right:3px">EMA:</span>
+            <button type="button" class="dom-pill" data-cema="0">Off</button>
+            <button type="button" class="dom-pill active" data-cema="5">EMA 5</button>
+            <button type="button" class="dom-pill" data-cema="15">EMA 15</button>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="ikTelemetryChart" class="ik-chart" viewBox="0 0 820 215"></svg>
+          <div id="ikTelemetryTip" class="chart-tooltip"></div>
+        </div>
+        <div class="ik-chart-stats" id="ik-chart-stats">Waiting for telemetry samples...</div>
       </div>
 
       <div class="monitor-row">
@@ -157,7 +275,6 @@
             </svg>
             <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
           </div>
-          <!-- #4636: what fills the context window, in words as well as colour; the row of what the server does now is bold -->
           <ul class="ctx-legend">
             <li id="ctx-row-cached" title="Prompt tokens the engine already had in its cache, so they were not read again."><span class="ctx-key ctx-key--cached"></span><span>Cached</span><span class="muted" id="ctx-leg-cached">&ndash;</span></li>
             <li id="ctx-row-read" title="Prompt tokens being read now."><span class="ctx-key ctx-key--read"></span><span>Reading</span><span class="muted" id="ctx-leg-read">&ndash;</span></li>
@@ -207,7 +324,7 @@
     </div>
   </section>
 
-  <!-- ============================ Experts (#5723; English only, like Monitor) ============================ -->
+  <!-- ============================ Experts ============================ -->
   <section class="view view--experts" id="view-experts" role="tabpanel" aria-labelledby="tab-btn-experts" hidden>
     <div class="experts">
       <div class="st-card experts-card">
@@ -221,9 +338,41 @@
     </div>
   </section>
 
-  <!-- ============================ About ============================ -->
+  <!-- ============================ About & PWA ============================ -->
   <section class="view view--about" id="view-about" role="tabpanel" aria-labelledby="tab-btn-about" hidden>
     <div class="about">
+      <div id="iosInstallGuide" class="ik-guide" style="display:none">
+        <div class="ik-guide__head">
+          <svg class="st-icon st-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          <span>iOS PWA Install &amp; Push Guide</span>
+        </div>
+        Open Safari's Share menu and tap "Add to Home Screen", then open IKISUGI from your Home Screen icon to enable Web Push notifications when background inference finishes.
+      </div>
+
+      <div class="st-card">
+        <div class="req-head">
+          <span class="card-title">PWA &amp; Background Execution Diagnostics</span>
+          <span class="muted small" id="subCount">Registered devices: 0</span>
+        </div>
+        <div>
+          <div class="ik-row-item"><span><strong>Server Background Inference</strong></span><span id="chkBgMode" class="ik-st-ok">Active</span></div>
+          <div class="ik-row-item"><span><strong>HTTPS / Localhost Origin</strong></span><span id="chkHttps">-</span></div>
+          <div class="ik-row-item"><span><strong>Standalone PWA Mode</strong></span><span id="chkStandalone">-</span></div>
+          <div class="ik-row-item"><span><strong>Service Worker</strong></span><span id="chkSw">-</span></div>
+          <div class="ik-row-item"><span><strong>Web Push Subscription</strong></span><span id="chkPerm">-</span></div>
+        </div>
+        <div class="ik-btn-row">
+          <button type="button" class="st-btn st-btn--primary" id="push-enable-btn">Enable Notifications</button>
+          <button type="button" class="st-btn st-btn--secondary" id="push-test-btn">Send Test Push</button>
+          <button type="button" class="st-btn st-btn--secondary" id="push-clear-btn">Clear Devices</button>
+        </div>
+        <div class="toggle-row"><span>Notify when background job finishes</span>
+          <button class="st-toggle" id="pref-job-done" role="switch" aria-checked="true" aria-label="Notify when job finishes"></button></div>
+        <div class="toggle-row"><span>Notify on background job error</span>
+          <button class="st-toggle" id="pref-job-error" role="switch" aria-checked="true" aria-label="Notify on job error"></button></div>
+        <div class="ik-toast-inline" id="pushMsg"></div>
+      </div>
+
       <div class="st-card">
         <span class="card-title">Model and engine</span>
         <dl class="facts" id="facts-engine"></dl>
@@ -234,7 +383,7 @@
       </div>
       <div class="st-card">
         <span class="card-title">Connect your tools</span>
-        <p class="muted">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
+        <p class="muted small">Any OpenAI- or Anthropic-compatible client works with these addresses.</p>
         <dl class="facts" id="facts-api"></dl>
       </div>
       <div class="st-card">
@@ -249,14 +398,14 @@
           <span class="muted small" data-i18n="settings.languageNote">Chat, its settings and the buttons above are translated. The Monitor, Images and About views are still in English.</span>
         </div>
         <div class="toggle-row"><span>Dark theme</span>
-          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="false" aria-label="Dark theme"></button></div>
+          <button class="st-toggle" id="dark-toggle" role="switch" aria-checked="true" aria-label="Dark theme"></button></div>
         <p class="muted small">Chats, settings and the key are kept in this browser only.
-          <a href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer">Strata on GitHub</a></p>
+          <a href="https://github.com/kuraneko1/IKISUGI" target="_blank" rel="noopener noreferrer">IKISUGI on GitHub</a></p>
       </div>
       <div class="st-card cfg-card" id="cfg-card" hidden>
         <div class="req-head"><span class="card-title">Model settings</span><span class="muted small" id="cfg-file"></span></div>
         <p class="muted small">Kept in the model's run config for every client. An empty field is the default. They
-          take effect the next time the model starts (close Strata's window and start it again).</p>
+          take effect the next time the model starts.</p>
         <form class="cfg-form" id="cfg-form"></form>
         <div class="cfg-actions"><button class="st-btn st-btn--primary" id="cfg-save" type="button">Save</button>
           <span class="muted small" id="cfg-msg" role="status"></span></div>
@@ -264,6 +413,27 @@
     </div>
   </section>
 </main>
+
+<!-- Mobile bottom tabbar (Obsidian PWA) -->
+<nav class="ik-tabbar" aria-label="Mobile Navigation">
+  <button type="button" class="ik-nav-btn active" id="mnav-chat" data-mtab="chat">
+    <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    <span>Chat</span>
+  </button>
+  <button type="button" class="ik-nav-btn" id="mnav-jobs" data-mtab="jobs">
+    <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+    <span>Jobs</span>
+    <span class="ik-nav-badge" id="mjobs-badge" hidden>0</span>
+  </button>
+  <button type="button" class="ik-nav-btn" id="mnav-monitor" data-mtab="monitor">
+    <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+    <span>Monitor</span>
+  </button>
+  <button type="button" class="ik-nav-btn" id="mnav-about" data-mtab="about">
+    <svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+    <span>Settings</span>
+  </button>
+</nav>
 
 <!-- ============================ Chat settings drawer ============================ -->
 <aside class="st-drawer" id="drawer" data-open="false" aria-label="Chat settings" data-i18n-label="drawer.title" aria-hidden="true">
@@ -350,5 +520,6 @@
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
 <script src="web/app.js"></script>
+<script src="web/ikisugi.js"></script>
 </body>
 </html>

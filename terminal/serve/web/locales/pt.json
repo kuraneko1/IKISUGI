@@ -14,6 +14,9 @@
   "chat.deleted": "Chat excluído",
   "chat.empty": "Pergunte o que quiser",
   "chat.emptyModel": "{model} roda neste PC. Nada sai dele.",
+  "chat.finishFromThinking": "Responder a partir deste raciocínio",
+  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
+  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido",
   "chat.image": "imagem",
   "chat.interrupted": "Interrompida",
   "chat.interruptedLower": "interrompida",
@@ -24,8 +27,14 @@
   "chat.projectionOn": "projeção ativada",
   "chat.stopped": "Parada",
   "chat.stoppedLower": "parada",
-  "chat.tokens": {"one": "{n} token", "other": "{n} tokens"},
-  "chat.toolCalls": {"one": "{n} chamada de ferramenta", "other": "{n} chamadas de ferramenta"},
+  "chat.tokens": {
+    "one": "{n} token",
+    "other": "{n} tokens"
+  },
+  "chat.toolCalls": {
+    "one": "{n} chamada de ferramenta",
+    "other": "{n} chamadas de ferramenta"
+  },
   "chat.toolLimit": "parada no limite de {n} rodadas de ferramentas (mcp.max_rounds)",
   "chat.untitled": "Novo chat",
   "chat.you": "Você",
@@ -109,20 +118,29 @@
   "group.today": "Hoje",
   "group.week": "Últimos 7 dias",
   "group.yesterday": "Ontem",
-  "header.github": "Strata no GitHub",
+  "header.github": "IKISUGI no GitHub",
   "hist.editAnswer": "Editar resposta",
   "hist.editAnswerTitle": "Corrija o texto da resposta. Nenhuma solicitação é enviada.",
   "hist.editLabel": "Editar a resposta",
   "hist.editNote": "O raciocínio e as chamadas de ferramenta anteriores da resposta são removidos. Nenhuma solicitação é enviada.",
-  "hist.editRemoves": {"one": "Ao salvar, a {n} mensagem seguinte fica oculta. ", "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "},
+  "hist.editRemoves": {
+    "one": "Ao salvar, a {n} mensagem seguinte fica oculta. ",
+    "other": "Ao salvar, as {n} mensagens seguintes ficam ocultas. "
+  },
   "hist.edited": "Editada",
-  "hist.editedHidden": {"one": "Resposta editada, {n} mensagem oculta", "other": "Resposta editada, {n} mensagens ocultas"},
+  "hist.editedHidden": {
+    "one": "Resposta editada, {n} mensagem oculta",
+    "other": "Resposta editada, {n} mensagens ocultas"
+  },
   "hist.editedOnly": "Resposta editada",
   "hist.empty": "A resposta está vazia",
   "hist.emptyText": "Escreva algo antes de salvar.",
   "hist.finishFirst": "Termine primeiro o que está aberto",
   "hist.finishFirstText": "Salve ou pressione Cancelar.",
-  "hist.hidden": {"one": "{n} mensagem oculta", "other": "{n} mensagens ocultas"},
+  "hist.hidden": {
+    "one": "{n} mensagem oculta",
+    "other": "{n} mensagens ocultas"
+  },
   "hist.lostText": "Este navegador guardou os nomes, não o conteúdo. Comece um novo chat e anexe-os de novo.",
   "hist.lostText2": "Este navegador guardou os nomes, não o conteúdo. Anexe-os de novo.",
   "hist.lostTitle": "É preciso anexar os arquivos de novo",
@@ -207,7 +225,14 @@
   "sidebar.delete": "Excluir este chat",
   "sidebar.deleteShort": "Excluir",
   "sidebar.expand": "Abrir a lista de chats",
-  "sidebar.foot": {"one": "{n} chat · guardado neste navegador", "other": "{n} chats · guardados neste navegador"},
+  "sidebar.foot": {
+    "one": "{n} chat · guardado neste navegador",
+    "other": "{n} chats · guardados neste navegador"
+  },
+  "sidebar.import": "Recuperar uma conversa salva",
+  "sidebar.importFailed": "Nada a recuperar",
+  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
+  "sidebar.imported": "Conversa recuperada",
   "sidebar.nameFor": "Nome deste chat",
   "sidebar.noMatch": "Nenhum chat corresponde",
   "sidebar.none": "Ainda não há chats",
@@ -222,6 +247,7 @@
   "tab.about": "Sobre",
   "tab.chat": "Chat",
   "tab.images": "Imagens",
+  "tab.jobs": "Tarefas",
   "tab.monitor": "Monitor",
   "tab.views": "Telas",
   "theme.label": "Alternar entre claro e escuro",
@@ -246,12 +272,5 @@
   "tool.running": "Em execução",
   "tool.skipped": "Não executada",
   "tool.writing": "Escrevendo",
-  "undo": "Desfazer",
-  "sidebar.import": "Recuperar uma conversa salva",
-  "sidebar.imported": "Conversa recuperada",
-  "sidebar.importFailed": "Nada a recuperar",
-  "sidebar.importFailedText": "Este arquivo não tem mensagens de chat. Escolha um arquivo salvo com “Salvar este chat como Markdown”.",
-  "chat.finishFromThinking": "Responder a partir deste raciocínio",
-  "chat.finishFromThinkingTitle": "Escreve uma resposta com o que o modelo tinha descoberto antes de você pará-lo. Ele não pensa mais.",
-  "chat.fromStoppedThinking": "resposta a partir do raciocínio interrompido"
+  "undo": "Desfazer"
 }

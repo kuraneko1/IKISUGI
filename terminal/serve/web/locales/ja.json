@@ -14,6 +14,9 @@
   "chat.deleted": "チャットを削除しました",
   "chat.empty": "なんでも聞いてください",
   "chat.emptyModel": "{model} はこの PC で動いています。外部には何も送られません。",
+  "chat.finishFromThinking": "この思考から回答する",
+  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
+  "chat.fromStoppedThinking": "停止した思考からの回答",
   "chat.image": "画像",
   "chat.interrupted": "中断しました",
   "chat.interruptedLower": "中断",
@@ -24,8 +27,12 @@
   "chat.projectionOn": "プロジェクションオン",
   "chat.stopped": "停止しました",
   "chat.stoppedLower": "停止",
-  "chat.tokens": {"other": "{n} トークン"},
-  "chat.toolCalls": {"other": "ツール呼び出し {n} 回"},
+  "chat.tokens": {
+    "other": "{n} トークン"
+  },
+  "chat.toolCalls": {
+    "other": "ツール呼び出し {n} 回"
+  },
   "chat.toolLimit": "ツールのラウンド上限 {n} 回で停止 (mcp.max_rounds)",
   "chat.untitled": "新しいチャット",
   "chat.you": "あなた",
@@ -109,20 +116,26 @@
   "group.today": "今日",
   "group.week": "過去 7 日",
   "group.yesterday": "昨日",
-  "header.github": "GitHub の Strata",
+  "header.github": "GitHub の IKISUGI",
   "hist.editAnswer": "回答を編集",
   "hist.editAnswerTitle": "回答の文章を直します。リクエストは送られません。",
   "hist.editLabel": "回答を編集",
   "hist.editNote": "回答のこれまでの思考とツール呼び出しは削除されます。リクエストは送られません。",
-  "hist.editRemoves": {"other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"},
+  "hist.editRemoves": {
+    "other": "保存すると、これ以降の {n} 件のメッセージが非表示になります。"
+  },
   "hist.edited": "編集済み",
-  "hist.editedHidden": {"other": "回答を編集しました。{n} 件のメッセージを非表示"},
+  "hist.editedHidden": {
+    "other": "回答を編集しました。{n} 件のメッセージを非表示"
+  },
   "hist.editedOnly": "回答を編集しました",
   "hist.empty": "回答が空です",
   "hist.emptyText": "保存する前に何か入力してください。",
   "hist.finishFirst": "先に開いているものを終えてください",
   "hist.finishFirstText": "保存するか、キャンセルを押してください。",
-  "hist.hidden": {"other": "{n} 件のメッセージを非表示"},
+  "hist.hidden": {
+    "other": "{n} 件のメッセージを非表示"
+  },
   "hist.lostText": "このブラウザーには名前だけが残り、内容は残っていません。新しいチャットを始めて、もう一度添付してください。",
   "hist.lostText2": "このブラウザーには名前だけが残り、内容は残っていません。もう一度添付してください。",
   "hist.lostTitle": "添付をもう一度追加してください",
@@ -207,7 +220,13 @@
   "sidebar.delete": "このチャットを削除",
   "sidebar.deleteShort": "削除",
   "sidebar.expand": "チャット一覧を開く",
-  "sidebar.foot": {"other": "{n} 件のチャット · このブラウザーに保存"},
+  "sidebar.foot": {
+    "other": "{n} 件のチャット · このブラウザーに保存"
+  },
+  "sidebar.import": "保存したチャットを戻す",
+  "sidebar.importFailed": "戻せるものがありません",
+  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
+  "sidebar.imported": "チャットを戻しました",
   "sidebar.nameFor": "このチャットの名前",
   "sidebar.noMatch": "一致するチャットはありません",
   "sidebar.none": "チャットはまだありません",
@@ -222,6 +241,7 @@
   "tab.about": "情報",
   "tab.chat": "チャット",
   "tab.images": "画像",
+  "tab.jobs": "ジョブ",
   "tab.monitor": "モニター",
   "tab.views": "表示",
   "theme.label": "ライトとダークを切り替え",
@@ -246,12 +266,5 @@
   "tool.running": "実行中",
   "tool.skipped": "未実行",
   "tool.writing": "書き込み中",
-  "undo": "元に戻す",
-  "sidebar.import": "保存したチャットを戻す",
-  "sidebar.imported": "チャットを戻しました",
-  "sidebar.importFailed": "戻せるものがありません",
-  "sidebar.importFailedText": "このファイルにはチャットのやり取りがありません。「このチャットを Markdown で保存」で保存したファイルを選んでください。",
-  "chat.finishFromThinking": "この思考から回答する",
-  "chat.finishFromThinkingTitle": "停止する前にモデルが考えた内容から回答を書きます。これ以上は考えません。",
-  "chat.fromStoppedThinking": "停止した思考からの回答"
+  "undo": "元に戻す"
 }
