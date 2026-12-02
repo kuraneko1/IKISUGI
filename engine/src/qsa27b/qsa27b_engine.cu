@@ -1833,8 +1833,19 @@ public:
                         std::exit(1);
                     }
                     k_attn_tc_unpack_gate<<<dim3(H, T), HD, 0, st>>>(attn_o_f32, gate, att, T, H, HKV, HD);
+                } else if (!verify && !scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && HD == 256) {
+                    // Volta HMMA.884 GQA-6 Shared-KV Sparse Flash-Attention Prefill (fused gate, 6x less KV HBM!)
+                    k_qsa_sparse_flash_f16_wmma<false><<<dim3(4, T), 256, 0, st>>>(
+                        q, kc[qi], vc[qi], top_blocks, n_sel, gate, att, nullptr, nullptr, nullptr,
+                        d_pos, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD));
+                } else if (!scalar_sparse && H == 24 && HKV == 4 && HD == 256) {
+                    // Split-K Volta HMMA.884 GQA-6 Shared-KV Sparse Attention Decode/Verify (6x less KV HBM!)
+                    k_qsa_sparse_flash_f16_wmma<true><<<dim3(kQsaAttnSplits, 4 * T), 256, 0, st>>>(
+                        q, kc[qi], vc[qi], top_blocks, n_sel, nullptr, nullptr, pacc, pm, pl,
+                        d_pos, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD));
+                    k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
                 } else {
-                    // Split-K Sparse QSA Attention (8x parallel on sm_70!)
+                    // Legacy scalar fallback (STRATA_SCALAR_SPARSE=1 or non-24/4/256 geometry)
                     k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
                         q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaTopBlocks,
                         1.0f / sqrtf((float) HD));
