@@ -2,6 +2,7 @@
 // Built on Strata's sm_70 native MMVQ & prefill GEMM primitives.
 #include "strata/qsa27b/engine.hpp"
 #include "dfly2_drafter.cuh"
+#include "looped_adapter.cuh"
 #include "qsa27b_hmma.cuh"
 #include "qsa27b_kernels.cuh"
 
@@ -56,6 +57,7 @@ struct Mat {
 };
 
 struct Layer {
+    int layer_idx = 0;
     bool is_qsa = false;
     int qsa_idx = -1;
     int gdn_idx = -1;
@@ -155,7 +157,19 @@ struct Model {
     } mtp;
 
     std::vector<Layer> layers;
+    std::vector<int> gdn_slot_to_layer;
+    std::vector<int> qsa_slot_to_layer;
+    LoopAdapter loop;
     std::vector<void*> device_allocs;
+
+    int total_gdn_slots() const { return (loop.loaded && loop.num_passes > 1) ? loop.n_gdn_slots : n_gdn; }
+    int total_qsa_slots() const { return (loop.loaded && loop.num_passes > 1) ? loop.n_qsa_slots : n_qsa; }
+    int gdn_layer_for_slot(int slot) const {
+        return (loop.loaded && loop.num_passes > 1) ? loop.gdn_slot_to_layer[(size_t) slot] : gdn_slot_to_layer[(size_t) slot];
+    }
+    int qsa_layer_for_slot(int slot) const {
+        return (loop.loaded && loop.num_passes > 1) ? loop.qsa_slot_to_layer[(size_t) slot] : qsa_slot_to_layer[(size_t) slot];
+    }
 
     ~Model() {
         for (void* p : device_allocs) cudaFree(p);
@@ -513,14 +527,18 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
 
     m.layers.resize((size_t) m.n_layers);
     int qi = 0, gi = 0;
+    m.gdn_slot_to_layer.clear();
+    m.qsa_slot_to_layer.clear();
     for (int l = 0; l < m.n_layers; ++l) {
         Layer& y = m.layers[(size_t) l];
+        y.layer_idx = l;
         auto L = [&](const char* suf) { return "blk." + std::to_string(l) + "." + suf; };
         y.is_qsa = ((l + 1) % m.full_attn_interval == 0);
         y.attn_norm = f32(L("attn_norm.weight"));
         y.post_norm = f32(L("post_attention_norm.weight"));
 
         if (!y.is_qsa) {
+            m.gdn_slot_to_layer.push_back(l);
             y.gdn_idx = gi++;
             y.qkv = mat(L("attn_qkv.weight"));
             y.zg = mat(L("attn_gate.weight"));
@@ -532,6 +550,7 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
             y.ssm_a = f32(L("ssm_a"));
             y.ssm_norm = f32(L("ssm_norm.weight"));
         } else {
+            m.qsa_slot_to_layer.push_back(l);
             y.qsa_idx = qi++;
             y.wq = mat(L("attn_q.weight"));
             y.wo = mat(L("attn_output.weight"));
@@ -765,6 +784,9 @@ public:
     float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
     int32_t *top_blocks = nullptr, *n_sel = nullptr;
     float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
+    float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr;
+    float *loop_cat = nullptr, *loop_shat = nullptr, *loop_tmp128 = nullptr, *loop_delta = nullptr;
+    float *loop_lora_z = nullptr;
     float *logits = nullptr;
     int32_t* d_pick = nullptr;
     float* d_prob = nullptr;
@@ -824,13 +846,15 @@ public:
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         const int T = max_chunk;
 
-        S.resize((size_t) m->n_gdn);
-        conv.resize((size_t) m->n_gdn);
-        v_qkv.resize((size_t) m->n_gdn);
-        v_hc.resize((size_t) m->n_gdn);
-        v_alpha.resize((size_t) m->n_gdn);
-        v_beta.resize((size_t) m->n_gdn);
-        for (int i = 0; i < m->n_gdn; ++i) {
+        const int n_gdn_slots = m->total_gdn_slots();
+        const int n_qsa_slots = m->total_qsa_slots();
+        S.resize((size_t) n_gdn_slots);
+        conv.resize((size_t) n_gdn_slots);
+        v_qkv.resize((size_t) n_gdn_slots);
+        v_hc.resize((size_t) n_gdn_slots);
+        v_alpha.resize((size_t) n_gdn_slots);
+        v_beta.resize((size_t) n_gdn_slots);
+        for (int i = 0; i < n_gdn_slots; ++i) {
             S[i] = (uint16_t*) dalloc((size_t) Sdim * HV * Sdim * 2);
             conv[i] = (float*) dalloc((size_t) C * 3 * 4);
             v_qkv[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
@@ -839,10 +863,10 @@ public:
             v_beta[i] = (float*) dalloc((size_t) kMaxVerify * HV * 4);
         }
 
-        kc.resize((size_t) m->n_qsa);
-        vc.resize((size_t) m->n_qsa);
-        idx_k_pre.resize((size_t) m->n_qsa);
-        idx_pooled.resize((size_t) m->n_qsa);
+        kc.resize((size_t) n_qsa_slots);
+        vc.resize((size_t) n_qsa_slots);
+        idx_k_pre.resize((size_t) n_qsa_slots);
+        idx_pooled.resize((size_t) n_qsa_slots);
         const bool scalar_sparse_env = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
         bool all_wmma_ranks = m->is_mla && (H == 24 && HKV == 4);
         if (all_wmma_ranks) {
@@ -857,15 +881,14 @@ public:
 
         if (m->is_mla) {
             preconfigure_mla_wmma_kernels();
-            mla_c_kv.resize((size_t) m->n_qsa);
-            mla_k_rope.resize((size_t) m->n_qsa);
-            mla_k_inv_rms.resize((size_t) m->n_qsa);
+            mla_c_kv.resize((size_t) n_qsa_slots);
+            mla_k_rope.resize((size_t) n_qsa_slots);
+            mla_k_inv_rms.resize((size_t) n_qsa_slots);
             const size_t kr_row_bytes = mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
             size_t total_c_bytes = 0;
             int rank_sum = 0;
-            for (const Layer& ly : m->layers) {
-                if (!ly.is_qsa) continue;
-                const int i = ly.qsa_idx;
+            for (int i = 0; i < n_qsa_slots; ++i) {
+                const Layer& ly = m->layers[(size_t) m->qsa_layer_for_slot(i)];
                 const size_t c_row_bytes = mla_kv_q8 ? (size_t) (ly.mla_rank / 32) * 34 : (size_t) (ly.mla_rank / 32) * 18;
                 total_c_bytes += (size_t) ctx * c_row_bytes;
                 rank_sum += ly.mla_rank;
@@ -894,9 +917,9 @@ public:
             mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * max_r * 2);
             const double kv_gib = ((double) total_c_bytes + (double) m->n_qsa * ctx * (HKV * kr_row_bytes + HKV * 4)) / (1024.0 * 1024.0 * 1024.0);
             std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (avg_rank=%.1f, max_rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
-                         (double) rank_sum / m->n_qsa, max_r, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
+                         (double) rank_sum / std::max(1, n_qsa_slots), max_r, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
         } else {
-            for (int i = 0; i < m->n_qsa; ++i) {
+            for (int i = 0; i < n_qsa_slots; ++i) {
                 kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
                 vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
                 idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
@@ -913,8 +936,8 @@ public:
         d_vis_c1_emb = (float*) dalloc((size_t) N * 4);
         d_tree_desc = (TreeDesc*) dalloc(sizeof(TreeDesc));
         if (m->is_mla) {
-            idx_stage.resize((size_t) m->n_qsa, nullptr);
-            for (int i = 0; i < m->n_qsa; ++i) {
+            idx_stage.resize((size_t) n_qsa_slots, nullptr);
+            for (int i = 0; i < n_qsa_slots; ++i) {
                 idx_stage[i] = (__half*) dalloc((size_t) kMaxVerify * kQsaIdxDim * 2);
             }
             idx_pool_tmp = (__half*) dalloc((size_t) 4 * kQsaIdxDim * 2);
@@ -988,6 +1011,17 @@ public:
         ff_g = (float*) dalloc((size_t) T * FF * 4);
         ff_u = (float*) dalloc((size_t) T * FF * 4);
         ff_h = (float*) dalloc((size_t) T * FF * 4);
+        if (m->loop.loaded && m->loop.num_passes > 1) {
+            loop_anchor   = (float*) dalloc((size_t) T * N * 4);
+            loop_m0       = (float*) dalloc((size_t) T * N * 4);
+            loop_m_prev   = (float*) dalloc((size_t) T * N * 4);
+            loop_m_penult = (float*) dalloc((size_t) T * N * 4);
+            loop_cat      = (float*) dalloc((size_t) T * 2 * N * 4);
+            loop_shat     = (float*) dalloc((size_t) T * N * 4);
+            loop_tmp128   = (float*) dalloc((size_t) T * 128 * 4);
+            loop_delta    = (float*) dalloc((size_t) T * N * 4);
+            loop_lora_z   = (float*) dalloc((size_t) T * 64 * 4);
+        }
 
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
         d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
@@ -1156,7 +1190,8 @@ public:
         pos = 0;
         reset_spec_stats();
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
-        for (int i = 0; i < m->n_gdn; ++i) {
+        const int n_gdn_slots = m->total_gdn_slots();
+        for (int i = 0; i < n_gdn_slots; ++i) {
             CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 2, st));
             CK(cudaMemsetAsync(conv[i], 0, (size_t) C * 3 * 4, st));
         }
@@ -1250,10 +1285,64 @@ public:
         }
     }
 
+    void apply_lora(const LoopLoraMat& w, int p_slot, const float* xin, float* out, int T) {
+        if (!w.active) return;
+        const float* gate = w.gate[p_slot];
+        if (T <= gemm_t) {
+            k_lora_a_gate<<<dim3((w.r + 7) / 8, T), kThreads, 0, st>>>(w.a, xin, gate, loop_lora_z, w.n_in, w.r);
+            k_lora_b_add<<<dim3(grid1(w.n_out), T), kThreads, 0, st>>>(w.b, loop_lora_z, out, w.n_out, w.r);
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.r, T, w.n_in, &one, w.a, w.n_in, xin, w.n_in, &zero, loop_lora_z, w.r) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasSgemm lora_a failed\n");
+                std::exit(1);
+            }
+            k_lora_scale_cols<<<grid1((int64_t) T * w.r), kThreads, 0, st>>>(loop_lora_z, gate, w.r, T);
+            if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.n_out, T, w.r, &one, w.b, w.r, loop_lora_z, w.r, &one, out, w.n_out) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasSgemm lora_b failed\n");
+                std::exit(1);
+            }
+        }
+    }
+
+    void run_workspace_entry(int p_slot, int T) {
+        const int N = m->n_embd;
+        k_workspace_entry_prep<<<T, kThreads, 0, st>>>(
+            loop_anchor, loop_m_prev, m->loop.entry.norm_s, m->loop.entry.norm_a, loop_cat, loop_shat, N);
+        f32mm(m->loop.entry.entry_a, loop_cat, loop_tmp128, 2 * N, 128, T);
+        f32mm(m->loop.entry.entry_b, loop_tmp128, loop_delta, 128, N, T);
+        k_workspace_entry_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
+            loop_anchor, loop_shat, loop_delta, m->loop.entry.gs_eff[p_slot], m->loop.entry.gm_eff[p_slot], x, N, T);
+    }
+
+    void run_cross_pass_mixer(int p_slot, int step_idx, int T) {
+        const int N = m->n_embd;
+        const LoopCrossPassMixer& mx = m->loop.mixers[(size_t) step_idx];
+        k_rms<<<T, kThreads, 0, st>>>(loop_m_prev, mx.norm, loop_shat, N, 1e-5f);
+        f32mm(mx.mix_a, loop_shat, loop_tmp128, N, 128, T);
+        f32mm(mx.mix_b, loop_tmp128, loop_delta, 128, N, T);
+        k_cross_pass_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
+            x, loop_delta, mx.dk_eff[p_slot], mx.g_eff[p_slot], N, T);
+    }
+
     void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap, bool fuse_prev_y,
-                   bool is_tree = false, int tree_max_depth = 0) {
+                   bool is_tree = false, int tree_max_depth = 0,
+                   int gi_override = -1, int qi_override = -1, int loop_pass = 0, bool coda_active = false) {
         const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
+        const LoopLayerLoras* lora = nullptr;
+        int p_slot = 0;
+        if (m->loop.loaded && m->loop.num_passes > 1) {
+            if (loop_pass > 0 && L.layer_idx >= m->loop.core_start && L.layer_idx < m->loop.core_end) {
+                lora = &m->loop.core_loras[(size_t) (L.layer_idx - m->loop.core_start)];
+                p_slot = loop_pass - 1;
+            } else if (coda_active && L.layer_idx >= m->loop.core_end && L.layer_idx < m->loop.core_end + m->loop.coda_lora_layers) {
+                lora = &m->loop.coda_loras[(size_t) (L.layer_idx - m->loop.core_end)];
+                p_slot = 0;
+            }
+        }
 
         const int p_top = prof_begin(PB_OTHER);
         if (fuse_prev_y) {
@@ -1265,7 +1354,7 @@ public:
         prof_end(p_top);
 
         if (!L.is_qsa) {
-            const int gi = L.gdn_idx;
+            const int gi = (gi_override >= 0) ? gi_override : L.gdn_idx;
             float* qkv_b = verify ? v_qkv[gi] : qkv;
             float* hc_b = verify ? v_hc[gi] : hc;
             float* al_b = verify ? v_alpha[gi] : alpha;
@@ -1273,12 +1362,15 @@ public:
 
             const int p_gp1 = prof_begin(PB_GDN_PROJ);
             apply(L.qkv, qkv_b, T);
+            if (lora) apply_lora(lora->gdn_qkv, p_slot, h, qkv_b, T);
             apply(L.zg, z, T);
-            if (T <= gemm_t) {
+            if (T <= gemm_t && !lora) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
             } else {
                 f32mm(L.alpha, h, al_b, N, HV, T);
+                if (lora) apply_lora(lora->gdn_a, p_slot, h, al_b, T);
                 f32mm(L.beta, h, be_b, N, HV, T);
+                if (lora) apply_lora(lora->gdn_b, p_slot, h, be_b, T);
                 k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
             }
             prof_end(p_gp1);
@@ -1321,14 +1413,20 @@ public:
 
             const int p_gp2 = prof_begin(PB_GDN_PROJ);
             mm(L.ssm_out, gdn_y, y, T);
+            if (lora) apply_lora(lora->gdn_out, p_slot, gdn_y, y, T);
             prof_end(p_gp2);
         } else {
-            const int qi = L.qsa_idx;
+            const int qi = (qi_override >= 0) ? qi_override : L.qsa_idx;
             const int p_qp1 = prof_begin(PB_QSA_PROJ);
             apply(L.wq, qg, T);
+            if (lora) apply_lora(lora->attn_q, p_slot, h, qg, T);
             if (!m->is_mla) {
                 apply(L.wk, kx, T);
                 apply(L.wv, vx, T);
+                if (lora) {
+                    apply_lora(lora->attn_k, p_slot, h, kx, T);
+                    apply_lora(lora->attn_v, p_slot, h, vx, T);
+                }
                 k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
                     qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
                     H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
@@ -1629,6 +1727,7 @@ public:
 
             const int p_qp2 = prof_begin(PB_QSA_PROJ);
             mm(L.wo, att, y, T);
+            if (lora) apply_lora(lora->attn_o, p_slot, att, y, T);
             prof_end(p_qp2);
         }
 
@@ -1638,6 +1737,7 @@ public:
         prep(h, N, T);
         apply(L.ffn_gate, ff_g, T);
         apply(L.ffn_up, ff_u, T);
+        if (lora) apply_lora(lora->mlp_up, p_slot, h, ff_u, T);
         if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(L.ffn_down.type, FF)) {
             k_swiglu_f16<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, x16, (int64_t) T * FF);
             launch_hmma_verify_gemm(L.ffn_down.type, L.ffn_down.d, x16, y, FF, N, T, st);
@@ -1654,6 +1754,10 @@ public:
             k_swiglu_f16<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, x16, (int64_t) T * FF);
             apply(L.ffn_down, y, T);
         }
+        if (lora) {
+            k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
+            apply_lora(lora->mlp_down, p_slot, ff_h, y, T);
+        }
         prof_end(p_ffn);
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }
@@ -1668,12 +1772,70 @@ public:
     void run_forward_body(int T, int p0, bool compute_logits, bool verify,
                           bool is_tree = false, int tree_max_depth = 0) {
         const int N = m->n_embd;
-        for (int l = 0; l < m->n_layers; ++l) {
-            run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0, is_tree, tree_max_depth);
+        if (!m->loop.loaded || m->loop.num_passes <= 1) {
+            for (int l = 0; l < m->n_layers; ++l) {
+                run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0, is_tree, tree_max_depth);
+            }
+            const int p_end = prof_begin(PB_OTHER);
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+            prof_end(p_end);
+        } else {
+            const int cs = m->loop.core_start;
+            const int ce = m->loop.core_end;
+            const int clen = ce - cs;
+            const int LT = m->loop.num_passes;
+
+            // 1. Prelude L0..cs-1
+            for (int l = 0; l < cs; ++l) {
+                run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0, is_tree, tree_max_depth);
+            }
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+            CK(cudaMemcpyAsync(loop_anchor, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
+
+            // 2. Core pass 0
+            for (int l = cs; l < ce; ++l) {
+                run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > cs, is_tree, tree_max_depth);
+            }
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+            CK(cudaMemcpyAsync(loop_m_prev, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
+            if (m->loop.cd_ref_first) {
+                CK(cudaMemcpyAsync(loop_m0, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
+            }
+
+            // 3. Extra core passes p = 1..LT-1
+            for (int pass = 1; pass < LT; ++pass) {
+                const int p_slot = pass - 1;
+                CK(cudaMemcpyAsync(loop_m_penult, loop_m_prev, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
+                run_workspace_entry(p_slot, T);
+                for (int i = 0; i < clen; ++i) {
+                    if (i > 0) k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+                    run_cross_pass_mixer(p_slot, i, T);
+                    const Layer& ly = m->layers[(size_t) (cs + i)];
+                    const int gi_s = ly.is_qsa ? -1 : m->loop.core_gdn_slot(cs + i, pass);
+                    const int qi_s = ly.is_qsa ? m->loop.core_qsa_slot(cs + i, pass) : -1;
+                    run_layer(ly, T, p0, verify, compute_logits, false, is_tree, tree_max_depth,
+                              gi_s, qi_s, pass, false);
+                }
+                k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+                CK(cudaMemcpyAsync(loop_m_prev, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
+            }
+
+            // 4. LoopCD-Hidden extrapolation (x already holds loop_m_prev when omega == 0)
+            if (m->loop.cd_omega != 0.0f && LT >= 2) {
+                const float* m_ref = m->loop.cd_ref_first ? loop_m0 : loop_m_penult;
+                k_loopcd_hidden<<<T, kThreads, 0, st>>>(loop_m_prev, m_ref, x, N, m->loop.cd_omega);
+            }
+
+            // 5. Coda Lce..n_layers-1
+            for (int l = ce; l < m->n_layers; ++l) {
+                const bool ca = (l < ce + m->loop.coda_lora_layers);
+                run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > ce, is_tree, tree_max_depth,
+                          -1, -1, 0, ca);
+            }
+            const int p_end = prof_begin(PB_OTHER);
+            k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
+            prof_end(p_end);
         }
-        const int p_end = prof_begin(PB_OTHER);
-        k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
-        prof_end(p_end);
         if (!verify) {
             CK(cudaMemcpyAsync(d_last_h, x + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
@@ -1769,11 +1931,9 @@ public:
         // Overlap 48-layer GDN state commit asynchronously on st_gdn behind next round DFly2 drafting (ninfer-volta pattern)!
         CK(cudaEventRecord(ev_ver_done, st));
         CK(cudaStreamWaitEvent(st_gdn, ev_ver_done, 0));
-        for (int i = 0; i < m->n_gdn; ++i) {
-            const Layer* lp = nullptr;
-            for (const auto& L : m->layers) {
-                if (!L.is_qsa && L.gdn_idx == i) { lp = &L; break; }
-            }
+        const int n_gdn_slots = m->total_gdn_slots();
+        for (int i = 0; i < n_gdn_slots; ++i) {
+            const Layer* lp = &m->layers[(size_t) m->gdn_layer_for_slot(i)];
             k_conv_seq<<<C / 128, 128, 0, st_gdn>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
             k_gdn_seq<<<HV, dim3(128, 4), 0, st_gdn>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
                                                        nullptr, HK, HV, n_kept, true);
@@ -1821,7 +1981,7 @@ public:
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
-        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail + (size_t) m->n_embd * 4;
+        return (size_t) m->total_gdn_slots() * (s_bytes + c_bytes) + (size_t) m->total_qsa_slots() * idx_tail + (size_t) m->n_embd * 4;
     }
 
     void save_state_blob(uint8_t* dst, int cur_pos) {
@@ -1831,12 +1991,14 @@ public:
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
         const int tail_off = ((cur_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
+        const int n_gdn_slots = m->total_gdn_slots();
+        const int n_qsa_slots = m->total_qsa_slots();
         uint8_t* p = dst;
-        for (int i = 0; i < m->n_gdn; ++i) {
+        for (int i = 0; i < n_gdn_slots; ++i) {
             CK(cudaMemcpyAsync(p, S[i], s_bytes, cudaMemcpyDeviceToHost, st)); p += s_bytes;
             CK(cudaMemcpyAsync(p, conv[i], c_bytes, cudaMemcpyDeviceToHost, st)); p += c_bytes;
         }
-        for (int i = 0; i < m->n_qsa; ++i) {
+        for (int i = 0; i < n_qsa_slots; ++i) {
             CK(cudaMemcpyAsync(p, idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, idx_tail, cudaMemcpyDeviceToHost, st));
             p += idx_tail;
         }
@@ -1851,12 +2013,14 @@ public:
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
         const int tail_off = ((new_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
+        const int n_gdn_slots = m->total_gdn_slots();
+        const int n_qsa_slots = m->total_qsa_slots();
         const uint8_t* p = src;
-        for (int i = 0; i < m->n_gdn; ++i) {
+        for (int i = 0; i < n_gdn_slots; ++i) {
             CK(cudaMemcpyAsync(S[i], p, s_bytes, cudaMemcpyHostToDevice, st)); p += s_bytes;
             CK(cudaMemcpyAsync(conv[i], p, c_bytes, cudaMemcpyHostToDevice, st)); p += c_bytes;
         }
-        for (int i = 0; i < m->n_qsa; ++i) {
+        for (int i = 0; i < n_qsa_slots; ++i) {
             CK(cudaMemcpyAsync(idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, p, idx_tail, cudaMemcpyHostToDevice, st));
             p += idx_tail;
         }
@@ -2452,11 +2616,9 @@ public:
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
         CK(cudaEventRecord(ev_ver_done, st));
         CK(cudaStreamWaitEvent(st_gdn, ev_ver_done, 0));
-        for (int i = 0; i < m->n_gdn; ++i) {
-            const Layer* lp = nullptr;
-            for (const auto& L : m->layers) {
-                if (!L.is_qsa && L.gdn_idx == i) { lp = &L; break; }
-            }
+        const int n_gdn_slots = m->total_gdn_slots();
+        for (int i = 0; i < n_gdn_slots; ++i) {
+            const Layer* lp = &m->layers[(size_t) m->gdn_layer_for_slot(i)];
             k_conv_seq_indexed<<<C / 128, 128, 0, st_gdn>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, path);
             k_gdn_seq_indexed<<<HV, dim3(128, 4), 0, st_gdn>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], HK, HV, path);
         }
@@ -2465,9 +2627,9 @@ public:
 
         const int HKV = m->n_head_kv;
         const int pos0 = pos;
-        for (const auto& L : m->layers) {
-            if (!L.is_qsa) continue;
-            const int qi = L.qsa_idx;
+        const int n_qsa_slots = m->total_qsa_slots();
+        for (int qi = 0; qi < n_qsa_slots; ++qi) {
+            const Layer& L = m->layers[(size_t) m->qsa_layer_for_slot(qi)];
             if (m->is_mla && !contiguous) {
                 k_mla_kv_compact_tree<<<1, 256, 0, st>>>(
                     mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
@@ -3409,6 +3571,12 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
 int run(int argc, char** argv) {
     std::string model_path;
     std::string dfly2_path;
+    std::string loop_adapter_path;
+    std::string loop_config_path;
+    int loop_passes = -1;
+    float loop_cd_omega = 0.0f;
+    bool loop_cd_ref_first = false;
+    bool no_cuda_graph = false;
     std::string tokens_str = "9707";
     std::string tokens_file;
     std::string dump_logits;
@@ -3452,6 +3620,17 @@ int run(int argc, char** argv) {
         };
         if (a == "-m" || a == "--model") model_path = need();
         else if (a == "--dfly2") dfly2_path = need();
+        else if (a == "--loop-adapter") loop_adapter_path = need();
+        else if (a == "--loop-config") loop_config_path = need();
+        else if (a == "--loop-passes") loop_passes = std::stoi(need());
+        else if (a == "--loop-cd-omega") loop_cd_omega = std::stof(need());
+        else if (a == "--loop-cd-ref") {
+            std::string r = need();
+            if (r == "prev") loop_cd_ref_first = false;
+            else if (r == "first") loop_cd_ref_first = true;
+            else { std::fprintf(stderr, "invalid --loop-cd-ref %s (use prev|first)\n", r.c_str()); return 1; }
+        }
+        else if (a == "--no-cuda-graph") no_cuda_graph = true;
         else if (a == "--dfly2-q8") dfly2_qmode = 8;
         else if (a == "--dfly2-q4") dfly2_qmode = 2;
         else if (a == "--dfly2-q4k") dfly2_qmode = 12;
@@ -3523,6 +3702,22 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-qsa27b: load failed: %s\n", err.c_str());
         return 1;
     }
+    if (!loop_adapter_path.empty()) {
+        const int eff_T = (loop_passes < 0) ? 3 : loop_passes;
+        if (!model.loop.load(
+                loop_adapter_path, loop_config_path, eff_T, loop_cd_omega, loop_cd_ref_first,
+                model.n_layers, model.n_embd, model.n_ff, model.n_head, model.n_head_kv, model.head_dim,
+                model.ssm_k_heads, model.ssm_v_heads, model.ssm_state_size, model.ssm_conv_channels,
+                model.n_gdn, model.n_qsa,
+                [&](int lid) { return model.layers[(size_t) lid].is_qsa; },
+                err)) {
+            std::fprintf(stderr, "strata-qsa27b: loop adapter load failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (model.is_mla && model.loop.num_passes > 1) {
+            std::fprintf(stderr, "strata-qsa27b: warning: MLA enabled with --loop-adapter; k_proj/v_proj LoRAs are skipped on MLA layers\n");
+        }
+    }
 
     // Enable Volta (sm_70) interleaved MMVQ lookup tables by default (-4% to -5.4% verify latency, bit-exact);
     // overwrite=0 preserves explicit user overrides such as STRATA_SM70_TABLE=0.
@@ -3550,7 +3745,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-qsa27b: --fore requires a QSA-MLA model\n");
         return 1;
     }
-    if (do_profile_detail) eng.use_cuda_graph = false;
+    if (do_profile_detail || no_cuda_graph) eng.use_cuda_graph = false;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
