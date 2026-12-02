@@ -824,7 +824,7 @@ struct DFly2Runtime {
                 launch_qsa_mla_decode_splitk_wmma<true>(
                     mla_q_rope, mla_q_lat, c_kv_paired[i], kr_paired[i], ir_paired[i],
                     snap_top[i], d_snap_nsel + i, mla_pacc, pm, pl, d_anchor,
-                    B, ctx, kQsaTopBlocks, scale, kv_q8, krope_q8, R, st);
+                    B, ctx, kQsaMaxSelBlocks, scale, kv_q8, krope_q8, R, st);
                 k_qsa_mla_splitk_merge_lse<<<H * B, R, 0, st>>>(
                     mla_pacc, pm, pl, mla_out_lat_f16, mla_lse, H, HKV, B, R);
             } else {
@@ -1012,7 +1012,7 @@ struct DFly2Runtime {
                 launch_qsa_mla_decode_splitk_wmma<true>(
                     mla_q_rope, mla_q_lat, c_kv_l59, kr_l59, ir_l59,
                     snap_top_l59, d_snap_nsel + 2, mla_pacc, pm, pl, d_anchor,
-                    1, ctx, kQsaTopBlocks, scale, kv_q8, krope_q8, rank_l59, st);
+                    1, ctx, kQsaMaxSelBlocks, scale, kv_q8, krope_q8, rank_l59, st);
                 k_qsa_mla_splitk_merge_lse<<<H, rank_l59, 0, st>>>(
                     mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, 1, rank_l59);
             } else {

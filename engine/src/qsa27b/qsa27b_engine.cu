@@ -685,7 +685,7 @@ public:
     strata::prefill::Gemm gemm;
 
     // GDN states
-    std::vector<uint16_t*> S;
+    std::vector<float*> S;
     std::vector<float*> conv;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
 
@@ -740,11 +740,26 @@ public:
     float fore_fork_p2 = 0.15f;
     double prof_fore_mtp_ms = 0.0;
     int fore_forks = 0, fore_a_hits = 0, fore_b_hits = 0, fore_misses = 0, fore_b_bonus_toks = 0;
-    // Native MTP (blk.64) 1-layer quantized KV cache + dedicated split-K scratch buffers (allocated only when m->mtp.loaded)
+    // Indexer pinning (Phase 1B): sink + recent disjoint additive pinning, top-512 interior
+    bool idx_pin_enable = true;
+    int idx_pin_sink = kQsaPinSinkDefault;
+    int idx_pin_recent = kQsaPinRecentDefault;
+    int eff_pin_sink() const { return idx_pin_enable ? idx_pin_sink : 0; }
+    int eff_pin_recent() const { return idx_pin_enable ? idx_pin_recent : 0; }
+    int eff_max_sel_blocks() const {
+        return std::min(kQsaMaxSelBlocks, kQsaTopBlocks + eff_pin_sink() + eff_pin_recent());
+    }
+
+    // Native MTP (blk.64) 1-layer quantized KV cache + Sink+Window Ring (Phase 1C)
     uint8_t* kc_mtp = nullptr;
     uint8_t* vc_mtp = nullptr;
     int mtp_k_fmt = kMtpKvQ8_0;
     int mtp_v_fmt = kMtpKvQ8_0;
+    bool mtp_ring_enable = true;
+    int mtp_ring_sink = kMtpRingSinkDefault;
+    int mtp_ring_win = kMtpRingWinDefault;
+    int mtp_ring_cap() const { return mtp_ring_enable ? (mtp_ring_sink + mtp_ring_win) : 0; }
+    int mtp_kv_slots() const { return mtp_ring_enable ? (mtp_ring_sink + mtp_ring_win + kMtpSpecScratchSlots) : ctx; }
     float *mtp_pacc = nullptr, *mtp_pm = nullptr, *mtp_pl = nullptr;
     float* d_mtp_emb = nullptr;
     float* d_mtp_cat = nullptr;
@@ -831,7 +846,7 @@ public:
         v_alpha.resize((size_t) m->n_gdn);
         v_beta.resize((size_t) m->n_gdn);
         for (int i = 0; i < m->n_gdn; ++i) {
-            S[i] = (uint16_t*) dalloc((size_t) Sdim * HV * Sdim * 2);
+            S[i] = (float*) dalloc((size_t) Sdim * HV * Sdim * 4);
             conv[i] = (float*) dalloc((size_t) C * 3 * 4);
             v_qkv[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
             v_hc[i] = (float*) dalloc((size_t) kMaxVerify * C * 4);
@@ -904,8 +919,8 @@ public:
             }
         }
         for (int k = 0; k < 3; ++k) {
-            snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaTopBlocks * sizeof(int32_t));
-            ver_top_blocks[k] = (int32_t*) dalloc((size_t) kMaxVerify * kQsaTopBlocks * sizeof(int32_t));
+            snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaMaxSelBlocks * sizeof(int32_t));
+            ver_top_blocks[k] = (int32_t*) dalloc((size_t) kMaxVerify * kQsaMaxSelBlocks * sizeof(int32_t));
         }
         d_last_h = (float*) dalloc((size_t) N * 4);
         d_tok_emb = (float*) dalloc((size_t) N * 4);
@@ -927,10 +942,18 @@ public:
             }
             const size_t mtp_k_row_b = mtp_kv_row_bytes(mtp_k_fmt, HD);
             const size_t mtp_v_row_b = mtp_kv_row_bytes(mtp_v_fmt, HD);
-            kc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_k_row_b);
-            vc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_v_row_b);
-            CK(cudaMemset(kc_mtp, 0, (size_t) HKV * ctx * mtp_k_row_b));
-            CK(cudaMemset(vc_mtp, 0, (size_t) HKV * ctx * mtp_v_row_b));
+            const int mtp_slots = mtp_kv_slots();
+            kc_mtp = (uint8_t*) dalloc((size_t) HKV * mtp_slots * mtp_k_row_b);
+            vc_mtp = (uint8_t*) dalloc((size_t) HKV * mtp_slots * mtp_v_row_b);
+            CK(cudaMemset(kc_mtp, 0, (size_t) HKV * mtp_slots * mtp_k_row_b));
+            CK(cudaMemset(vc_mtp, 0, (size_t) HKV * mtp_slots * mtp_v_row_b));
+            const double mtp_mib = (double) HKV * mtp_slots * (mtp_k_row_b + mtp_v_row_b) / (1024.0 * 1024.0);
+            if (mtp_ring_enable) {
+                std::fprintf(stderr, "strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=%d, W=%d, slots=%d -> %.2f MiB KV)\n",
+                             mtp_ring_sink, mtp_ring_win, mtp_slots, mtp_mib);
+            } else {
+                std::fprintf(stderr, "strata-qsa27b: blk.64 MTP linear KV (slots=%d -> %.2f MiB KV)\n", mtp_slots, mtp_mib);
+            }
             mtp_pacc = (float*) dalloc((size_t) H * kMtpAttnSplits * HD * 4);
             mtp_pm = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
             mtp_pl = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
@@ -982,7 +1005,7 @@ public:
         idx_k_raw = (float*) dalloc((size_t) T * kQsaIdxDim * 4);
         idx_q = (float*) dalloc((size_t) T * kQsaIdxHeads * kQsaIdxDim * 4);
         idx_scores = (float*) dalloc((size_t) T * max_blks * 4);
-        top_blocks = (int32_t*) dalloc((size_t) T * kQsaTopBlocks * sizeof(int32_t));
+        top_blocks = (int32_t*) dalloc((size_t) T * kQsaMaxSelBlocks * sizeof(int32_t));
         n_sel = (int32_t*) dalloc((size_t) T * sizeof(int32_t));
 
         ff_g = (float*) dalloc((size_t) T * FF * 4);
@@ -1157,8 +1180,13 @@ public:
         reset_spec_stats();
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         for (int i = 0; i < m->n_gdn; ++i) {
-            CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 2, st));
+            CK(cudaMemsetAsync(S[i], 0, (size_t) Sdim * HV * Sdim * 4, st));
             CK(cudaMemsetAsync(conv[i], 0, (size_t) C * 3 * 4, st));
+        }
+        if (m->mtp.loaded) {
+            const int mtp_slots = mtp_kv_slots();
+            CK(cudaMemsetAsync(kc_mtp, 0, (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_k_fmt, m->head_dim), st));
+            CK(cudaMemsetAsync(vc_mtp, 0, (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_v_fmt, m->head_dim), st));
         }
     }
 
@@ -1385,11 +1413,12 @@ public:
                 k_qsa_v2_k_append_tree<<<T, kQsaIdxDim, 0, st>>>(
                     idx_k_raw, L.idx_k_pre_norm, idx_stage[qi], T, m->eps);
                 const int max_completed = (p0 + tree_max_depth) / kQsaBlock;
-                if (max_completed <= kQsaTopBlocks) {
+                const int eff_top_k = eff_max_sel_blocks();
+                if (max_completed <= eff_top_k) {
                     prof_end(p_ip);
                     const int p_it = prof_begin(PB_IDX_TOPK);
                     k_qsa_v2_trivial_topk_tree<<<T, kThreads, 0, st>>>(
-                        top_blocks, n_sel, d_pos, d_tree_desc, kQsaTopBlocks);
+                        top_blocks, n_sel, d_pos, d_tree_desc, eff_top_k, kQsaMaxSelBlocks);
                     prof_end(p_it);
                 } else {
                     f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
@@ -1405,7 +1434,8 @@ public:
                     prof_end(p_is);
                     const int p_it = prof_begin(PB_IDX_TOPK);
                     k_qsa_v2_select_topk_tree<<<T, 512, 0, st>>>(
-                        idx_scores, top_blocks, n_sel, d_pos, d_tree_desc, max_blks, kQsaTopBlocks);
+                        idx_scores, top_blocks, n_sel, d_pos, d_tree_desc, max_blks,
+                        kQsaTopBlocks, eff_pin_sink(), eff_pin_recent(), kQsaMaxSelBlocks);
                     prof_end(p_it);
                 }
             } else {
@@ -1427,10 +1457,12 @@ public:
                 }
 
                 const int max_completed = (p0 + T - 1) / kQsaBlock;
-                if (max_completed <= kQsaTopBlocks) {
+                const int eff_top_k = eff_max_sel_blocks();
+                if (max_completed <= eff_top_k) {
                     prof_end(p_ip);
                     const int p_it = prof_begin(PB_IDX_TOPK);
-                    k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, d_pos, kQsaTopBlocks);
+                    k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(
+                        top_blocks, n_sel, d_pos, eff_top_k, kQsaMaxSelBlocks);
                     prof_end(p_it);
                 } else {
                     f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
@@ -1451,7 +1483,8 @@ public:
                     prof_end(p_is);
                     const int p_it = prof_begin(PB_IDX_TOPK);
                     k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
-                        idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
+                        idx_scores, top_blocks, n_sel, d_pos, max_blks,
+                        kQsaTopBlocks, eff_pin_sink(), eff_pin_recent(), kQsaMaxSelBlocks);
                     prof_end(p_it);
                 }
             }
@@ -1462,13 +1495,13 @@ public:
                 const int p_sn = prof_begin(PB_IDX_TOPK);
                 const int k = qi - 12;
                 if (verify) {
-                    CK(cudaMemcpyAsync(ver_top_blocks[k], top_blocks, (size_t) T * kQsaTopBlocks * sizeof(int32_t),
+                    CK(cudaMemcpyAsync(ver_top_blocks[k], top_blocks, (size_t) T * kQsaMaxSelBlocks * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, st));
                     CK(cudaMemcpyAsync(d_ver_n_sel[k], n_sel, (size_t) T * sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, st));
                 } else if (capture_last_snap) {
-                    CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks + (size_t) (T - 1) * kQsaTopBlocks,
-                                       (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(snap_top_blocks[k], top_blocks + (size_t) (T - 1) * kQsaMaxSelBlocks,
+                                       (size_t) kQsaMaxSelBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
                     CK(cudaMemcpyAsync(d_ver_n_sel[k], n_sel + (T - 1), sizeof(int32_t),
                                        cudaMemcpyDeviceToDevice, st));
                 }
@@ -1498,7 +1531,7 @@ public:
                 prof_end(p_mp1);
                 // 2. Absorbed MLA Attention: Tensor-Core Dense Prefill or Split-K Sparse / Tree
                 const int p_ma = prof_begin(PB_MLA_ATTN);
-                if (!verify && T > gemm_t && max_completed_mla <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                if (!verify && T > gemm_t && max_completed_mla <= eff_max_sel_blocks() && (p0 + T) <= kMaxDenseL) {
                     const int L_cur = p0 + T;
                     const float sc = 1.0f / sqrtf((float) HD);
                     k_mla_tc_dequant_c<<<L_cur, R, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8, R);
@@ -1538,18 +1571,18 @@ public:
                 } else if (!verify && !scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
                     launch_qsa_mla_sparse_flash_wmma(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                        top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
+                        top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaMaxSelBlocks,
                         1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
                 } else if (!scalar_sparse && T <= kMaxVerify && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
                     if (is_tree) {
                         launch_qsa_mla_decode_splitk_wmma_tree(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaTopBlocks,
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaMaxSelBlocks,
                             1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
                     } else {
                         launch_qsa_mla_decode_splitk_wmma<false>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaMaxSelBlocks,
                             1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
                     }
                     k_qsa_mla_splitk_merge_lse<<<H * T, R, 0, st>>>(
@@ -1559,11 +1592,11 @@ public:
                         k_qsa_mla_sparse_attn_part_tree<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                             top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
-                            H, HKV, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                            H, HKV, T, ctx, kQsaMaxSelBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
                     } else {
                         k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaMaxSelBlocks,
                             1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
                     }
                     k_qsa_mla_sparse_attn_merge<<<H * T, R, 0, st>>>(
@@ -1590,7 +1623,7 @@ public:
             } else {
                 const int p_ma = prof_begin(PB_MLA_ATTN);
                 const int max_completed_qsa = (p0 + (is_tree ? tree_max_depth : (T - 1))) / kQsaBlock;
-                if (!verify && T > gemm_t && max_completed_qsa <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                if (!verify && T > gemm_t && max_completed_qsa <= eff_max_sel_blocks() && (p0 + T) <= kMaxDenseL) {
                     // Milestone 9: Volta HMMA.884 Tensor Core Dense Causal Prefill Attention
                     const int G = H / HKV;
                     const int L_cur = p0 + T;
@@ -1620,7 +1653,7 @@ public:
                 } else {
                     // Split-K Sparse QSA Attention (8x parallel on sm_70!)
                     k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
-                        q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaTopBlocks,
+                        q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaMaxSelBlocks,
                         1.0f / sqrtf((float) HD));
                     k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
                 }
@@ -1714,7 +1747,7 @@ public:
         const int32_t p0_val = (int32_t) pos;
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
 
-        const bool is_long_idx = ((pos + T - 1) / kQsaBlock > kQsaTopBlocks);
+        const bool is_long_idx = ((pos + T - 1) / kQsaBlock > eff_max_sel_blocks());
         const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits &&
                                (T <= kMaxVerify) && (T <= gemm_t) && (verify || T == 1);
         if (can_graph) {
@@ -1784,8 +1817,8 @@ public:
         const int row = n_kept - 1;
         CK(cudaMemcpyAsync(d_last_h, x + (size_t) row * m->n_embd, (size_t) m->n_embd * 4, cudaMemcpyDeviceToDevice, st));
         for (int k = 0; k < 3; ++k) {
-            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaTopBlocks,
-                               (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaMaxSelBlocks,
+                               (size_t) kQsaMaxSelBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
             snap_n_sel[k] = ver_n_sel[k][row];
         }
         pos += n_kept;
@@ -1811,23 +1844,40 @@ public:
         prep(h, N, T_mtp);
         apply(m->mtp.wk, kx, T_mtp);
         apply(m->mtp.wv, vx, T_mtp);
-        k_attn_prep_mtp_quant<<<dim3(HKV, T_mtp), kThreads, 0, st>>>(
-            nullptr, kx, vx, m->mtp.q_norm, m->mtp.k_norm, nullptr, nullptr,
-            kc_mtp, vc_mtp, H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
-            true, true, mtp_k_fmt, mtp_v_fmt);
+        const int step = (mtp_ring_enable && mtp_ring_win > 0) ? mtp_ring_win : T_mtp;
+        const int mtp_slots = mtp_kv_slots();
+        for (int off = 0; off < T_mtp; off += step) {
+            const int cur_n = std::min(step, T_mtp - off);
+            if (off > 0 || step < T_mtp) {
+                const int32_t cur_p0 = (int32_t) (p0 + off);
+                CK(cudaMemcpyAsync(d_pos, &cur_p0, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            }
+            k_attn_prep_mtp_quant<<<dim3(HKV, cur_n), kThreads, 0, st>>>(
+                nullptr, kx + (size_t) off * HKV * HD, vx + (size_t) off * HKV * HD,
+                m->mtp.q_norm, m->mtp.k_norm, nullptr, nullptr,
+                kc_mtp, vc_mtp, H, HKV, HD, m->n_rot, d_pos, mtp_slots, m->rope_base, m->eps,
+                true, true, mtp_k_fmt, mtp_v_fmt,
+                mtp_ring_enable ? mtp_ring_sink : 0, mtp_ring_enable ? mtp_ring_win : 0, -1);
+        }
     }
 
     size_t state_blob_bytes() const {
-        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 4;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
-        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail + (size_t) m->n_embd * 4;
+        size_t mtp_bytes = 0;
+        if (m->mtp.loaded && mtp_ring_enable) {
+            const size_t mtp_slots = (size_t) mtp_kv_slots();
+            mtp_bytes = (size_t) m->n_head_kv * mtp_slots *
+                        (mtp_kv_row_bytes(mtp_k_fmt, m->head_dim) + mtp_kv_row_bytes(mtp_v_fmt, m->head_dim));
+        }
+        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail + (size_t) m->n_embd * 4 + mtp_bytes;
     }
 
     void save_state_blob(uint8_t* dst, int cur_pos) {
         wait_async_gdn();
         wait_embd_dma();
-        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 4;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
         const int tail_off = ((cur_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
@@ -1841,13 +1891,21 @@ public:
             p += idx_tail;
         }
         CK(cudaMemcpyAsync(p, d_last_h, (size_t) m->n_embd * 4, cudaMemcpyDeviceToHost, st));
+        p += (size_t) m->n_embd * 4;
+        if (m->mtp.loaded && mtp_ring_enable) {
+            const size_t mtp_slots = (size_t) mtp_kv_slots();
+            const size_t mk_b = (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_k_fmt, m->head_dim);
+            const size_t mv_b = (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_v_fmt, m->head_dim);
+            CK(cudaMemcpyAsync(p, kc_mtp, mk_b, cudaMemcpyDeviceToHost, st)); p += mk_b;
+            CK(cudaMemcpyAsync(p, vc_mtp, mv_b, cudaMemcpyDeviceToHost, st)); p += mv_b;
+        }
         CK(cudaStreamSynchronize(st));
     }
 
     void restore_state_blob(const uint8_t* src, int new_pos) {
         wait_async_gdn();
         wait_embd_dma();
-        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
+        const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 4;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
         const int tail_off = ((new_pos / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1);
@@ -1861,6 +1919,14 @@ public:
             p += idx_tail;
         }
         CK(cudaMemcpyAsync(d_last_h, p, (size_t) m->n_embd * 4, cudaMemcpyHostToDevice, st));
+        p += (size_t) m->n_embd * 4;
+        if (m->mtp.loaded && mtp_ring_enable) {
+            const size_t mtp_slots = (size_t) mtp_kv_slots();
+            const size_t mk_b = (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_k_fmt, m->head_dim);
+            const size_t mv_b = (size_t) m->n_head_kv * mtp_slots * mtp_kv_row_bytes(mtp_v_fmt, m->head_dim);
+            CK(cudaMemcpyAsync(kc_mtp, p, mk_b, cudaMemcpyHostToDevice, st)); p += mk_b;
+            CK(cudaMemcpyAsync(vc_mtp, p, mv_b, cudaMemcpyHostToDevice, st)); p += mv_b;
+        }
         pos = new_pos;
         reset_spec_stats();
         CK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -2281,13 +2347,18 @@ public:
             apply(M.wq, qg, 1);
             apply(M.wk, kx, 1);
             apply(M.wv, vx, 1);
+            const int ring_cap = mtp_ring_cap();
+            const int mtp_slots = mtp_kv_slots();
+            const int force_slot = (mtp_ring_enable && s >= 2) ? (ring_cap + s - 2) : -1;
+            const int n_extra = (mtp_ring_enable && s >= 2) ? (s - 1) : 0;
             k_attn_prep_mtp_quant<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
                 qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
-                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
-                true, false, mtp_k_fmt, mtp_v_fmt);
+                H, HKV, HD, m->n_rot, d_pos, mtp_slots, m->rope_base, m->eps,
+                true, false, mtp_k_fmt, mtp_v_fmt,
+                mtp_ring_enable ? mtp_ring_sink : 0, mtp_ring_enable ? mtp_ring_win : 0, force_slot);
             launch_mtp_flash_decode_part(
                 q, kc_mtp, vc_mtp, mtp_pacc, mtp_pm, mtp_pl, d_pos,
-                H, HKV, HD, ctx, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
+                H, HKV, HD, mtp_slots, ring_cap, n_extra, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
             k_mtp_dense_attn_merge_f16<<<H, HD, 0, st>>>(
                 mtp_pacc, mtp_pm, mtp_pl, gate, att, kMtpAttnSplits);
             mm(M.wo, att, y, 1);
@@ -2415,7 +2486,7 @@ public:
         CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_tree_desc, &td, sizeof(TreeDesc), cudaMemcpyHostToDevice, st));
 
-        const bool is_long_idx = ((pos + td.max_depth) / kQsaBlock > kQsaTopBlocks);
+        const bool is_long_idx = ((pos + td.max_depth) / kQsaBlock > eff_max_sel_blocks());
         const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits &&
                                (T <= kMaxVerify) && (T <= gemm_t);
         if (can_graph) {
@@ -2485,8 +2556,8 @@ public:
         const int row = path.node[path.n_kept - 1];
         CK(cudaMemcpyAsync(d_last_h, x + (size_t) row * m->n_embd, (size_t) m->n_embd * 4, cudaMemcpyDeviceToDevice, st));
         for (int k = 0; k < 3; ++k) {
-            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaTopBlocks,
-                               (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaMaxSelBlocks,
+                               (size_t) kQsaMaxSelBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
             snap_n_sel[k] = ver_n_sel[k][row];
         }
         pos += path.n_kept;
@@ -2512,13 +2583,16 @@ public:
         apply(M.wq, qg, 1);
         apply(M.wk, kx, 1);
         apply(M.wv, vx, 1);
+        const int ring_cap = mtp_ring_cap();
+        const int mtp_slots = mtp_kv_slots();
         k_attn_prep_mtp_quant<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
             qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
-            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
-            true, false, mtp_k_fmt, mtp_v_fmt);
+            H, HKV, HD, m->n_rot, d_pos, mtp_slots, m->rope_base, m->eps,
+            true, false, mtp_k_fmt, mtp_v_fmt,
+            mtp_ring_enable ? mtp_ring_sink : 0, mtp_ring_enable ? mtp_ring_win : 0, -1);
         launch_mtp_flash_decode_part(
             q, kc_mtp, vc_mtp, mtp_pacc, mtp_pm, mtp_pl, d_pos,
-            H, HKV, HD, ctx, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
+            H, HKV, HD, mtp_slots, ring_cap, 0, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
         k_mtp_dense_attn_merge_f16<<<H, HD, 0, st>>>(
             mtp_pacc, mtp_pm, mtp_pl, gate, att, kMtpAttnSplits);
         mm(M.wo, att, y, 1);
@@ -3194,9 +3268,9 @@ public:
 
         const int32_t cand_a[5] = {9707, 320, 499, 1024, 2048};
         const int32_t cand_b[4] = {9707, 456, 789, 1357};
-        const int bases[2] = {64, 2046};
+        const int bases[4] = {64, 2046, 2190, 2192};
 
-        for (int b_idx = 0; b_idx < 2; ++b_idx) {
+        for (int b_idx = 0; b_idx < 4; ++b_idx) {
             const int base_pos = bases[b_idx];
             reset();
             std::vector<int32_t> p((size_t) base_pos);
@@ -3340,10 +3414,10 @@ public:
                 mtp_kv_only(&cur_tok, d_mtp_h_save, 1, pos0 - 1);
                 cur_tok = adv_next;
                 std::printf("PASS pos0=%d (mod4=%d long=%d): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(%d,%d)\n",
-                            pos0, pos0 % 4, ((pos0 + 4) / kQsaBlock > kQsaTopBlocks) ? 1 : 0, tree_m1, tree_m2);
+                            pos0, pos0 % 4, ((pos0 + 4) / kQsaBlock > eff_max_sel_blocks()) ? 1 : 0, tree_m1, tree_m2);
             }
         }
-        std::printf("FORE_SELF_TEST PASS (all 8 phases across pos 64..67 & 2046..2049)\n");
+        std::printf("FORE_SELF_TEST PASS (all 16 phases across pos 64..67, 2046..2049, 2190..2193, 2192..2195)\n");
         return true;
     }
 };
@@ -3436,6 +3510,12 @@ int run(int argc, char** argv) {
     bool fore_self_test = false;
     int mtp_k_fmt = kMtpKvQ8_0;
     int mtp_v_fmt = kMtpKvQ8_0;
+    bool idx_pin_enable = true;
+    int idx_pin_sink = kQsaPinSinkDefault;
+    int idx_pin_recent = kQsaPinRecentDefault;
+    bool mtp_ring_enable = true;
+    int mtp_ring_sink = kMtpRingSinkDefault;
+    int mtp_ring_win = kMtpRingWinDefault;
     int dfly2_qmode = 0; // 0=FP16, 8=Q8_0, 2=Q4_0, 12=Q4_K
     int draft_vocab = 0; // 0=full lm_head, >0=Q4_0 shortlist
     std::string draft_vocab_file;
@@ -3481,6 +3561,12 @@ int run(int argc, char** argv) {
         else if (a == "--mtp-kv-k8v4") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ4_0; }
         else if (a == "--mtp-kv-q4") { mtp_k_fmt = kMtpKvQ4_0; mtp_v_fmt = kMtpKvQ4_0; }
         else if (a == "--mtp-kv-fp16") { mtp_k_fmt = kMtpKvFp16; mtp_v_fmt = kMtpKvFp16; }
+        else if (a == "--no-idx-pin") { idx_pin_enable = false; }
+        else if (a == "--idx-pin-sink") { idx_pin_sink = std::max(0, std::stoi(need())); }
+        else if (a == "--idx-pin-recent") { idx_pin_recent = std::max(0, std::stoi(need())); }
+        else if (a == "--no-mtp-ring") { mtp_ring_enable = false; }
+        else if (a == "--mtp-ring-sink") { mtp_ring_sink = std::max(0, std::stoi(need())); }
+        else if (a == "--mtp-ring-win") { mtp_ring_win = std::stoi(need()); }
         else if (a == "--tokens") tokens_str = need();
         else if (a == "--tokens-file") tokens_file = need();
         else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
@@ -3546,6 +3632,21 @@ int run(int argc, char** argv) {
     }
     eng.mtp_k_fmt = mtp_k_fmt;
     eng.mtp_v_fmt = mtp_v_fmt;
+    if (kQsaTopBlocks + idx_pin_sink + idx_pin_recent > kQsaMaxSelBlocks) {
+        std::fprintf(stderr, "strata-qsa27b: --idx-pin-sink (%d) + --idx-pin-recent (%d) + 512 exceeds kQsaMaxSelBlocks (%d)\n",
+                     idx_pin_sink, idx_pin_recent, kQsaMaxSelBlocks);
+        return 1;
+    }
+    if (mtp_ring_enable && mtp_ring_win < 256) {
+        std::fprintf(stderr, "strata-qsa27b: --mtp-ring-win (%d) must be >= 256\n", mtp_ring_win);
+        return 1;
+    }
+    eng.idx_pin_enable = idx_pin_enable;
+    eng.idx_pin_sink = idx_pin_sink;
+    eng.idx_pin_recent = idx_pin_recent;
+    eng.mtp_ring_enable = mtp_ring_enable;
+    eng.mtp_ring_sink = mtp_ring_sink;
+    eng.mtp_ring_win = mtp_ring_win;
     if (use_fore && !model.is_mla) {
         std::fprintf(stderr, "strata-qsa27b: --fore requires a QSA-MLA model\n");
         return 1;
@@ -3644,6 +3745,41 @@ int run(int argc, char** argv) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             if (line.empty()) continue;
             if (line == "QUIT" || line == "EXIT") break;
+            if (line.rfind("LOGITS ", 0) == 0) {
+                std::istringstream iss_l(line.substr(7));
+                std::string out_path, tok_str;
+                iss_l >> out_path >> tok_str;
+                std::vector<int32_t> lprompt;
+                if (!tok_str.empty()) {
+                    std::stringstream sss(tok_str);
+                    std::string item;
+                    while (std::getline(sss, item, ',')) {
+                        if (!item.empty()) lprompt.push_back(std::atoi(item.c_str()));
+                    }
+                }
+                if (out_path.empty() || lprompt.empty() || (int) lprompt.size() >= ctx) {
+                    std::printf("ERR invalid LOGITS args\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                eng.reset();
+                live_tokens.clear();
+                snaps.clear();
+                const int32_t top1 = eng.prefill_and_sample(lprompt);
+                std::vector<float> hl((size_t) model.vocab_size);
+                CK(cudaMemcpy(hl.data(), eng.logits, hl.size() * 4, cudaMemcpyDeviceToHost));
+                FILE* fp = std::fopen(out_path.c_str(), "wb");
+                if (!fp) {
+                    std::printf("ERR cannot open %s\n", out_path.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::fwrite(hl.data(), 4, hl.size(), fp);
+                std::fclose(fp);
+                std::printf("LOGITS_OK %zu %d\n", lprompt.size(), top1);
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("GEN ", 0) != 0 && line != "GEN") {
                 std::printf("ERR unsupported command\n");
                 std::fflush(stdout);
