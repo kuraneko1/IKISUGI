@@ -1,11 +1,13 @@
 #pragma once
 // Drop-in Looped-Qwen3.8-27B (v3.1) gated_workspace adapter + CUDA kernels for strata-qsa27b.
 // Supports runtime-switchable latent depth T in 1..4, per-pass & remaining-pass conditioning,
-// GGUF GDN V-head permutation handling, and LoopCD-Hidden residual extrapolation.
+// GGUF GDN V-head permutation handling, pre-folded GDN alpha/beta effective weights,
+// coalesced FP16 multi-token LoRA / fused SwiGLU / fused Mixer kernels, and LoopCD-Hidden extrapolation.
 
 #include "dfly2_drafter.cuh"
 #include "qsa27b_kernels.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -17,71 +19,231 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::qsa27b {
 
-// ---------- Looped Adapter Kernels (FP32, CUDA-Graph Capture-Safe) ----------
+// ---------- Looped Adapter Kernels (CUDA-Graph Capture-Safe) ----------
 
-// z[t, k] = gate[k] * dot(A[k, :], x[t, :])  where A is [r, n_in], x is [T, n_in], r <= 64
-__global__ void k_lora_a_gate(
-    const float* __restrict__ A,
-    const float* __restrict__ x,
+// Multi-token deterministic FP16 LoRA-A + optional gate:
+//   z[t, k] = (gate ? gate[k] : 1.0f) * dot(A_f16[k, :], xin[t, :])
+// where A_f16 is [r, n_in] FP16, xin is [NT, n_in] FP32, z is [NT, z_stride] FP32.
+template <int NT>
+__global__ void k_lora_a_gate_f16_mt(
+    const __half* __restrict__ A,
+    const float* __restrict__ xin,
     const float* __restrict__ gate,
     float* __restrict__ z,
-    int n_in, int r) {
+    int n_in, int r, int z_stride) {
+    const int k = blockIdx.x;
+    if (k >= r) return;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int k = blockIdx.x * 8 + warp;
-    if (k >= r) return;
-    const int t = blockIdx.y;
-    const float* ar = A + (size_t) k * n_in;
-    const float* xr = x + (size_t) t * n_in;
-    float acc = 0.0f;
-    if ((n_in & 3) == 0 && ((((uintptr_t) ar | (uintptr_t) xr) & 15u) == 0)) {
-        const float4* a4 = (const float4*) ar;
-        const float4* x4 = (const float4*) xr;
-        const int n4 = n_in >> 2;
-        for (int i = lane; i < n4; i += 32) {
-            const float4 a = a4[i];
-            const float4 b = x4[i];
-            acc = fmaf(a.x, b.x, acc);
-            acc = fmaf(a.y, b.y, acc);
-            acc = fmaf(a.z, b.z, acc);
-            acc = fmaf(a.w, b.w, acc);
+    const __half* ar = A + (size_t) k * n_in;
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    if ((n_in & 7) == 0 && ((((uintptr_t) ar | (uintptr_t) xin) & 15u) == 0)) {
+        const uint4* a8 = (const uint4*) ar;
+        const int n8 = n_in >> 3;
+        for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+            const uint4 packed = a8[i];
+            const __half2* h2 = (const __half2*) &packed;
+            const float2 a0 = __half22float2(h2[0]);
+            const float2 a1 = __half22float2(h2[1]);
+            const float2 a2 = __half22float2(h2[2]);
+            const float2 a3 = __half22float2(h2[3]);
+            const int base4 = i << 1;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* x4 = (const float4*) (xin + (size_t) t * n_in);
+                const float4 xlo = x4[base4];
+                const float4 xhi = x4[base4 + 1];
+                acc[t] = fmaf(a0.x, xlo.x, acc[t]);
+                acc[t] = fmaf(a0.y, xlo.y, acc[t]);
+                acc[t] = fmaf(a1.x, xlo.z, acc[t]);
+                acc[t] = fmaf(a1.y, xlo.w, acc[t]);
+                acc[t] = fmaf(a2.x, xhi.x, acc[t]);
+                acc[t] = fmaf(a2.y, xhi.y, acc[t]);
+                acc[t] = fmaf(a3.x, xhi.z, acc[t]);
+                acc[t] = fmaf(a3.y, xhi.w, acc[t]);
+            }
         }
     } else {
-        for (int i = lane; i < n_in; i += 32) acc = fmaf(ar[i], xr[i], acc);
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+            const float av = __half2float(ar[i]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                acc[t] = fmaf(av, xin[(size_t) t * n_in + i], acc[t]);
+            }
+        }
     }
-    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
-    if (lane == 0) z[(size_t) t * r + k] = acc * gate[k];
+
+    __shared__ float smem[8][NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+        if (lane == 0) smem[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT) {
+        const int t = threadIdx.x;
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += smem[w][t];
+        if (gate != nullptr) s *= gate[k];
+        z[(size_t) t * z_stride + k] = s;
+    }
 }
 
-// Multiply z[T, r] columns by gate[r] after cublasSgemm for T > gemm_t
-__global__ void k_lora_scale_cols(float* __restrict__ z, const float* __restrict__ gate, int r, int T) {
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < (int64_t) T * r) {
-        z[idx] *= gate[idx % r];
+// Multi-token deterministic fused SwiGLU + FP16 LoRA-A + gate:
+//   z[t, k] = gate[k] * dot(A_f16[k, :], silu(ff_g[t, :]) * ff_u[t, :])
+template <int NT>
+__global__ void k_lora_a_swiglu_gate_f16_mt(
+    const __half* __restrict__ A,
+    const float* __restrict__ ff_g,
+    const float* __restrict__ ff_u,
+    const float* __restrict__ gate,
+    float* __restrict__ z,
+    int n_in, int r, int z_stride) {
+    const int k = blockIdx.x;
+    if (k >= r) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const __half* ar = A + (size_t) k * n_in;
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    if ((n_in & 7) == 0 && ((((uintptr_t) ar | (uintptr_t) ff_g | (uintptr_t) ff_u) & 15u) == 0)) {
+        const uint4* a8 = (const uint4*) ar;
+        const int n8 = n_in >> 3;
+        for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+            const uint4 packed = a8[i];
+            const __half2* h2 = (const __half2*) &packed;
+            const float2 a0 = __half22float2(h2[0]);
+            const float2 a1 = __half22float2(h2[1]);
+            const float2 a2 = __half22float2(h2[2]);
+            const float2 a3 = __half22float2(h2[3]);
+            const int base4 = i << 1;
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* g4 = (const float4*) (ff_g + (size_t) t * n_in);
+                const float4* u4 = (const float4*) (ff_u + (size_t) t * n_in);
+                const float4 glo = g4[base4];
+                const float4 ghi = g4[base4 + 1];
+                const float4 ulo = u4[base4];
+                const float4 uhi = u4[base4 + 1];
+                acc[t] = fmaf(a0.x, d_silu(glo.x) * ulo.x, acc[t]);
+                acc[t] = fmaf(a0.y, d_silu(glo.y) * ulo.y, acc[t]);
+                acc[t] = fmaf(a1.x, d_silu(glo.z) * ulo.z, acc[t]);
+                acc[t] = fmaf(a1.y, d_silu(glo.w) * ulo.w, acc[t]);
+                acc[t] = fmaf(a2.x, d_silu(ghi.x) * uhi.x, acc[t]);
+                acc[t] = fmaf(a2.y, d_silu(ghi.y) * uhi.y, acc[t]);
+                acc[t] = fmaf(a3.x, d_silu(ghi.z) * uhi.z, acc[t]);
+                acc[t] = fmaf(a3.y, d_silu(ghi.w) * uhi.w, acc[t]);
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+            const float av = __half2float(ar[i]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const size_t off = (size_t) t * n_in + i;
+                acc[t] = fmaf(av, d_silu(ff_g[off]) * ff_u[off], acc[t]);
+            }
+        }
+    }
+
+    __shared__ float smem[8][NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+        if (lane == 0) smem[warp][t] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NT) {
+        const int t = threadIdx.x;
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) s += smem[w][t];
+        z[(size_t) t * z_stride + k] = s * gate[k];
     }
 }
 
-// out[t, o] += dot(B[o, :], z[t, :])  where B is [n_out, r], z is [T, r]
-__global__ void k_lora_b_add(
-    const float* __restrict__ B,
+// Coalesced multi-token FP16 LoRA-B accumulation:
+//   out[t, o] += sum_{k=0..r-1} B_t[k, o] * z[t, k]
+// where B_t is [r, n_out] FP16 (row-major transposed [n_out, r]) and r <= 64.
+template <int NT>
+__global__ void k_lora_b_add_f16_mt(
+    const __half* __restrict__ B_t,
     const float* __restrict__ z,
     float* __restrict__ out,
-    int n_out, int r) {
-    __shared__ float sz[64];
-    const int t = blockIdx.y;
-    const float* zt = z + (size_t) t * r;
-    if (threadIdx.x < r) sz[threadIdx.x] = zt[threadIdx.x];
+    int n_out, int r, int z_stride) {
+    __shared__ float sz[NT][64];
+    for (int idx = threadIdx.x; idx < NT * r; idx += blockDim.x) {
+        const int t = idx / r;
+        const int k = idx - t * r;
+        sz[t][k] = z[(size_t) t * z_stride + k];
+    }
     __syncthreads();
+
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= n_out) return;
-    const float* br = B + (size_t) o * r;
-    float acc = 0.0f;
-    for (int k = 0; k < r; ++k) acc = fmaf(br[k], sz[k], acc);
-    out[(size_t) t * n_out + o] += acc;
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    for (int k = 0; k < r; ++k) {
+        const float bv = __half2float(B_t[(size_t) k * n_out + o]);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] = fmaf(bv, sz[t][k], acc[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        out[(size_t) t * n_out + o] += acc[t];
+    }
+}
+
+// Multiply z[T, r] columns by gate[r] and cast to FP16 for prefill cublasGemmEx (T > gemm_t)
+__global__ void k_lora_scale_cols_f16(
+    const float* __restrict__ z_f32,
+    const float* __restrict__ gate,
+    __half* __restrict__ z_f16,
+    int r, int T) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < (int64_t) T * r) {
+        z_f16[idx] = __float2half(z_f32[idx] * gate[idx % r]);
+    }
+}
+
+// Pre-fold GDN alpha/beta LoRA once at load time:
+//   dst[o, i] = base[o, i] + sum_{k=0..r-1} (B_t[k, o] * gate[k]) * A[k, i]
+__global__ void k_fold_lora_f16_to_f32(
+    const float* __restrict__ base,
+    const __half* __restrict__ A,
+    const __half* __restrict__ B_t,
+    const float* __restrict__ gate,
+    float* __restrict__ dst,
+    int n_in, int n_out, int r) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int o = blockIdx.y;
+    if (i >= n_in || o >= n_out) return;
+    float acc = base[(size_t) o * n_in + i];
+    for (int k = 0; k < r; ++k) {
+        const float bg = __half2float(B_t[(size_t) k * n_out + o]) * gate[k];
+        acc = fmaf(bg, __half2float(A[(size_t) k * n_in + i]), acc);
+    }
+    dst[(size_t) o * n_in + i] = acc;
 }
 
 // WorkspaceEntry preparation:
@@ -128,6 +290,91 @@ __global__ void k_workspace_entry_prep(
     const float match_scale = af_rms / ns_rms;
     for (int i = threadIdx.x; i < N; i += blockDim.x) {
         shat[i] *= match_scale;
+    }
+}
+
+// Fused coalesced FP16 multi-token WorkspaceEntry B-proj + combine:
+//   delta[t, c] = sum_{k=0..127} B_t[k, c] * z[t, k]
+//   out[t, c]   = anchor[t, c] + gs_eff[c] * (shat[t, c] - anchor[t, c]) + gm_eff[c] * delta[t, c]
+template <int NT>
+__global__ void k_workspace_entry_b_combine_f16_mt(
+    const __half* __restrict__ B_t,
+    const float* __restrict__ z,
+    const float* __restrict__ anchor,
+    const float* __restrict__ shat,
+    const float* __restrict__ gs_eff,
+    const float* __restrict__ gm_eff,
+    float* __restrict__ out,
+    int N) {
+    __shared__ float sz[NT][128];
+    for (int idx = threadIdx.x; idx < NT * 128; idx += blockDim.x) {
+        sz[idx >> 7][idx & 127] = z[idx];
+    }
+    __syncthreads();
+
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= N) return;
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 8
+    for (int k = 0; k < 128; ++k) {
+        const float bv = __half2float(B_t[(size_t) k * N + c]);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fmaf(bv, sz[t][k], acc[t]);
+    }
+
+    const float gs = gs_eff[c];
+    const float gm = gm_eff[c];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const size_t off = (size_t) t * N + c;
+        const float a = anchor[off];
+        out[off] = a + gs * (shat[off] - a) + gm * acc[t];
+    }
+}
+
+// Fused coalesced FP16 multi-token CrossPassMixer B-proj + residual y_add + combine:
+//   xv      = x[t, c] + (y_add ? y_add[t, c] : 0)
+//   x[t, c] = xv + dk_eff[c] * xv + g_eff[c] * delta[t, c]
+template <int NT>
+__global__ void k_cross_pass_b_combine_f16_mt(
+    const __half* __restrict__ B_t,
+    const float* __restrict__ z,
+    float* __restrict__ x,
+    const float* __restrict__ y_add,
+    const float* __restrict__ dk_eff,
+    const float* __restrict__ g_eff,
+    int N) {
+    __shared__ float sz[NT][128];
+    for (int idx = threadIdx.x; idx < NT * 128; idx += blockDim.x) {
+        sz[idx >> 7][idx & 127] = z[idx];
+    }
+    __syncthreads();
+
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= N) return;
+
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 8
+    for (int k = 0; k < 128; ++k) {
+        const float bv = __half2float(B_t[(size_t) k * N + c]);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fmaf(bv, sz[t][k], acc[t]);
+    }
+
+    const float dk = dk_eff[c];
+    const float gg = g_eff[c];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const size_t off = (size_t) t * N + c;
+        const float xv = x[off] + (y_add ? y_add[off] : 0.0f);
+        x[off] = xv + dk * xv + gg * acc[t];
     }
 }
 
@@ -197,9 +444,9 @@ struct LoopConfigJson {
 };
 
 struct LoopLoraMat {
-    const float* a = nullptr;     // [r, n_in] FP32
-    const float* b = nullptr;     // [n_out, r] FP32
-    const float* gate[4] = {};    // per extra pass p_slot (0..T-2), or [0] for static coda
+    const __half* a = nullptr;    // [r, n_in] FP16
+    const __half* b_t = nullptr;  // [r, n_out] FP16 transposed from [n_out, r]
+    const float* gate[4] = {};    // [r] FP32 per extra pass p_slot (0..T-2), or [0] for static coda
     int n_in = 0;
     int n_out = 0;
     int r = 0;
@@ -207,7 +454,9 @@ struct LoopLoraMat {
 };
 
 struct LoopLayerLoras {
-    LoopLoraMat gdn_qkv, gdn_a, gdn_b, gdn_out;
+    LoopLoraMat gdn_qkv, gdn_out;
+    const float* alpha_eff[4] = {}; // [HV, N] FP32 pre-folded W_alpha + LoRA per slot
+    const float* beta_eff[4] = {};  // [HV, N] FP32 pre-folded W_beta  + LoRA per slot
     LoopLoraMat attn_q, attn_k, attn_v, attn_o;
     LoopLoraMat mlp_up, mlp_down;
 };
@@ -215,16 +464,16 @@ struct LoopLayerLoras {
 struct LoopWorkspaceEntry {
     const float* norm_s = nullptr;  // [N]
     const float* norm_a = nullptr;  // [N]
-    const float* entry_a = nullptr; // [128, 2*N]
-    const float* entry_b = nullptr; // [N, 128]
+    const __half* entry_a = nullptr;   // [128, 2*N] FP16
+    const __half* entry_b_t = nullptr; // [128, N] FP16 transposed from [N, 128]
     const float* gs_eff[4] = {};    // [N] per extra pass p_slot
     const float* gm_eff[4] = {};    // [N] per extra pass p_slot
 };
 
 struct LoopCrossPassMixer {
     const float* norm = nullptr;    // [N]
-    const float* mix_a = nullptr;   // [128, N]
-    const float* mix_b = nullptr;   // [N, 128]
+    const __half* mix_a = nullptr;    // [128, N] FP16
+    const __half* mix_b_t = nullptr;  // [128, N] FP16 transposed from [N, 128]
     const float* g_eff[4] = {};     // [N] per extra pass p_slot
     const float* dk_eff[4] = {};    // [N] per extra pass p_slot
 };
@@ -279,18 +528,62 @@ struct LoopAdapter {
         return n_base_qsa + (pass - 1) * n_core_qsa + loc;
     }
 
-    float* upload_vec(const float* src, size_t n, std::string& err) {
+    float* alloc_vec(size_t n, std::string& err) {
         void* p = nullptr;
         if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) {
             err = "cudaMalloc failed in LoopAdapter (" + std::to_string(n * sizeof(float)) + " bytes)";
             return nullptr;
         }
         device_allocs.push_back(p);
+        return (float*) p;
+    }
+
+    float* upload_vec(const float* src, size_t n, std::string& err) {
+        float* p = alloc_vec(n, err);
+        if (!p) return nullptr;
         if (cudaMemcpy(p, src, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "cudaMemcpy failed in LoopAdapter";
             return nullptr;
         }
-        return (float*) p;
+        return p;
+    }
+
+    __half* upload_f16(const float* src, size_t n, std::string& err) {
+        std::vector<__half> h(n);
+        for (size_t i = 0; i < n; ++i) h[i] = __float2half(src[i]);
+        void* p = nullptr;
+        if (cudaMalloc(&p, n * sizeof(__half)) != cudaSuccess) {
+            err = "cudaMalloc f16 failed in LoopAdapter (" + std::to_string(n * sizeof(__half)) + " bytes)";
+            return nullptr;
+        }
+        device_allocs.push_back(p);
+        if (cudaMemcpy(p, h.data(), n * sizeof(__half), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cudaMemcpy f16 failed in LoopAdapter";
+            return nullptr;
+        }
+        return (__half*) p;
+    }
+
+    __half* upload_f16_transposed(const float* src, int rows, int cols, std::string& err) {
+        const size_t n = (size_t) rows * cols;
+        std::vector<__half> h(n);
+        for (int o = 0; o < rows; ++o) {
+            const float* sr = src + (size_t) o * cols;
+            for (int k = 0; k < cols; ++k) {
+                h[(size_t) k * rows + o] = __float2half(sr[k]);
+            }
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, n * sizeof(__half)) != cudaSuccess) {
+            err = "cudaMalloc f16_t failed in LoopAdapter (" + std::to_string(n * sizeof(__half)) + " bytes)";
+            return nullptr;
+        }
+        device_allocs.push_back(p);
+        if (cudaMemcpy(p, h.data(), n * sizeof(__half), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cudaMemcpy f16_t failed in LoopAdapter";
+            return nullptr;
+        }
+        return (__half*) p;
     }
 
     static bool parse_loop_config_json(const std::string& path, LoopConfigJson& cfg, std::string& err) {
@@ -361,7 +654,7 @@ struct LoopAdapter {
         return true;
     }
 
-    template <typename IsQsaFn>
+    template <typename IsQsaFn, typename GetGdnAbFn>
     bool load(
         const std::string& ckpt_path,
         const std::string& cfg_path_in,
@@ -371,6 +664,7 @@ struct LoopAdapter {
         int n_layers, int N, int FF, int H, int HKV, int HD, int HK, int HV, int Sdim, int C,
         int n_base_gdn_in, int n_base_qsa_in,
         IsQsaFn is_qsa_layer,
+        GetGdnAbFn get_gdn_ab,
         std::string& err) {
         if (T < 1 || T > kMaxPasses) {
             err = "invalid --loop-passes " + std::to_string(T) + " (must be 1.." + std::to_string(kMaxPasses) + ")";
@@ -483,8 +777,8 @@ struct LoopAdapter {
             if (T > 1) {
                 if (!(entry.norm_s = upload_vec(ns.data(), ns.size(), err)) ||
                     !(entry.norm_a = upload_vec(na.data(), na.size(), err)) ||
-                    !(entry.entry_a = upload_vec(ea.data(), ea.size(), err)) ||
-                    !(entry.entry_b = upload_vec(eb.data(), eb.size(), err))) return false;
+                    !(entry.entry_a = upload_f16(ea.data(), ea.size(), err)) ||
+                    !(entry.entry_b_t = upload_f16_transposed(eb.data(), N, 128, err))) return false;
                 std::vector<float> buf_s((size_t) N), buf_m((size_t) N);
                 for (int p = 1; p < T; ++p) {
                     const int p_slot = p - 1;
@@ -500,10 +794,12 @@ struct LoopAdapter {
             }
         }
 
-        // 2. Helper to parse & upload Core or Coda LoRA
-        auto load_lora = [&](const std::string& pfx, bool is_core, int n_in, int n_out,
-                             PermKind pk_a, PermKind pk_b, LoopLoraMat& dst) -> bool {
-            std::vector<float> a, b, pd, rd;
+        // Helper for parsing & folding LoRA
+        auto parse_lora_raw = [&](const std::string& pfx, bool is_core, int n_in, int n_out,
+                                  PermKind pk_a, PermKind pk_b,
+                                  std::vector<float>& a, std::vector<float>& b,
+                                  std::vector<float>& pd, std::vector<float>& rd,
+                                  int& r_out, int& ns_slots_out) -> bool {
             std::vector<int64_t> sh_a, sh_b, sh_pd, sh_rd;
             if (!extract_f32(tmap, fbuf, pfx + ".lora_a", used, a, &sh_a, err) ||
                 !extract_f32(tmap, fbuf, pfx + ".lora_b", used, b, &sh_b, err)) {
@@ -513,55 +809,135 @@ struct LoopAdapter {
                 err = "LoRA shape mismatch at " + pfx + " expected (" + std::to_string(n_out) + "," + std::to_string(n_in) + ")";
                 return false;
             }
-            const int r = (int) sh_a[0];
-            if (r > 64) {
-                err = "LoRA rank > 64 not supported at " + pfx + ": " + std::to_string(r);
+            r_out = (int) sh_a[0];
+            if (r_out > 64) {
+                err = "LoRA rank > 64 not supported at " + pfx + ": " + std::to_string(r_out);
                 return false;
             }
+            ns_slots_out = 0;
             if (is_core) {
                 if (!extract_f32(tmap, fbuf, pfx + ".pass_delta", used, pd, &sh_pd, err) ||
                     !extract_f32(tmap, fbuf, pfx + ".rem_delta", used, rd, &sh_rd, err)) {
                     return false;
                 }
+                ns_slots_out = (int) sh_pd[0];
+            }
+            if (T > 1) {
+                permute_lora_host(a, r_out, n_in, pk_a);
+                permute_lora_host(b, n_out, r_out, pk_b);
+            }
+            return true;
+        };
+
+        auto fill_gate = [&](bool is_core, int r, int ns_slots,
+                             const std::vector<float>& pd, const std::vector<float>& rd,
+                             int p_slot, std::vector<float>& gv) {
+            const float scale = (r > 0 && lora_alpha > 0.0f) ? (lora_alpha / (float) r) : (r > 0 ? 1.0f : 0.0f);
+            gv.resize((size_t) r);
+            if (is_core) {
+                const int p = p_slot + 1;
+                const int pi = std::max(0, std::min(p_slot, std::min(ns_slots - 1, max_slot)));
+                const int ri = std::max(0, std::min(T - 1 - p, std::min(ns_slots - 1, max_slot)));
+                for (int k = 0; k < r; ++k) {
+                    gv[(size_t) k] = (1.0f + pd[(size_t) pi * r + k] + rd[(size_t) ri * r + k]) * scale;
+                }
+            } else {
+                std::fill(gv.begin(), gv.end(), scale);
+            }
+        };
+
+        auto load_lora = [&](const std::string& pfx, bool is_core, int n_in, int n_out,
+                             PermKind pk_a, PermKind pk_b, LoopLoraMat& dst) -> bool {
+            std::vector<float> a, b, pd, rd;
+            int r = 0, ns_slots = 0;
+            if (!parse_lora_raw(pfx, is_core, n_in, n_out, pk_a, pk_b, a, b, pd, rd, r, ns_slots)) {
+                return false;
             }
             if (T <= 1) return true;
-
-            permute_lora_host(a, r, n_in, pk_a);
-            permute_lora_host(b, n_out, r, pk_b);
 
             dst.n_in = n_in;
             dst.n_out = n_out;
             dst.r = r;
             dst.active = true;
-            if (!(dst.a = upload_vec(a.data(), a.size(), err)) ||
-                !(dst.b = upload_vec(b.data(), b.size(), err))) return false;
+            if (!(dst.a = upload_f16(a.data(), a.size(), err)) ||
+                !(dst.b_t = upload_f16_transposed(b.data(), n_out, r, err))) return false;
 
-            const float scale = (r > 0 && lora_alpha > 0.0f) ? (lora_alpha / (float) r) : (r > 0 ? 1.0f : 0.0f);
-            if (is_core) {
-                const int ns_slots = (int) sh_pd[0];
-                std::vector<float> gv((size_t) r);
-                for (int p = 1; p < T; ++p) {
-                    const int p_slot = p - 1;
-                    const int pi = std::max(0, std::min(p_slot, std::min(ns_slots - 1, max_slot)));
-                    const int ri = std::max(0, std::min(T - 1 - p, std::min(ns_slots - 1, max_slot)));
-                    for (int k = 0; k < r; ++k) {
-                        gv[(size_t) k] = (1.0f + pd[(size_t) pi * r + k] + rd[(size_t) ri * r + k]) * scale;
-                    }
-                    if (!(dst.gate[p_slot] = upload_vec(gv.data(), r, err))) return false;
+            const int n_slots = is_core ? (T - 1) : 1;
+            std::vector<float> gv;
+            for (int p_slot = 0; p_slot < n_slots; ++p_slot) {
+                fill_gate(is_core, r, ns_slots, pd, rd, p_slot, gv);
+                if (!(dst.gate[p_slot] = upload_vec(gv.data(), r, err))) return false;
+            }
+            return true;
+        };
+
+        auto fold_gdn_lora = [&](const std::string& pfx, bool is_core, int n_in, int n_out,
+                                 const float* base_w, const float* eff_out[4]) -> bool {
+            std::vector<float> a, b, pd, rd;
+            int r = 0, ns_slots = 0;
+            if (!parse_lora_raw(pfx, is_core, n_in, n_out, PERM_NONE, PERM_ROWS_HV, a, b, pd, rd, r, ns_slots)) {
+                return false;
+            }
+            if (T <= 1) return true;
+            if (!base_w) {
+                err = "null base GDN weight for pre-folding " + pfx;
+                return false;
+            }
+
+            std::vector<__half> ha(a.size()), hbt(b.size());
+            for (size_t i = 0; i < a.size(); ++i) ha[i] = __float2half(a[i]);
+            for (int o = 0; o < n_out; ++o) {
+                const float* sr = b.data() + (size_t) o * r;
+                for (int k = 0; k < r; ++k) hbt[(size_t) k * n_out + o] = __float2half(sr[k]);
+            }
+
+            struct CudaTmp {
+                void* p = nullptr;
+                ~CudaTmp() { if (p) cudaFree(p); }
+            } d_a, d_bt, d_g;
+
+            if (cudaMalloc(&d_a.p, ha.size() * sizeof(__half)) != cudaSuccess ||
+                cudaMalloc(&d_bt.p, hbt.size() * sizeof(__half)) != cudaSuccess ||
+                cudaMalloc(&d_g.p, (size_t) r * sizeof(float)) != cudaSuccess) {
+                err = "cudaMalloc temp failed during GDN pre-fold";
+                return false;
+            }
+            if (cudaMemcpy(d_a.p, ha.data(), ha.size() * sizeof(__half), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_bt.p, hbt.data(), hbt.size() * sizeof(__half), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "cudaMemcpy temp failed during GDN pre-fold";
+                return false;
+            }
+
+            const int n_slots = is_core ? (T - 1) : 1;
+            std::vector<float> gv;
+            const dim3 grid((n_in + 255) / 256, n_out);
+            for (int p_slot = 0; p_slot < n_slots; ++p_slot) {
+                fill_gate(is_core, r, ns_slots, pd, rd, p_slot, gv);
+                if (cudaMemcpy(d_g.p, gv.data(), (size_t) r * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "cudaMemcpy gate failed during GDN pre-fold";
+                    return false;
                 }
-            } else {
-                std::vector<float> gv((size_t) r, scale);
-                if (!(dst.gate[0] = upload_vec(gv.data(), r, err))) return false;
+                float* dst = alloc_vec((size_t) n_out * n_in, err);
+                if (!dst) return false;
+                k_fold_lora_f16_to_f32<<<grid, 256>>>(
+                    base_w, (const __half*) d_a.p, (const __half*) d_bt.p, (const float*) d_g.p,
+                    dst, n_in, n_out, r);
+                eff_out[p_slot] = dst;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "cudaDeviceSynchronize failed during GDN pre-fold";
+                return false;
             }
             return true;
         };
 
         auto load_layer_loras = [&](int lid, const std::string& pfx, bool is_core, LoopLayerLoras& ll) -> bool {
             if (!is_qsa_layer(lid)) {
+                auto ab_pair = get_gdn_ab(lid);
                 if (!load_lora(pfx + ".linear_attn.in_proj_qkv", is_core, N, C, PERM_NONE, PERM_ROWS_GDN_QKV, ll.gdn_qkv) ||
-                    !load_lora(pfx + ".linear_attn.in_proj_a",   is_core, N, HV, PERM_NONE, PERM_ROWS_HV, ll.gdn_a) ||
-                    !load_lora(pfx + ".linear_attn.in_proj_b",   is_core, N, HV, PERM_NONE, PERM_ROWS_HV, ll.gdn_b) ||
-                    !load_lora(pfx + ".linear_attn.out_proj",    is_core, HV * Sdim, N, PERM_COLS_GDN_OUT, PERM_NONE, ll.gdn_out)) {
+                    !fold_gdn_lora(pfx + ".linear_attn.in_proj_a", is_core, N, HV, ab_pair.first, ll.alpha_eff) ||
+                    !fold_gdn_lora(pfx + ".linear_attn.in_proj_b", is_core, N, HV, ab_pair.second, ll.beta_eff) ||
+                    !load_lora(pfx + ".linear_attn.out_proj", is_core, HV * Sdim, N, PERM_COLS_GDN_OUT, PERM_NONE, ll.gdn_out)) {
                     return false;
                 }
             } else {
@@ -602,8 +978,8 @@ struct LoopAdapter {
             if (T > 1) {
                 LoopCrossPassMixer& mx = mixers[(size_t) i];
                 if (!(mx.norm = upload_vec(nw.data(), nw.size(), err)) ||
-                    !(mx.mix_a = upload_vec(ma.data(), ma.size(), err)) ||
-                    !(mx.mix_b = upload_vec(mb.data(), mb.size(), err))) return false;
+                    !(mx.mix_a = upload_f16(ma.data(), ma.size(), err)) ||
+                    !(mx.mix_b_t = upload_f16_transposed(mb.data(), N, 128, err))) return false;
                 const int ns_slots = (int) sh_gp[0];
                 std::vector<float> buf_g((size_t) N), buf_d((size_t) N);
                 for (int p = 1; p < T; ++p) {
@@ -673,7 +1049,7 @@ struct LoopAdapter {
         }
 
         loaded = true;
-        std::fprintf(stderr, "strata-qsa27b: Looped adapter loaded (%zu/%zu tensors, core=[%d,%d), coda_loras=%d, T=%d, cd_omega=%.3f ref=%s, gdn_slots=%d, qsa_slots=%d, alpha=%.1f)\n",
+        std::fprintf(stderr, "strata-qsa27b: Looped adapter loaded (%zu/%zu tensors, FP16+pre-fold GDN, core=[%d,%d), coda_loras=%d, T=%d, cd_omega=%.3f ref=%s, gdn_slots=%d, qsa_slots=%d, alpha=%.1f)\n",
                      used.size(), tmap.size(), core_start, core_end, coda_lora_layers, num_passes,
                      cd_omega, cd_ref_first ? "first" : "prev", n_gdn_slots, n_qsa_slots, lora_alpha);
         return true;

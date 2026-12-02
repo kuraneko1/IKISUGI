@@ -783,10 +783,11 @@ public:
     float *attn_s_f32 = nullptr, *attn_o_f32 = nullptr;
     float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
     int32_t *top_blocks = nullptr, *n_sel = nullptr;
-    float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
+    float *ff_g = nullptr, *ff_u = nullptr;
     float *loop_anchor = nullptr, *loop_m0 = nullptr, *loop_m_prev = nullptr, *loop_m_penult = nullptr;
     float *loop_cat = nullptr, *loop_shat = nullptr, *loop_tmp128 = nullptr, *loop_delta = nullptr;
     float *loop_lora_z = nullptr;
+    __half *loop_lora_z16 = nullptr;
     float *logits = nullptr;
     int32_t* d_pick = nullptr;
     float* d_prob = nullptr;
@@ -1010,7 +1011,6 @@ public:
 
         ff_g = (float*) dalloc((size_t) T * FF * 4);
         ff_u = (float*) dalloc((size_t) T * FF * 4);
-        ff_h = (float*) dalloc((size_t) T * FF * 4);
         if (m->loop.loaded && m->loop.num_passes > 1) {
             loop_anchor   = (float*) dalloc((size_t) T * N * 4);
             loop_m0       = (float*) dalloc((size_t) T * N * 4);
@@ -1021,6 +1021,7 @@ public:
             loop_tmp128   = (float*) dalloc((size_t) T * 128 * 4);
             loop_delta    = (float*) dalloc((size_t) T * N * 4);
             loop_lora_z   = (float*) dalloc((size_t) T * 64 * 4);
+            loop_lora_z16 = (__half*) dalloc((size_t) T * 128 * sizeof(__half));
         }
 
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
@@ -1149,7 +1150,7 @@ public:
 
     double loop_ver_scale() const {
         return (m && m->loop.loaded && m->loop.num_passes > 1)
-            ? (1.0 + 0.36 * (double) (m->loop.num_passes - 1))
+            ? (1.0 + 0.30 * (double) (m->loop.num_passes - 1))
             : 1.0;
     }
 
@@ -1292,46 +1293,155 @@ public:
         }
     }
 
-    void apply_lora(const LoopLoraMat& w, int p_slot, const float* xin, float* out, int T) {
+    template <int NT>
+    void launch_lora_chunk(const LoopLoraMat& w, const float* gate, const float* xin, float* out) {
+        k_lora_a_gate_f16_mt<NT><<<w.r, kThreads, 0, st>>>(w.a, xin, gate, loop_lora_z, w.n_in, w.r, w.r);
+        k_lora_b_add_f16_mt<NT><<<(w.n_out + 127) / 128, 128, 0, st>>>(w.b_t, loop_lora_z, out, w.n_out, w.r, w.r);
+    }
+
+    template <int NT>
+    void launch_lora_swiglu_chunk(const LoopLoraMat& w, const float* gate, const float* fg, const float* fu, float* out) {
+        k_lora_a_swiglu_gate_f16_mt<NT><<<w.r, kThreads, 0, st>>>(w.a, fg, fu, gate, loop_lora_z, w.n_in, w.r, w.r);
+        k_lora_b_add_f16_mt<NT><<<(w.n_out + 127) / 128, 128, 0, st>>>(w.b_t, loop_lora_z, out, w.n_out, w.r, w.r);
+    }
+
+    void apply_lora(const LoopLoraMat& w, int p_slot, const float* xin, const __half* xin_f16, float* out, int T) {
         if (!w.active) return;
         const float* gate = w.gate[p_slot];
         if (T <= gemm_t) {
-            k_lora_a_gate<<<dim3((w.r + 7) / 8, T), kThreads, 0, st>>>(w.a, xin, gate, loop_lora_z, w.n_in, w.r);
-            k_lora_b_add<<<dim3(grid1(w.n_out), T), kThreads, 0, st>>>(w.b, loop_lora_z, out, w.n_out, w.r);
+            for (int t0 = 0; t0 < T; t0 += 4) {
+                const int nt = std::min(4, T - t0);
+                const float* xr = xin + (size_t) t0 * w.n_in;
+                float* orow = out + (size_t) t0 * w.n_out;
+                if      (nt == 1) launch_lora_chunk<1>(w, gate, xr, orow);
+                else if (nt == 2) launch_lora_chunk<2>(w, gate, xr, orow);
+                else if (nt == 3) launch_lora_chunk<3>(w, gate, xr, orow);
+                else              launch_lora_chunk<4>(w, gate, xr, orow);
+            }
         } else {
             const float one = 1.0f, zero = 0.0f;
-            if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.r, T, w.n_in, &one, w.a, w.n_in, xin, w.n_in, &zero, loop_lora_z, w.r) !=
+            if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.r, T, w.n_in, &one,
+                             w.a, CUDA_R_16F, w.n_in, xin_f16, CUDA_R_16F, w.n_in, &zero,
+                             loop_lora_z, CUDA_R_32F, w.r, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
                 CUBLAS_STATUS_SUCCESS) {
-                std::fprintf(stderr, "strata-qsa27b: cublasSgemm lora_a failed\n");
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx lora_a failed\n");
                 std::exit(1);
             }
-            k_lora_scale_cols<<<grid1((int64_t) T * w.r), kThreads, 0, st>>>(loop_lora_z, gate, w.r, T);
-            if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, w.n_out, T, w.r, &one, w.b, w.r, loop_lora_z, w.r, &one, out, w.n_out) !=
+            k_lora_scale_cols_f16<<<grid1((int64_t) T * w.r), kThreads, 0, st>>>(loop_lora_z, gate, loop_lora_z16, w.r, T);
+            if (cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, w.n_out, T, w.r, &one,
+                             w.b_t, CUDA_R_16F, w.n_out, loop_lora_z16, CUDA_R_16F, w.r, &one,
+                             out, CUDA_R_32F, w.n_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
                 CUBLAS_STATUS_SUCCESS) {
-                std::fprintf(stderr, "strata-qsa27b: cublasSgemm lora_b failed\n");
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx lora_b failed\n");
                 std::exit(1);
             }
         }
     }
 
-    void run_workspace_entry(int p_slot, int T) {
-        const int N = m->n_embd;
-        k_workspace_entry_prep<<<T, kThreads, 0, st>>>(
-            loop_anchor, loop_m_prev, m->loop.entry.norm_s, m->loop.entry.norm_a, loop_cat, loop_shat, N);
-        f32mm(m->loop.entry.entry_a, loop_cat, loop_tmp128, 2 * N, 128, T);
-        f32mm(m->loop.entry.entry_b, loop_tmp128, loop_delta, 128, N, T);
-        k_workspace_entry_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
-            loop_anchor, loop_shat, loop_delta, m->loop.entry.gs_eff[p_slot], m->loop.entry.gm_eff[p_slot], x, N, T);
+    void apply_lora_swiglu(const LoopLoraMat& w, int p_slot, const float* fg, const float* fu, float* out, int T) {
+        if (!w.active) return;
+        const float* gate = w.gate[p_slot];
+        for (int t0 = 0; t0 < T; t0 += 4) {
+            const int nt = std::min(4, T - t0);
+            const float* gr = fg + (size_t) t0 * w.n_in;
+            const float* ur = fu + (size_t) t0 * w.n_in;
+            float* orow = out + (size_t) t0 * w.n_out;
+            if      (nt == 1) launch_lora_swiglu_chunk<1>(w, gate, gr, ur, orow);
+            else if (nt == 2) launch_lora_swiglu_chunk<2>(w, gate, gr, ur, orow);
+            else if (nt == 3) launch_lora_swiglu_chunk<3>(w, gate, gr, ur, orow);
+            else              launch_lora_swiglu_chunk<4>(w, gate, gr, ur, orow);
+        }
     }
 
-    void run_cross_pass_mixer(int p_slot, int step_idx, int T) {
+    template <int NT>
+    void launch_workspace_entry_chunk(int p_slot, int t0, int N) {
+        const LoopWorkspaceEntry& we = m->loop.entry;
+        k_lora_a_gate_f16_mt<NT><<<128, kThreads, 0, st>>>(
+            we.entry_a, loop_cat + (size_t) t0 * (2 * N), nullptr, loop_tmp128, 2 * N, 128, 128);
+        k_workspace_entry_b_combine_f16_mt<NT><<<(N + 127) / 128, 128, 0, st>>>(
+            we.entry_b_t, loop_tmp128, loop_anchor + (size_t) t0 * N, loop_shat + (size_t) t0 * N,
+            we.gs_eff[p_slot], we.gm_eff[p_slot], x + (size_t) t0 * N, N);
+    }
+
+    void run_workspace_entry(int p_slot, int T) {
+        const int N = m->n_embd;
+        const LoopWorkspaceEntry& we = m->loop.entry;
+        k_workspace_entry_prep<<<T, kThreads, 0, st>>>(
+            loop_anchor, loop_m_prev, we.norm_s, we.norm_a, loop_cat, loop_shat, N);
+        if (T <= gemm_t) {
+            for (int t0 = 0; t0 < T; t0 += 4) {
+                const int nt = std::min(4, T - t0);
+                if      (nt == 1) launch_workspace_entry_chunk<1>(p_slot, t0, N);
+                else if (nt == 2) launch_workspace_entry_chunk<2>(p_slot, t0, N);
+                else if (nt == 3) launch_workspace_entry_chunk<3>(p_slot, t0, N);
+                else              launch_workspace_entry_chunk<4>(p_slot, t0, N);
+            }
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            k_f32_to_f16_flat<<<grid1((int64_t) T * 2 * N), kThreads, 0, st>>>(loop_cat, x16, (int64_t) T * 2 * N);
+            if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 128, T, 2 * N, &one,
+                             we.entry_a, CUDA_R_16F, 2 * N, x16, CUDA_R_16F, 2 * N, &zero,
+                             loop_tmp128, CUDA_R_32F, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx entry_a failed\n");
+                std::exit(1);
+            }
+            k_f32_to_f16_flat<<<grid1((int64_t) T * 128), kThreads, 0, st>>>(loop_tmp128, loop_lora_z16, (int64_t) T * 128);
+            if (cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, N, T, 128, &one,
+                             we.entry_b_t, CUDA_R_16F, N, loop_lora_z16, CUDA_R_16F, 128, &zero,
+                             loop_delta, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx entry_b failed\n");
+                std::exit(1);
+            }
+            k_workspace_entry_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
+                loop_anchor, loop_shat, loop_delta, we.gs_eff[p_slot], we.gm_eff[p_slot], x, N, T);
+        }
+    }
+
+    template <int NT>
+    void launch_cross_pass_mixer_chunk(const LoopCrossPassMixer& mx, int p_slot, int t0, int N, const float* y_add) {
+        k_lora_a_gate_f16_mt<NT><<<128, kThreads, 0, st>>>(
+            mx.mix_a, loop_shat + (size_t) t0 * N, nullptr, loop_tmp128, N, 128, 128);
+        k_cross_pass_b_combine_f16_mt<NT><<<(N + 127) / 128, 128, 0, st>>>(
+            mx.mix_b_t, loop_tmp128, x + (size_t) t0 * N, y_add ? (y_add + (size_t) t0 * N) : nullptr,
+            mx.dk_eff[p_slot], mx.g_eff[p_slot], N);
+    }
+
+    void run_cross_pass_mixer(int p_slot, int step_idx, int T, const float* y_add) {
         const int N = m->n_embd;
         const LoopCrossPassMixer& mx = m->loop.mixers[(size_t) step_idx];
         k_rms<<<T, kThreads, 0, st>>>(loop_m_prev, mx.norm, loop_shat, N, 1e-5f);
-        f32mm(mx.mix_a, loop_shat, loop_tmp128, N, 128, T);
-        f32mm(mx.mix_b, loop_tmp128, loop_delta, 128, N, T);
-        k_cross_pass_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
-            x, loop_delta, mx.dk_eff[p_slot], mx.g_eff[p_slot], N, T);
+        if (T <= gemm_t) {
+            for (int t0 = 0; t0 < T; t0 += 4) {
+                const int nt = std::min(4, T - t0);
+                if      (nt == 1) launch_cross_pass_mixer_chunk<1>(mx, p_slot, t0, N, y_add);
+                else if (nt == 2) launch_cross_pass_mixer_chunk<2>(mx, p_slot, t0, N, y_add);
+                else if (nt == 3) launch_cross_pass_mixer_chunk<3>(mx, p_slot, t0, N, y_add);
+                else              launch_cross_pass_mixer_chunk<4>(mx, p_slot, t0, N, y_add);
+            }
+        } else {
+            if (y_add) k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y_add, (int64_t) T * N);
+            const float one = 1.0f, zero = 0.0f;
+            k_f32_to_f16_flat<<<grid1((int64_t) T * N), kThreads, 0, st>>>(loop_shat, x16, (int64_t) T * N);
+            if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 128, T, N, &one,
+                             mx.mix_a, CUDA_R_16F, N, x16, CUDA_R_16F, N, &zero,
+                             loop_tmp128, CUDA_R_32F, 128, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx mix_a failed\n");
+                std::exit(1);
+            }
+            k_f32_to_f16_flat<<<grid1((int64_t) T * 128), kThreads, 0, st>>>(loop_tmp128, loop_lora_z16, (int64_t) T * 128);
+            if (cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, N, T, 128, &one,
+                             mx.mix_b_t, CUDA_R_16F, N, loop_lora_z16, CUDA_R_16F, 128, &zero,
+                             loop_delta, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) !=
+                CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "strata-qsa27b: cublasGemmEx mix_b failed\n");
+                std::exit(1);
+            }
+            k_cross_pass_combine<<<grid1((int64_t) T * N), kThreads, 0, st>>>(
+                x, loop_delta, mx.dk_eff[p_slot], mx.g_eff[p_slot], N, T);
+        }
     }
 
     void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap, bool fuse_prev_y,
@@ -1369,15 +1479,15 @@ public:
 
             const int p_gp1 = prof_begin(PB_GDN_PROJ);
             apply(L.qkv, qkv_b, T);
-            if (lora) apply_lora(lora->gdn_qkv, p_slot, h, qkv_b, T);
+            if (lora) apply_lora(lora->gdn_qkv, p_slot, h, x16, qkv_b, T);
             apply(L.zg, z, T);
-            if (T <= gemm_t && !lora) {
-                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
+            const float* w_al = (lora && lora->alpha_eff[p_slot]) ? lora->alpha_eff[p_slot] : L.alpha;
+            const float* w_be = (lora && lora->beta_eff[p_slot])  ? lora->beta_eff[p_slot]  : L.beta;
+            if (T <= gemm_t) {
+                k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(w_al, w_be, h, L.dt, L.ssm_a, al_b, be_b, N, HV);
             } else {
-                f32mm(L.alpha, h, al_b, N, HV, T);
-                if (lora) apply_lora(lora->gdn_a, p_slot, h, al_b, T);
-                f32mm(L.beta, h, be_b, N, HV, T);
-                if (lora) apply_lora(lora->gdn_b, p_slot, h, be_b, T);
+                f32mm(w_al, h, al_b, N, HV, T);
+                f32mm(w_be, h, be_b, N, HV, T);
                 k_gdn_gb<<<grid1((int64_t) HV * T), kThreads, 0, st>>>(al_b, L.dt, L.ssm_a, be_b, HV, T);
             }
             prof_end(p_gp1);
@@ -1420,19 +1530,19 @@ public:
 
             const int p_gp2 = prof_begin(PB_GDN_PROJ);
             mm(L.ssm_out, gdn_y, y, T);
-            if (lora) apply_lora(lora->gdn_out, p_slot, gdn_y, y, T);
+            if (lora) apply_lora(lora->gdn_out, p_slot, gdn_y, x16, y, T);
             prof_end(p_gp2);
         } else {
             const int qi = (qi_override >= 0) ? qi_override : L.qsa_idx;
             const int p_qp1 = prof_begin(PB_QSA_PROJ);
             apply(L.wq, qg, T);
-            if (lora) apply_lora(lora->attn_q, p_slot, h, qg, T);
+            if (lora) apply_lora(lora->attn_q, p_slot, h, x16, qg, T);
             if (!m->is_mla) {
                 apply(L.wk, kx, T);
                 apply(L.wv, vx, T);
                 if (lora) {
-                    apply_lora(lora->attn_k, p_slot, h, kx, T);
-                    apply_lora(lora->attn_v, p_slot, h, vx, T);
+                    apply_lora(lora->attn_k, p_slot, h, x16, kx, T);
+                    apply_lora(lora->attn_v, p_slot, h, x16, vx, T);
                 }
                 k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
                     qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
@@ -1734,7 +1844,7 @@ public:
 
             const int p_qp2 = prof_begin(PB_QSA_PROJ);
             mm(L.wo, att, y, T);
-            if (lora) apply_lora(lora->attn_o, p_slot, att, y, T);
+            if (lora) apply_lora(lora->attn_o, p_slot, att, x16, y, T);
             prof_end(p_qp2);
         }
 
@@ -1744,7 +1854,7 @@ public:
         prep(h, N, T);
         apply(L.ffn_gate, ff_g, T);
         apply(L.ffn_up, ff_u, T);
-        if (lora) apply_lora(lora->mlp_up, p_slot, h, ff_u, T);
+        if (lora) apply_lora(lora->mlp_up, p_slot, h, x16, ff_u, T);
         if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(L.ffn_down.type, FF)) {
             k_swiglu_f16<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, x16, (int64_t) T * FF);
             launch_hmma_verify_gemm(L.ffn_down.type, L.ffn_down.d, x16, y, FF, N, T, st);
@@ -1762,8 +1872,8 @@ public:
             apply(L.ffn_down, y, T);
         }
         if (lora) {
-            k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(ff_g, ff_u, ff_h, (int64_t) T * FF);
-            apply_lora(lora->mlp_down, p_slot, ff_h, y, T);
+            if (T <= gemm_t) apply_lora_swiglu(lora->mlp_down, p_slot, ff_g, ff_u, y, T);
+            else             apply_lora(lora->mlp_down, p_slot, nullptr, x16, y, T);
         }
         prof_end(p_ffn);
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
@@ -1815,8 +1925,7 @@ public:
                 CK(cudaMemcpyAsync(loop_m_penult, loop_m_prev, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                 run_workspace_entry(p_slot, T);
                 for (int i = 0; i < clen; ++i) {
-                    if (i > 0) k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
-                    run_cross_pass_mixer(p_slot, i, T);
+                    run_cross_pass_mixer(p_slot, i, T, (i > 0) ? y : nullptr);
                     const Layer& ly = m->layers[(size_t) (cs + i)];
                     const int gi_s = ly.is_qsa ? -1 : m->loop.core_gdn_slot(cs + i, pass);
                     const int qi_s = ly.is_qsa ? m->loop.core_qsa_slot(cs + i, pass) : -1;
@@ -3717,6 +3826,10 @@ int run(int argc, char** argv) {
                 model.ssm_k_heads, model.ssm_v_heads, model.ssm_state_size, model.ssm_conv_channels,
                 model.n_gdn, model.n_qsa,
                 [&](int lid) { return model.layers[(size_t) lid].is_qsa; },
+                [&](int lid) -> std::pair<const float*, const float*> {
+                    const Layer& ly = model.layers[(size_t) lid];
+                    return {ly.alpha, ly.beta};
+                },
                 err)) {
             std::fprintf(stderr, "strata-qsa27b: loop adapter load failed: %s\n", err.c_str());
             return 1;
