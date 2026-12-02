@@ -720,13 +720,17 @@ public:
     cudaGraphExec_t graph_ver_long[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
-    // Native MTP (blk.64) 1-layer FP16 KV cache + scratch buffers (allocated only when m->mtp.loaded)
-    __half* kc_mtp = nullptr;
-    __half* vc_mtp = nullptr;
+    // Native MTP (blk.64) 1-layer quantized KV cache + dedicated split-K scratch buffers (allocated only when m->mtp.loaded)
+    uint8_t* kc_mtp = nullptr;
+    uint8_t* vc_mtp = nullptr;
+    int mtp_k_fmt = kMtpKvQ8_0;
+    int mtp_v_fmt = kMtpKvQ8_0;
+    float *mtp_pacc = nullptr, *mtp_pm = nullptr, *mtp_pl = nullptr;
     float* d_mtp_emb = nullptr;
     float* d_mtp_cat = nullptr;
     float* d_mtp_x = nullptr;
     float* d_mtp_h_save = nullptr;
+    int64_t gemm_scratch_elems = 0;
 
     // Scratch buffers
     float *x = nullptr, *h = nullptr, *y = nullptr;
@@ -789,7 +793,8 @@ public:
         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) return false;
         cublasSetStream(blas, st);
         std::string gerr;
-        const int64_t gemm_elems = std::max<int64_t>((int64_t) m->vocab_size * m->n_embd, (int64_t) m->n_ff * m->n_embd);
+        const int64_t gemm_elems = (int64_t) m->n_ff * m->n_embd;
+        gemm_scratch_elems = gemm_elems;
         if (!gemm.init(st, gemm_elems, gerr)) {
             std::fprintf(stderr, "strata-qsa27b: gemm.init failed: %s\n", gerr.c_str());
             return false;
@@ -885,8 +890,18 @@ public:
         d_last_h = (float*) dalloc((size_t) N * 4);
         d_tok_emb = (float*) dalloc((size_t) N * 4);
         if (m->mtp.loaded) {
-            kc_mtp = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-            vc_mtp = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
+            if (H != HKV * 6 || HD != 256) {
+                std::fprintf(stderr, "strata-qsa27b: MTP Flash-Decode requires G=6 and HD=256 (got H=%d HKV=%d HD=%d)\n",
+                             H, HKV, HD);
+                return false;
+            }
+            const size_t mtp_k_row_b = mtp_kv_row_bytes(mtp_k_fmt, HD);
+            const size_t mtp_v_row_b = mtp_kv_row_bytes(mtp_v_fmt, HD);
+            kc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_k_row_b);
+            vc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_v_row_b);
+            mtp_pacc = (float*) dalloc((size_t) H * kMtpAttnSplits * HD * 4);
+            mtp_pm = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
+            mtp_pl = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
             d_mtp_emb = (float*) dalloc((size_t) T * N * 4);
             d_mtp_cat = (float*) dalloc((size_t) T * 2 * N * 4);
             d_mtp_x = (float*) dalloc((size_t) T * N * 4);
@@ -921,8 +936,6 @@ public:
 
         if (!m->is_mla) {
             pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
-        } else if (m->mtp.loaded) {
-            pacc = (float*) dalloc((size_t) H * kQsaAttnSplits * HD * 4);
         }
         const int pm_t = (m->is_mla && !scalar_sparse_env && all_wmma_ranks) ? kMaxVerify : T;
         const int pm_splits = m->is_mla ? mla_splits_alloc : kQsaAttnSplits;
@@ -1131,6 +1144,12 @@ public:
 
     void apply(const Mat& w, float* out, int T) {
         if (T > gemm_t) {
+            const int64_t weight_elems = (int64_t) w.n_out * w.n_in;
+            if (weight_elems > gemm_scratch_elems) {
+                std::fprintf(stderr, "strata-qsa27b: gemm.native scratch overflow (%dx%d = %lld > %lld); use mm_head\n",
+                             w.n_out, w.n_in, (long long) weight_elems, (long long) gemm_scratch_elems);
+                std::abort();
+            }
             gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         } else if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(w.type, w.n_in)) {
             launch_hmma_verify_gemm(w.type, w.d, x16, out, w.n_in, w.n_out, T, st);
@@ -1144,6 +1163,32 @@ public:
     void mm(const Mat& w, const float* xin, float* out, int T) {
         prep(xin, w.n_in, T);
         apply(w, out, T);
+    }
+
+    // Dedicated decode/verify head GEMM/GEMV that never dispatches to gemm.native even if --gemm-t < T_ver.
+    void mm_head(const Mat& w, const float* xin, float* out, int T) {
+        if (T < 1 || T > kMaxVerify) {
+            std::fprintf(stderr, "strata-qsa27b: mm_head called with invalid T=%d (max %d)\n", T, kMaxVerify);
+            std::abort();
+        }
+        q8_il_cols = 0;
+        if (use_hmma_verify && T >= 2 && T <= kMaxVerify && hmma_verify_supported(w.type, w.n_in)) {
+            k_to_f16<<<grid1((int64_t) w.n_in * T), kThreads, 0, st>>>(xin, x16, (int64_t) w.n_in * T);
+            launch_hmma_verify_gemm(w.type, w.d, x16, out, w.n_in, w.n_out, T, st);
+            return;
+        }
+        const bool il_ok = (T >= 2 && T <= kMaxMmvqT && K::native_mmvq_il_supported(w.type, T, w.n_out));
+        if (il_ok && T <= 4) {
+            K::native_quantize_q8_1_il(xin, q8, q8_il, w.n_in, T, st);
+            K::native_mmvq_il(w.type, w.d, q8, q8_il, out, w.n_in, w.n_out, T, st);
+        } else if (il_ok) {
+            K::native_quantize_q8_1(xin, q8, w.n_in * T, 1, st);
+            K::native_q8_1_interleave(q8, q8_il, w.n_in, T, st);
+            K::native_mmvq_il(w.type, w.d, q8, q8_il, out, w.n_in, w.n_out, T, st);
+        } else {
+            K::native_quantize_q8_1(xin, q8, w.n_in * T, 1, st);
+            K::native_mmvq(w.type, w.d, q8, out, w.n_in, w.n_out, T, st);
+        }
     }
 
     void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
@@ -1517,15 +1562,15 @@ public:
         const int p_end = prof_begin(PB_OTHER);
         k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
         prof_end(p_end);
+        if (!verify) {
+            CK(cudaMemcpyAsync(d_last_h, x + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        }
         if (compute_logits) {
             const int p_hd = prof_begin(PB_HEAD);
             const int n_log = verify ? T : 1;
             const float* x_last = verify ? x : (x + (size_t) (T - 1) * N);
-            if (!verify) {
-                CK(cudaMemcpyAsync(d_last_h, x_last, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
-            }
             k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
-            mm(m->lm_head, h, logits, n_log);
+            mm_head(m->lm_head, h, logits, n_log);
             k_argmax_part<<<dim3(kArgmaxSplits, n_log), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
             k_argmax_merge<<<n_log, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
             prof_end(p_hd);
@@ -1648,19 +1693,19 @@ public:
         mm(m->mtp.eh_proj, d_mtp_cat, d_mtp_x, T_mtp);
         k_rms<<<T_mtp, kThreads, 0, st>>>(d_mtp_x, m->mtp.attn_norm, h, N, m->eps);
         prep(h, N, T_mtp);
-        apply(m->mtp.wq, qg, T_mtp);
         apply(m->mtp.wk, kx, T_mtp);
         apply(m->mtp.wv, vx, T_mtp);
-        k_attn_prep_f16<<<dim3(H + HKV, T_mtp), kThreads, 0, st>>>(
-            qg, kx, vx, m->mtp.q_norm, m->mtp.k_norm, q, gate, kc_mtp, vc_mtp,
-            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+        k_attn_prep_mtp_quant<<<dim3(HKV, T_mtp), kThreads, 0, st>>>(
+            nullptr, kx, vx, m->mtp.q_norm, m->mtp.k_norm, nullptr, nullptr,
+            kc_mtp, vc_mtp, H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
+            true, true, mtp_k_fmt, mtp_v_fmt);
     }
 
     size_t state_blob_bytes() const {
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
-        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail;
+        return (size_t) m->n_gdn * (s_bytes + c_bytes) + (size_t) m->n_qsa * idx_tail + (size_t) m->n_embd * 4;
     }
 
     void save_state_blob(uint8_t* dst, int cur_pos) {
@@ -1679,6 +1724,7 @@ public:
             CK(cudaMemcpyAsync(p, idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, idx_tail, cudaMemcpyDeviceToHost, st));
             p += idx_tail;
         }
+        CK(cudaMemcpyAsync(p, d_last_h, (size_t) m->n_embd * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
 
@@ -1698,6 +1744,7 @@ public:
             CK(cudaMemcpyAsync(idx_k_pre[i] + (size_t) tail_off * kQsaIdxDim, p, idx_tail, cudaMemcpyHostToDevice, st));
             p += idx_tail;
         }
+        CK(cudaMemcpyAsync(d_last_h, p, (size_t) m->n_embd * 4, cudaMemcpyHostToDevice, st));
         pos = new_pos;
         reset_spec_stats();
         CK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -1962,8 +2009,9 @@ public:
         const bool do_sp = (sp != nullptr && sp->active());
         const bool sampled = (do_sp && sp->is_sampled());
         const int pos0 = pos;
-        const int eff_max_drafts = std::clamp(
-            (max_drafts_cap >= 0) ? std::min(max_drafts, max_drafts_cap) : max_drafts, 0, kDfly2Gamma);
+        const int cap_ctx = std::max(0, ctx - pos0 - 1);
+        const int eff_cap = (max_drafts_cap >= 0) ? std::min({max_drafts, max_drafts_cap, cap_ctx}) : std::min(max_drafts, cap_ctx);
+        const int eff_max_drafts = std::clamp(eff_cap, 0, kDfly2Gamma);
 
         if (do_sp && eff_max_drafts > 0) {
             prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
@@ -2011,7 +2059,7 @@ public:
             const bool use_dh = (m->draft_head.d != nullptr);
             const Mat& dhead = use_dh ? m->draft_head : m->lm_head;
             const int dv = use_dh ? m->draft_head.n_out : m->vocab_size;
-            mm(dhead, h, logits, 1);
+            mm_head(dhead, h, logits, 1);
             int32_t d_tok = 0;
             float d_p = 1.0f;
             draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p);
@@ -2082,8 +2130,9 @@ public:
         const bool do_sp = (sp != nullptr && sp->active());
         const bool sampled = (do_sp && sp->is_sampled());
         const int pos0 = pos;
-        const int eff_max_drafts = std::clamp(
-            (max_drafts_cap >= 0) ? std::min(max_drafts, max_drafts_cap) : max_drafts, 0, kDfly2Gamma);
+        const int cap_ctx = std::max(0, ctx - pos0 - 1);
+        const int eff_cap = (max_drafts_cap >= 0) ? std::min({max_drafts, max_drafts_cap, cap_ctx}) : std::min(max_drafts, cap_ctx);
+        const int eff_max_drafts = std::clamp(eff_cap, 0, kDfly2Gamma);
 
         if (do_sp && eff_max_drafts > 0) {
             prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
@@ -2114,12 +2163,15 @@ public:
             apply(M.wq, qg, 1);
             apply(M.wk, kx, 1);
             apply(M.wv, vx, 1);
-            k_attn_prep_f16<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
+            k_attn_prep_mtp_quant<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
                 qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
-                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
-            k_mtp_dense_attn_part_f16<<<dim3(kQsaAttnSplits, H), HD, 0, st>>>(
-                q, kc_mtp, vc_mtp, pacc, pm, pl, d_pos, H, HKV, ctx, 1.0f / sqrtf((float) HD));
-            k_qsa_sparse_attn_merge_f16<<<H, HD, 0, st>>>(pacc, pm, pl, gate, att);
+                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
+                true, false, mtp_k_fmt, mtp_v_fmt);
+            launch_mtp_flash_decode_part(
+                q, kc_mtp, vc_mtp, mtp_pacc, mtp_pm, mtp_pl, d_pos,
+                H, HKV, HD, ctx, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
+            k_mtp_dense_attn_merge_f16<<<H, HD, 0, st>>>(
+                mtp_pacc, mtp_pm, mtp_pl, gate, att, kMtpAttnSplits);
             mm(M.wo, att, y, 1);
 
             k_add_rms<<<1, kThreads, 0, st>>>(d_mtp_x, y, M.post_norm, h, N, m->eps);
@@ -2138,7 +2190,7 @@ public:
             const bool use_dh = (m->draft_head.d != nullptr);
             const Mat& dhead = use_dh ? m->draft_head : m->lm_head;
             const int dv = use_dh ? m->draft_head.n_out : m->vocab_size;
-            mm(dhead, h, logits, 1);
+            mm_head(dhead, h, logits, 1);
             int32_t d_tok = 0;
             float d_p = 1.0f;
             draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p);
@@ -2265,6 +2317,7 @@ int run(int argc, char** argv) {
     int n_gen = 16;
     int ctx = 32768;
     int chunk = 1024;
+    bool chunk_explicit = false;
     int bench_pp = 0;
     int bench_tg = 0;
     int gemm_t = 8;
@@ -2276,6 +2329,8 @@ int run(int argc, char** argv) {
     bool use_hmma = false;
     bool adaptive_spec = true;
     bool use_mtp = false;
+    int mtp_k_fmt = kMtpKvQ8_0;
+    int mtp_v_fmt = kMtpKvQ8_0;
     int dfly2_qmode = 0; // 0=FP16, 8=Q8_0, 2=Q4_0, 12=Q4_K
     int draft_vocab = 0; // 0=full lm_head, >0=Q4_0 shortlist
     std::string draft_vocab_file;
@@ -2302,12 +2357,16 @@ int run(int argc, char** argv) {
         else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
+        else if (a == "--mtp-kv-q8") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ8_0; }
+        else if (a == "--mtp-kv-k8v4") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ4_0; }
+        else if (a == "--mtp-kv-q4") { mtp_k_fmt = kMtpKvQ4_0; mtp_v_fmt = kMtpKvQ4_0; }
+        else if (a == "--mtp-kv-fp16") { mtp_k_fmt = kMtpKvFp16; mtp_v_fmt = kMtpKvFp16; }
         else if (a == "--tokens") tokens_str = need();
         else if (a == "--tokens-file") tokens_file = need();
         else if (a == "-n" || a == "--n") n_gen = std::stoi(need());
         else if (a == "--ctx" || a == "--max-context") ctx = std::stoi(need());
         else if (a == "--serve") serve_mode = true;
-        else if (a == "--chunk") chunk = std::stoi(need());
+        else if (a == "--chunk") { chunk = std::stoi(need()); chunk_explicit = true; }
         else if (a == "--bench-pp") bench_pp = std::stoi(need());
         else if (a == "--bench-tg") bench_tg = std::stoi(need());
         else if (a == "--gemm-t") gemm_t = std::stoi(need());
@@ -2356,6 +2415,12 @@ int run(int argc, char** argv) {
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.do_profile_detail = do_profile_detail;
     eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
+    if (!chunk_explicit && ctx >= 524288 && chunk > 512) {
+        std::fprintf(stderr, "strata-qsa27b: auto-clamping --chunk %d -> 512 for ctx=%d\n", chunk, ctx);
+        chunk = 512;
+    }
+    eng.mtp_k_fmt = mtp_k_fmt;
+    eng.mtp_v_fmt = mtp_v_fmt;
     if (do_profile_detail) eng.use_cuda_graph = false;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
@@ -2509,6 +2574,9 @@ int run(int argc, char** argv) {
             if (best_cp) {
                 eng.restore_state_blob(best_cp->blob.data(), reuse);
                 live_tokens.resize((size_t) reuse);
+                if (model.mtp.loaded && reuse > 0 && reuse < n_p) {
+                    eng.mtp_kv_only(sprompt.data() + reuse, eng.d_last_h, 1, reuse - 1);
+                }
                 std::printf("RESUME %d\n", reuse);
                 std::fflush(stdout);
             } else {
@@ -2529,6 +2597,9 @@ int run(int argc, char** argv) {
                 for (int i = 0; i < n_pre; i += eng.max_chunk) {
                     const int nt = std::min(eng.max_chunk, n_pre - i);
                     eng.forward_tokens(sprompt.data() + reuse + i, nt, false, false);
+                    if (model.mtp.loaded) {
+                        eng.mtp_kv_only(sprompt.data() + reuse + i + 1, eng.x, nt, reuse + i);
+                    }
                     const double el_ms = std::chrono::duration<double>(Clock::now() - t_pp0).count() * 1e3;
                     std::printf("PP %d %d %.0f %.1f\n", reuse + i + nt, n_p, el_ms,
                                 (double) (i + nt) / std::max(1e-6, el_ms * 1e-3));
@@ -2724,7 +2795,8 @@ int run(int argc, char** argv) {
             int n_acc = 0;
             const int32_t* ptail = cli_hist.data() + cli_pen_base;
             const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
-            next_tok = eng.mtp_round(anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn);
+            next_tok = eng.mtp_round(anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn,
+                                     std::max(0, ctx - eng.pos - 1));
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
             cli_hist.push_back(anchor);
             for (int k = 0; k < n_acc && (prev_sz + (size_t) k) < gen.size(); ++k) {

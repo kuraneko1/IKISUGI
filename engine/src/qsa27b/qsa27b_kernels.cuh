@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <cstdio>
+#include <cstdlib>
 #include <type_traits>
 
 namespace strata::qsa27b {
@@ -15,6 +17,16 @@ static constexpr int kQsaIdxDim = 128;
 static constexpr int kQsaIdxHeads = 4;
 static constexpr int kQsaTopBlocks = 512;   // 512 * 4 = 2048 tokens
 static constexpr int kQsaAttnSplits = 8;    // Split-K partitions for sparse attention
+static constexpr int kMtpAttnSplits = 64;   // Split-K partitions for dense MTP Flash-Decode
+static constexpr int kMtpKvFp16 = 0;
+static constexpr int kMtpKvQ8_0 = 1;
+static constexpr int kMtpKvQ4_0 = 2;
+
+__host__ __device__ __forceinline__ size_t mtp_kv_row_bytes(int fmt, int hd) {
+    if (fmt == kMtpKvFp16) return (size_t) hd * 2;
+    if (fmt == kMtpKvQ8_0) return (size_t) (hd / 32) * 34;
+    return (size_t) (hd / 32) * 18;
+}
 static constexpr int kMlaDecSplits = 32;        // Split-K partitions for Shared-KV WMMA decode/verify/DFly2 MLA
 static constexpr int kIdxScoreDecodeCTAs = 160; // Fixed persistent grid (2 CTAs/SM x 80 SMs) for long-context decode/verify
 static constexpr int kDfly2Gamma = 5;
@@ -1704,6 +1716,299 @@ __global__ void k_mtp_dense_attn_part_f16(const float* q, const __half* kc, cons
     }
 }
 
+__device__ __forceinline__ void mtp_write_kv_vec(
+    float val, uint8_t* cache, int kh, int pos, int ctx, int HD, int fmt, int i) {
+    const int warp = i >> 5;
+    const int lane = i & 31;
+    const size_t row_bytes = mtp_kv_row_bytes(fmt, HD);
+    uint8_t* row = cache + ((size_t) kh * ctx + pos) * row_bytes;
+    if (fmt == kMtpKvFp16) {
+        reinterpret_cast<__half*>(row)[i] = __float2half(val);
+    } else if (fmt == kMtpKvQ8_0) {
+        float amx = fabsf(val);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, o));
+        const __half d_h = __float2half(amx / 127.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = __float2int_rn(val * inv_d);
+        q = q < -128 ? -128 : (q > 127 ? 127 : q);
+        uint8_t* dst = row + (size_t) warp * 34;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        dst[2 + lane] = (uint8_t) ((int8_t) q);
+    } else {
+        float mx = val;
+        float amx = fabsf(val);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ox = __shfl_xor_sync(0xffffffffu, mx, o);
+            const float oa = __shfl_xor_sync(0xffffffffu, amx, o);
+            if (oa > amx) { amx = oa; mx = ox; }
+        }
+        mx = __shfl_sync(0xffffffffu, mx, 0);
+        const __half d_h = __float2half(mx / -8.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = (int) floorf(val * inv_d + 8.5f);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        uint8_t* dst = row + (size_t) warp * 18;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        if (lane < 16) {
+            dst[2 + lane] = (uint8_t) ((q & 0xF) | ((q_hi & 0xF) << 4));
+        }
+    }
+}
+
+__global__ void k_attn_prep_mtp_quant(
+    const float* qg, const float* kx, const float* vx,
+    const float* qw, const float* kw,
+    float* q, float* gate, uint8_t* kc, uint8_t* vc,
+    int H, int HKV, int HD, int n_rot,
+    const int32_t* d_pos, int ctx, float base, float eps,
+    bool write_kv, bool kv_only, int k_fmt, int v_fmt) {
+    const int pos0 = *d_pos;
+    __shared__ float sh[32];
+    __shared__ float buf[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = pos0 + t;
+    const bool isq = (!kv_only) && (head < H);
+    const int kh = kv_only ? head : (head - H);
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + kh) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.0f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else if (write_kv && pos < ctx) {
+        mtp_write_kv_vec(v, kc, kh, pos, ctx, HD, k_fmt, i);
+        const float vv = vx[((size_t) t * HKV + kh) * HD + i];
+        mtp_write_kv_vec(vv, vc, kh, pos, ctx, HD, v_fmt, i);
+    }
+}
+
+template <int FMT>
+__device__ __forceinline__ float load_mtp_block_elem(
+    const uint8_t* __restrict__ base, int j, int HD, int warp, int lane, int i) {
+    if constexpr (FMT == kMtpKvFp16) {
+        const __half* row = reinterpret_cast<const __half*>(base) + (size_t) j * HD;
+        return __half2float(__ldg(row + i));
+    } else if constexpr (FMT == kMtpKvQ8_0) {
+        const size_t row_bytes = (size_t) (HD / 32) * 34;
+        const uint8_t* blk = base + (size_t) j * row_bytes + (size_t) warp * 34;
+        float d = 0.0f;
+        if (lane == 0) {
+            const uint16_t raw = *reinterpret_cast<const uint16_t*>(blk);
+            d = __half2float(__ushort_as_half(raw));
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        return (float) ((int8_t) blk[2 + lane]) * d;
+    } else {
+        const size_t row_bytes = (size_t) (HD / 32) * 18;
+        const uint8_t* blk = base + (size_t) j * row_bytes + (size_t) warp * 18;
+        float d = 0.0f;
+        if (lane == 0) {
+            const uint16_t raw = *reinterpret_cast<const uint16_t*>(blk);
+            d = __half2float(__ushort_as_half(raw));
+        }
+        d = __shfl_sync(0xffffffffu, d, 0);
+        const uint8_t qb = blk[2 + (lane & 15)];
+        const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+        return (float) (q - 8) * d;
+    }
+}
+
+template <int K_FMT, int V_FMT, int G = 6>
+__global__ void __launch_bounds__(256)
+k_mtp_flash_decode_part(const float* __restrict__ q,
+                        const uint8_t* __restrict__ kc,
+                        const uint8_t* __restrict__ vc,
+                        float* __restrict__ pacc,
+                        float* __restrict__ pm,
+                        float* __restrict__ pl,
+                        const int32_t* __restrict__ d_pos,
+                        int H, int HKV, int ctx, float scale) {
+    constexpr int HD = 256;
+    constexpr int kTile = 4;
+    (void) H;
+    (void) HKV;
+    const int sp = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int i = threadIdx.x;
+    const int warp = i >> 5;
+    const int lane = i & 31;
+
+    const int pos = *d_pos;
+    const int j_max = (pos < ctx) ? pos : (ctx - 1);
+    const int n_tot = j_max + 1;
+    const int chunk = (n_tot + kMtpAttnSplits - 1) / kMtpAttnSplits;
+    const int j_start = min(n_tot, sp * chunk);
+    const int j_end = min(n_tot, j_start + chunk);
+
+    float q_reg[G];
+    float acc[G];
+    float m[G];
+    float l[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const int h = kvh * G + g;
+        q_reg[g] = q[(size_t) h * HD + i];
+        acc[g] = 0.0f;
+        m[g] = -INFINITY;
+        l[g] = 0.0f;
+    }
+
+    const size_t k_row_bytes = mtp_kv_row_bytes(K_FMT, HD);
+    const size_t v_row_bytes = mtp_kv_row_bytes(V_FMT, HD);
+    const uint8_t* Kh = kc + (size_t) kvh * ctx * k_row_bytes;
+    const uint8_t* Vh = vc + (size_t) kvh * ctx * v_row_bytes;
+
+    __shared__ float sh_dot[2][kTile][G][8];
+    int buf = 0;
+
+    for (int j0 = j_start; j0 < j_end; j0 += kTile) {
+        float vv[kTile] = {};
+#pragma unroll
+        for (int b = 0; b < kTile; ++b) {
+            const int j = j0 + b;
+            if (j < j_end) {
+                const float kv = load_mtp_block_elem<K_FMT>(Kh, j, HD, warp, lane, i);
+                vv[b] = load_mtp_block_elem<V_FMT>(Vh, j, HD, warp, lane, i);
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float d = q_reg[g] * kv;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                    if (lane == 0) sh_dot[buf][b][g][warp] = d;
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int b = 0; b < kTile; ++b) {
+            const int j = j0 + b;
+            if (j < j_end) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) s += sh_dot[buf][b][g][w];
+                    const float score = s * scale;
+                    const float mn = fmaxf(m[g], score);
+                    const float e1 = (m[g] == -INFINITY) ? 0.0f : expf(m[g] - mn);
+                    const float e2 = expf(score - mn);
+                    acc[g] = acc[g] * e1 + e2 * vv[b];
+                    l[g] = l[g] * e1 + e2;
+                    m[g] = mn;
+                }
+            }
+        }
+        buf ^= 1;
+    }
+
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const int h = kvh * G + g;
+        const int out_idx = h * kMtpAttnSplits + sp;
+        pacc[(size_t) out_idx * HD + i] = acc[g];
+        if (i == 0) {
+            pm[out_idx] = m[g];
+            pl[out_idx] = l[g];
+        }
+    }
+}
+
+__global__ void k_mtp_dense_attn_merge_f16(const float* __restrict__ pacc,
+                                           const float* __restrict__ pm,
+                                           const float* __restrict__ pl,
+                                           const float* __restrict__ gate,
+                                           float* __restrict__ out,
+                                           int n_splits) {
+    constexpr int HD = 256;
+    const int row = blockIdx.x;
+    const int i = threadIdx.x;
+    const size_t base = (size_t) row * n_splits;
+
+    float m_all = -1e30f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        if (pl[base + sp] > 0.0f) m_all = fmaxf(m_all, pm[base + sp]);
+    }
+    float l_all = 0.0f;
+    float acc = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float lsp = pl[base + sp];
+        if (lsp > 0.0f) {
+            const float w = expf(pm[base + sp] - m_all);
+            l_all += lsp * w;
+            acc += pacc[(base + sp) * HD + i] * w;
+        }
+    }
+    const float o = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+    const float g = d_sigm(gate[(size_t) row * HD + i]);
+    out[(size_t) row * HD + i] = o * g;
+}
+
+inline void launch_mtp_flash_decode_part(
+    const float* q, const uint8_t* kc, const uint8_t* vc,
+    float* pacc, float* pm, float* pl,
+    const int32_t* d_pos, int H, int HKV, int HD, int ctx,
+    float scale, int k_fmt, int v_fmt, cudaStream_t st) {
+    if (HD != 256 || H != HKV * 6) {
+        std::fprintf(stderr, "strata-qsa27b: MTP Flash-Decode requires HD=256 and G=6 (got H=%d HKV=%d HD=%d)\n", H, HKV, HD);
+        std::abort();
+    }
+    const dim3 grid(kMtpAttnSplits, HKV);
+    const int fmt_pair = (k_fmt << 2) | v_fmt;
+    switch (fmt_pair) {
+        case (kMtpKvFp16 << 2) | kMtpKvFp16:
+            k_mtp_flash_decode_part<kMtpKvFp16, kMtpKvFp16, 6><<<grid, kThreads, 0, st>>>(
+                q, kc, vc, pacc, pm, pl, d_pos, H, HKV, ctx, scale);
+            break;
+        case (kMtpKvQ8_0 << 2) | kMtpKvQ8_0:
+            k_mtp_flash_decode_part<kMtpKvQ8_0, kMtpKvQ8_0, 6><<<grid, kThreads, 0, st>>>(
+                q, kc, vc, pacc, pm, pl, d_pos, H, HKV, ctx, scale);
+            break;
+        case (kMtpKvQ8_0 << 2) | kMtpKvQ4_0:
+            k_mtp_flash_decode_part<kMtpKvQ8_0, kMtpKvQ4_0, 6><<<grid, kThreads, 0, st>>>(
+                q, kc, vc, pacc, pm, pl, d_pos, H, HKV, ctx, scale);
+            break;
+        case (kMtpKvQ4_0 << 2) | kMtpKvQ4_0:
+            k_mtp_flash_decode_part<kMtpKvQ4_0, kMtpKvQ4_0, 6><<<grid, kThreads, 0, st>>>(
+                q, kc, vc, pacc, pm, pl, d_pos, H, HKV, ctx, scale);
+            break;
+        case (kMtpKvQ4_0 << 2) | kMtpKvQ8_0:
+            k_mtp_flash_decode_part<kMtpKvQ4_0, kMtpKvQ8_0, 6><<<grid, kThreads, 0, st>>>(
+                q, kc, vc, pacc, pm, pl, d_pos, H, HKV, ctx, scale);
+            break;
+        default:
+            std::fprintf(stderr, "strata-qsa27b: unsupported MTP KV format pair k=%d v=%d\n", k_fmt, v_fmt);
+            std::abort();
+    }
+}
+
 __global__ void k_argmax_part(const float* __restrict__ logits,
                               float* __restrict__ pmax,
                               int32_t* __restrict__ pidx,
@@ -1926,6 +2231,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
             const float oa = __shfl_xor_sync(0xffffffffu, amx, o);
             if (oa > amx) { amx = oa; mx = ox; }
         }
+        mx = __shfl_sync(0xffffffffu, mx, 0);
         const __half d_h = __float2half(mx / -8.0f);
         const float d_eff = __half2float(d_h);
         const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
