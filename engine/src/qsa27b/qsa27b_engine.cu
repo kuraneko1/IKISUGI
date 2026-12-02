@@ -1147,15 +1147,22 @@ public:
                      graph_hits_dec, graph_hits_ver, graph_misses);
     }
 
+    double loop_ver_scale() const {
+        return (m && m->loop.loaded && m->loop.num_passes > 1)
+            ? (1.0 + 0.36 * (double) (m->loop.num_passes - 1))
+            : 1.0;
+    }
+
     void reset_spec_alpha() {
         sample_alpha_num = 3.0;
         sample_alpha_den = 5.0;
     }
 
     void reset_spec_stats() {
+        const double lscale = loop_ver_scale();
         ema_bb_ms = kInitBbMs;
         ema_slot_ms = kInitSlotMs;
-        for (int i = 0; i <= kMaxVerify; ++i) ema_ver_ms[i] = kInitVerMs[i];
+        for (int i = 0; i <= kMaxVerify; ++i) ema_ver_ms[i] = kInitVerMs[i] * lscale;
         reset_spec_alpha();
         prof_bb_ms = 0.0;
         prof_corr_ms = 0.0;
@@ -3525,8 +3532,8 @@ struct SpecBackoff {
         --plain_rem;
     }
 
-    void record_spec(double round_ms, int n_emitted, double est_ver_ms) {
-        const double ref = plain_calibrated ? plain_ms_tok : std::max(25.0, est_ver_ms * 0.78);
+    void record_spec(double round_ms, int n_emitted, double est_ver_ms, double plain_prior_ms = 25.0) {
+        const double ref = plain_calibrated ? plain_ms_tok : std::max(plain_prior_ms, est_ver_ms * 0.78);
         const double spec_ms_tok = round_ms / (double) std::max(1, n_emitted);
         if (spec_ms_tok > ref * 1.03) {
             if (++bad_streak >= 3) {
@@ -4005,7 +4012,7 @@ int run(int argc, char** argv) {
                         const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
                         req_draft_accepted += n_acc;
                         req_draft_offered += n_dr;
-                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
                             live_tokens.push_back(tmp_gen[k]);
@@ -4043,7 +4050,7 @@ int run(int argc, char** argv) {
                         const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
                         req_draft_accepted += n_acc;
                         req_draft_offered += n_dr;
-                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
                             live_tokens.push_back(tmp_gen[k]);
@@ -4077,7 +4084,7 @@ int run(int argc, char** argv) {
                         const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
                         req_draft_accepted += n_acc;
                         req_draft_offered += n_dr;
-                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
                         live_tokens.push_back(anchor);
                         for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
                             live_tokens.push_back(tmp_gen[k]);
@@ -4174,7 +4181,7 @@ int run(int argc, char** argv) {
             }
             ++rounds;
             total_accept += n_acc;
-            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
         }
         if (bo.plain_fallback_toks > 0) {
             std::fprintf(stderr, "strata-qsa27b: FoRE adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
@@ -4231,7 +4238,7 @@ int run(int argc, char** argv) {
             }
             ++rounds;
             total_accept += n_acc;
-            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
         }
         if (bo.plain_fallback_toks > 0) {
             std::fprintf(stderr, "strata-qsa27b: MTP adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
@@ -4279,7 +4286,7 @@ int run(int argc, char** argv) {
             }
             ++rounds;
             total_accept += n_acc;
-            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1], 25.0 * eng.loop_ver_scale());
         }
         if (bo.plain_fallback_toks > 0) {
             std::fprintf(stderr, "strata-qsa27b: adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
