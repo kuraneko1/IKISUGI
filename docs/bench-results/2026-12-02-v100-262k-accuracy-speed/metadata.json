@@ -1,0 +1,74 @@
+{
+  "experiment_date": "2026-12-02",
+  "archive_date": "2026-12-03",
+  "branch": "feat/262k-accuracy-speed",
+  "commits": {
+    "base_fore_audit": "df1b574d58b158bc878e556c8c1744652324c234",
+    "phase1": "b0d875f4847026c721407bd5329744ea341ccd68",
+    "phase2": "984feec6d6e7f7d8466a829e6fb54303fee2fdca",
+    "phase3_engine": "080c53126b525f9860b1b6c6c71707bbb6ad2d47"
+  },
+  "followup_issues": [
+    "https://github.com/kuraneko1/qsa-mla/issues/12",
+    "https://github.com/kuraneko1/IKISUGI/issues/1"
+  ],
+  "host": "z170-desktop1729",
+  "gpu": "Tesla V100-PCIE-32GB (CUDA_VISIBLE_DEVICES=0, sm_70)",
+  "binary": "/home/ryu/projects/IKISUGI-phase0/engine/build-sm70/strata-qsa27b",
+  "models": {
+    "student_mla": "/mnt/data2/qsa27b/gguf/mla/Qwen3.8-27B-QSA-MLA-B4-merged-UD-Q4_K_M-Q8W.gguf",
+    "teacher_gqa": "/mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf",
+    "dfly2_p5": "/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors",
+    "draft_vocab_file": "/mnt/data2/qsa27b/draft_vocab_48k_v2.txt",
+    "tokenizer": "/mnt/data2/qsa27b/models/Qwen3.8-27B-QSA/tokenizer.json"
+  },
+  "datasets": {
+    "filled_256k": {
+      "path": "/tmp/phase0_256k.tok",
+      "tokens": 256000
+    },
+    "niah_128k": {
+      "path": "/tmp/niah_128k.tok",
+      "tokens": 130087,
+      "needle_pos": 58017,
+      "secret": "84927105"
+    },
+    "ja_prompt_32k": {
+      "path": "/tmp/g0b_ja_prompt.tok",
+      "tokens": 169
+    },
+    "dev20": {
+      "path": "/tmp/dev20_prompts.json",
+      "prompts": 20,
+      "domains": ["code_agent", "en_web", "ja_sft", "recall", "thinking"]
+    }
+  },
+  "artifacts": {
+    "dev20_summaries": "dev20_summaries.json",
+    "raw_logs": [
+      "raw_logs/bench_262k_phase0_baseline.txt",
+      "raw_logs/p0_niah_baseline.txt",
+      "raw_logs/run_p0_bench.sh",
+      "raw_logs/bench_262k_phase1_verify.txt",
+      "raw_logs/verify_p1_fast.sh",
+      "raw_logs/verify_p1_long.sh",
+      "raw_logs/p1_g_plain.txt",
+      "raw_logs/p1_g_dfly2.txt",
+      "raw_logs/p1_g_1b.txt",
+      "raw_logs/p1_g_2amtp.txt",
+      "raw_logs/p1_niah_pin548.txt",
+      "raw_logs/p1_niah_nopin.txt",
+      "raw_logs/p1_256k_fore.txt",
+      "raw_logs/build_p2.txt",
+      "raw_logs/bench_262k_phase2.txt",
+      "raw_logs/build_p3.txt",
+      "raw_logs/bench_262k_phase3_selftest.txt",
+      "raw_logs/bench_262k_phase3_dev20.txt",
+      "raw_logs/bench_262k_phase3_niah.txt",
+      "raw_logs/bench_262k_phase3_256k.txt",
+      "raw_logs/eval_dev20.py",
+      "raw_logs/decode_niah_stdlib.py",
+      "raw_logs/niah_128k_meta.json"
+    ]
+  }
+}

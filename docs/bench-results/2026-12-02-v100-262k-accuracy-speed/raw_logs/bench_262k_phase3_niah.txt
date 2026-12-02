@@ -1,0 +1,30 @@
+=== [P3-4] 128K NIAH: hybrid_top5_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,31,35,43,47) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.62 GiB weights in 2.83s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=11, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=140000 -> 0.72 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=5, kv=Q8_0/Q8_0, ctx=140000 -> 1.42 GiB KV)
+strata-qsa27b: engine ready (ctx=140000, chunk=1024, 12.30 GiB VRAM free)
+prompt=130087 (162342.5 ms) | gen=32 (890.0 ms, 34.83 tok/s)
+tokens: 23 19 24 17 22 16 15 20 248046 198 248044 248045 846 198 5328 1301 279 2128 3559 321 15563 537 279 6038 1440 767 13 248046 198 248045 74455 198
+{"secret": "84927105", "hit": true, "n_toks": 32, "ids": [23, 19, 24, 17, 22, 16, 15, 20, 248046, 198, 248044, 248045, 846, 198, 5328, 1301, 279, 2128, 3559, 321, 15563, 537, 279, 6038, 1440, 767, 13, 248046, 198, 248045, 74455, 198], "decoded": "84927105<|im_end|>\n<|endoftext|><|im_start|>user\nPlease read the document below and memorize the secret passkey.<|im_end|>\n<|im_start|>assistant\n"}
+=== [P3-4] 128K NIAH: hybrid_top13_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (3,7,11,15,19,23,27,31,35,39,43,47,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.60 GiB weights in 2.79s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=3, avg_rank=426.7, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=140000 -> 0.21 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=13, kv=Q8_0/Q8_0, ctx=140000 -> 3.69 GiB KV)
+strata-qsa27b: engine ready (ctx=140000, chunk=1024, 10.57 GiB VRAM free)
+=== GRAPH_STATS dec_hits=31 ver_hits=0 eager_misses=0 ===
+prompt=130087 (195227.1 ms) | gen=32 (934.5 ms, 33.17 tok/s)
+tokens: 23 19 24 17 22 16 15 20 248046 198 248044 248045 846 198 248045 846 248046 198 248045 74455 198 248068 271 248069 271 2064 4816 1040 678 1876 2493 599
+{"secret": "84927105", "hit": true, "n_toks": 32, "ids": [23, 19, 24, 17, 22, 16, 15, 20, 248046, 198, 248044, 248045, 846, 198, 248045, 846, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271, 2064, 4816, 1040, 678, 1876, 2493, 599], "decoded": "84927105<|im_end|>\n<|endoftext|><|im_start|>user\n<|im_start|>user<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nIt seems like your message might have"}
+=== [P3-4] 128K NIAH: hybrid_top5_q8_dense_top5 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,31,35,43,47) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: forced dense attention on QSA layers (27,31,35,43,47)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.62 GiB weights in 2.83s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=11, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=140000 -> 0.72 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=5, kv=Q8_0/Q8_0, ctx=140000 -> 1.42 GiB KV)
+strata-qsa27b: engine ready (ctx=140000, chunk=1024, 12.30 GiB VRAM free)
+=== GRAPH_STATS dec_hits=31 ver_hits=0 eager_misses=0 ===
+prompt=130087 (875875.6 ms) | gen=32 (1458.6 ms, 21.25 tok/s)
+tokens: 23 19 24 17 22 16 15 20 248046 198 248044 248045 846 198 5328 1301 279 2128 3559 321 15563 537 279 6038 1440 767 13 248046 198 248045 74455 198
+{"secret": "84927105", "hit": true, "n_toks": 32, "ids": [23, 19, 24, 17, 22, 16, 15, 20, 248046, 198, 248044, 248045, 846, 198, 5328, 1301, 279, 2128, 3559, 321, 15563, 537, 279, 6038, 1440, 767, 13, 248046, 198, 248045, 74455, 198], "decoded": "84927105<|im_end|>\n<|endoftext|><|im_start|>user\nPlease read the document below and memorize the secret passkey.<|im_end|>\n<|im_start|>assistant\n"}

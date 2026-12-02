@@ -1,0 +1,5 @@
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.63 GiB weights in 2.83s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=140000 -> 1.05 GiB KV)
+strata-qsa27b: engine ready (ctx=140000, chunk=1024, 13.52 GiB VRAM free)
+prompt=130087 (140408.1 ms) | gen=32 (857.3 ms, 36.16 tok/s)
+tokens: 23 19 24 17 22 16 15 20 248046 198 248044 248045 846 198 5328 248046 198 248045 248068 198 760 1156 369 9859 728 310 9559 440 1066 279 220 23

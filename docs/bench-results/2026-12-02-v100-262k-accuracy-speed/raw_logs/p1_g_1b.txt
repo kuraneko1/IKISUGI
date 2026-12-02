@@ -1,0 +1,10 @@
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 2009 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.13s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=32768 -> 0.25 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=32768, chunk=1024, 13.67 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.24 GiB (12534.2 MiB)
+prompt=169 (444.5 ms) | FoRE(1b) gen=128 (1825.9 ms, 69.56 tok/s) | rounds=43 accepted=84/103 mean_tau=2.953 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+tokens: 248068 198 760 1156 369 9859 264 6150 3296 421 31341 3679 12960 25 271 16 13 69355 59930 440 2424 5289 71878 318 19 10885 791 2424 8 198 17 13 10636 21473 45543 4757 5732 506 2234 280 15 1332 280 15 984 220 19 931 220 15 198 18 13 73802 2424 292 9 283 280 15 14 19 1602 26164 198 19 13 8169 24323 417 2493 5605 851 24323 357 579 81726 6297 198 20 13 26323 629 16 15 15 220 18 17 5213 318 3445 62 22 15 8 440 462 28000 32288 220 24 15 15 5213 2600 198 21 13 220 16 44 2193 380 4100 41108 30090 5972 414 23129 220 17 33303 2695 7915 271 9764 728

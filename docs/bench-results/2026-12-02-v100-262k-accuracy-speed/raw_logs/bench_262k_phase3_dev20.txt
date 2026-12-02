@@ -1,0 +1,439 @@
+=== [0] teacher_ref ===
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.59 GiB weights in 2.73s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-GQA enabled (layers=16, kv=FP16/FP16, ctx=4096 -> 0.25 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.70 GiB VRAM free)
+{
+  "name": "teacher_ref",
+  "elapsed_s": 22.09,
+  "n": 20,
+  "mean_nll": 0.8911717560607315
+}
+=== [10] hybrid_all16_fp16 (sanity check first) ===
+strata-qsa27b: swapped QSA layers to teacher GQA (3,7,11,15,19,23,27,31,35,39,43,47,51,55,59,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.59 GiB weights in 2.77s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-GQA enabled (layers=16, kv=FP16/FP16, ctx=4096 -> 0.25 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.70 GiB VRAM free)
+{
+  "name": "hybrid_all16_fp16",
+  "elapsed_s": 22.33,
+  "n": 20,
+  "mean_nll": 0.8911717560607315,
+  "mean_kl": 0.0,
+  "median_kl": 0.0,
+  "max_kl": 0.0,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.0,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.2810779504514234
+    },
+    "en_web": {
+      "mean_kl": 0.0,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1623869024902993
+    },
+    "ja_sft": {
+      "mean_kl": 0.0,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.16695183077356265
+    },
+    "recall": {
+      "mean_kl": 0.0,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.8056785384372664
+    },
+    "thinking": {
+      "mean_kl": 0.0,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.0397635581511055
+    }
+  }
+}
+=== mla_q4_q8 ===
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.63 GiB weights in 2.87s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=16, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.03 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.77 GiB VRAM free)
+{
+  "name": "mla_q4_q8",
+  "elapsed_s": 22.62,
+  "n": 20,
+  "mean_nll": 0.9351439651133587,
+  "mean_kl": 0.03384091966247401,
+  "median_kl": 0.010342416449287791,
+  "max_kl": 0.3858434144874278,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.020737094380807272,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.27431029153462866
+    },
+    "en_web": {
+      "mean_kl": 0.007874132825736341,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1749834003379769
+    },
+    "ja_sft": {
+      "mean_kl": 0.010511773347163893,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.21011121738453112
+    },
+    "recall": {
+      "mean_kl": 0.10054661956480543,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.8999754900603085
+    },
+    "thinking": {
+      "mean_kl": 0.029534978193857135,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.116339426249348
+    }
+  }
+}
+=== mla_q8_fp16 ===
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.63 GiB weights in 2.87s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=16, avg_rank=384.0, max_rank=512, dr=4, kv=Q8_0, krope=FP16, ctx=4096 -> 0.06 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.74 GiB VRAM free)
+{
+  "name": "mla_q8_fp16",
+  "elapsed_s": 22.65,
+  "n": 20,
+  "mean_nll": 0.9162490864608047,
+  "mean_kl": 0.039035774103364895,
+  "median_kl": 0.00963984552590782,
+  "max_kl": 0.5157172085909862,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.01918154975046244,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.2562051294481916
+    },
+    "en_web": {
+      "mean_kl": 0.0071965399546348565,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.183211889273653
+    },
+    "ja_sft": {
+      "mean_kl": 0.009465737325990962,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.2037833659404009
+    },
+    "recall": {
+      "mean_kl": 0.1339317312718067,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.7776145548939188
+    },
+    "thinking": {
+      "mean_kl": 0.025403312213929552,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1604304927478588
+    }
+  }
+}
+=== hybrid_top3_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,35,47) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.61 GiB weights in 2.83s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=13, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.02 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=3, kv=Q8_0/Q8_0, ctx=4096 -> 0.02 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.73 GiB VRAM free)
+{
+  "name": "hybrid_top3_q8",
+  "elapsed_s": 23.1,
+  "n": 20,
+  "mean_nll": 0.8945949570828085,
+  "mean_kl": 0.027436483627185055,
+  "median_kl": 0.005911748613992823,
+  "max_kl": 0.3963438138139529,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.013151284332343373,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.2575527198003511
+    },
+    "en_web": {
+      "mean_kl": 0.006332843949076545,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.159693389846277
+    },
+    "ja_sft": {
+      "mean_kl": 0.0056032333763597906,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.19180495637031772
+    },
+    "recall": {
+      "mean_kl": 0.10327841643234986,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.7620926552917888
+    },
+    "thinking": {
+      "mean_kl": 0.0088166400457957,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1018310641053086
+    }
+  }
+}
+=== hybrid_top5_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,31,35,43,47) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.62 GiB weights in 2.85s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=11, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.02 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=5, kv=Q8_0/Q8_0, ctx=4096 -> 0.04 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.70 GiB VRAM free)
+{
+  "name": "hybrid_top5_q8",
+  "elapsed_s": 23.47,
+  "n": 20,
+  "mean_nll": 0.8868776524340529,
+  "mean_kl": 0.034497002936237364,
+  "median_kl": 0.002693081566663794,
+  "max_kl": 0.5772337255141123,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.013508940363810173,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.22205250792498676
+    },
+    "en_web": {
+      "mean_kl": 0.0034304060944741347,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1395227465542181
+    },
+    "ja_sft": {
+      "mean_kl": 0.002504304691688661,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.17105644248428034
+    },
+    "recall": {
+      "mean_kl": 0.14700231941048317,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.7688464207918253
+    },
+    "thinking": {
+      "mean_kl": 0.006039044120730721,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1329101444149532
+    }
+  }
+}
+=== hybrid_top5_fp16 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,31,35,43,47) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.62 GiB weights in 2.86s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=11, avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.02 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=5, kv=FP16/FP16, ctx=4096 -> 0.08 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.68 GiB VRAM free)
+{
+  "name": "hybrid_top5_fp16",
+  "elapsed_s": 22.62,
+  "n": 20,
+  "mean_nll": 0.8910191614561569,
+  "mean_kl": 0.032402839824852064,
+  "median_kl": 0.002770789433539599,
+  "max_kl": 0.544885474582727,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.011297465763092571,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.22869243377940698
+    },
+    "en_web": {
+      "mean_kl": 0.0033077245490271776,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1450760787502396
+    },
+    "ja_sft": {
+      "mean_kl": 0.0023813572859070326,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.1687310843866323
+    },
+    "recall": {
+      "mean_kl": 0.13913759900863276,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.7789525454204043
+    },
+    "thinking": {
+      "mean_kl": 0.0058900525176008,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.1336436649441002
+    }
+  }
+}
+=== hybrid_top6_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (27,31,35,43,47,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.61 GiB weights in 2.84s (16.40 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=10, avg_rank=371.2, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.02 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=6, kv=Q8_0/Q8_0, ctx=4096 -> 0.05 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.70 GiB VRAM free)
+{
+  "name": "hybrid_top6_q8",
+  "elapsed_s": 23.63,
+  "n": 20,
+  "mean_nll": 0.8924893827837879,
+  "mean_kl": 0.038594290702696925,
+  "median_kl": 0.0020941403116253817,
+  "max_kl": 0.6308018419580362,
+  "top1_agree_pct": 95.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.014641453946928435,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.22620942354897333
+    },
+    "en_web": {
+      "mean_kl": 0.00847672842718987,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.2567767403959316
+    },
+    "ja_sft": {
+      "mean_kl": 0.0016747967306183467,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.16649829561004487
+    },
+    "recall": {
+      "mean_kl": 0.15985794863442876,
+      "top1_agree_pct": 75.0,
+      "mean_nll": 1.7235343696143919
+    },
+    "thinking": {
+      "mean_kl": 0.00832052577431922,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.0894280847495972
+    }
+  }
+}
+=== hybrid_top8_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (23,27,31,35,39,43,47,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.60 GiB weights in 2.80s (16.41 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=8, avg_rank=352.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.01 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=8, kv=Q8_0/Q8_0, ctx=4096 -> 0.07 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.69 GiB VRAM free)
+{
+  "name": "hybrid_top8_q8",
+  "elapsed_s": 23.89,
+  "n": 20,
+  "mean_nll": 0.8573964100453034,
+  "mean_kl": 0.025875882474165356,
+  "median_kl": 0.002446219972423113,
+  "max_kl": 0.41261008380112135,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.010284711503620342,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.23023283559001104
+    },
+    "en_web": {
+      "mean_kl": 0.003708827658419549,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.2116207065882678
+    },
+    "ja_sft": {
+      "mean_kl": 0.001509304622868413,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.17674741149993056
+    },
+    "recall": {
+      "mean_kl": 0.10532915125650595,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.6210406665915684
+    },
+    "thinking": {
+      "mean_kl": 0.008547417329412523,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.0473404299567388
+    }
+  }
+}
+=== hybrid_top13_q8 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (3,7,11,15,19,23,27,31,35,39,43,47,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.60 GiB weights in 2.80s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=3, avg_rank=426.7, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.01 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=13, kv=Q8_0/Q8_0, ctx=4096 -> 0.11 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.62 GiB VRAM free)
+{
+  "name": "hybrid_top13_q8",
+  "elapsed_s": 24.7,
+  "n": 20,
+  "mean_nll": 0.8569260206682777,
+  "mean_kl": 0.020758055536606458,
+  "median_kl": 0.0014907254942318027,
+  "max_kl": 0.31265042178309926,
+  "top1_agree_pct": 100.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.00898814390377938,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.24338172754302367
+    },
+    "en_web": {
+      "mean_kl": 0.006272562750664087,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.2275506496912523
+    },
+    "ja_sft": {
+      "mean_kl": 0.0019192822978387797,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.17580090123398134
+    },
+    "recall": {
+      "mean_kl": 0.07964295157122195,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.612912169078775
+    },
+    "thinking": {
+      "mean_kl": 0.006967337159528062,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.0249846557943567
+    }
+  }
+}
+=== hybrid_top13_k8v4 ===
+strata-qsa27b: swapped QSA layers to teacher GQA (3,7,11,15,19,23,27,31,35,39,43,47,63) from /mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.60 GiB weights in 2.82s (16.39 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (layers=3, avg_rank=426.7, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.01 GiB KV)
+strata-qsa27b: QSA-GQA enabled (layers=13, kv=Q8_0/Q4_0, ctx=4096 -> 0.08 GiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.65 GiB VRAM free)
+{
+  "name": "hybrid_top13_k8v4",
+  "elapsed_s": 24.81,
+  "n": 20,
+  "mean_nll": 0.8563845482170673,
+  "mean_kl": 0.029049212183192848,
+  "median_kl": 0.0012620416729750054,
+  "max_kl": 0.4348773391453058,
+  "top1_agree_pct": 95.0,
+  "by_domain": {
+    "code_agent": {
+      "mean_kl": 0.01893894694280937,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.2009506531570003
+    },
+    "en_web": {
+      "mean_kl": 0.006561861746341408,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.2085322144109076
+    },
+    "ja_sft": {
+      "mean_kl": 0.0016073172672999203,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 0.18298234271047686
+    },
+    "recall": {
+      "mean_kl": 0.11084254438360369,
+      "top1_agree_pct": 75.0,
+      "mean_nll": 1.6282865123420402
+    },
+    "thinking": {
+      "mean_kl": 0.007295390575909852,
+      "top1_agree_pct": 100.0,
+      "mean_nll": 1.061171018464913
+    }
+  }
+}
+  File "<stdin>", line 14
+    print(f"{k:21s} | {d[\x27mean_kl\x27]:8.5f} | {d[\x27median_kl\x27]:7.5f} | {d[\x27max_kl\x27]:8.5f} | {d[\x27top1_agree_pct\x27]:9.2f}% | {d[\x27mean_nll\x27]:8.5f}")
+                          ^
+SyntaxError: unexpected character after line continuation character

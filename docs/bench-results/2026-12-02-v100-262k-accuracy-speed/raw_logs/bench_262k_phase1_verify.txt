@@ -1,0 +1,39 @@
+=== 1. FORE_SELF_TEST (16 phases) ===
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 1999 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 4.94s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=8192 -> 0.06 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=8192, chunk=1024, 13.91 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.48 GiB (12776.2 MiB)
+PASS pos0=64 (mod4=0 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=65 (mod4=1 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=66 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=67 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2046 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2047 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2048 (mod4=0 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2049 (mod4=1 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2190 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2191 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2192 (mod4=0 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2193 (mod4=1 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2192 (mod4=0 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2193 (mod4=1 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2194 (mod4=2 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2195 (mod4=3 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+FORE_SELF_TEST PASS (all 16 phases across pos 64..67, 2046..2049, 2190..2193, 2192..2195)
+=== 2. 32K GREEDY PARITY (n=128) ===
+GREEDY_PARITY PASS dfly2: 128/128 exact match
+GREEDY_PARITY PASS fore_1b: 128/128 exact match
+GREEDY_PARITY PASS fore_2amtp: 128/128 exact match
+/tmp/p1_g_plain.log prompt=169 (453.5 ms) | gen=128 (3166.3 ms, 40.11 tok/s)
+/tmp/p1_g_dfly2.log prompt=169 (453.5 ms) | DFly2 gen=128 (2108.1 ms, 60.25 tok/s) | rounds=47 accepted=73/108 mean_tau=2.553
+/tmp/p1_g_1b.log prompt=169 (444.5 ms) | FoRE(1b) gen=128 (1825.9 ms, 69.56 tok/s) | rounds=43 accepted=84/103 mean_tau=2.953 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+/tmp/p1_g_2amtp.log prompt=169 (440.8 ms) | FoRE(2a-mtp) gen=128 (1851.0 ms, 68.61 tok/s) | rounds=43 accepted=84/105 mean_tau=2.953 forks=1 a_hits=1 b_hits=0 misses=0 b_bonus=0
+=== 3. SERVE RESUME PARITY PAST MTP RING WRAP (2300 -> 2250+50) ===
+RESUME turn1: DONE 32 2300 2448.09 729.22 length 16 25 0 0 0 0 0 0.0 2300
+RESUME turn2: DONE 32 2300 2386.65 678.23 length 14 18 0 0 0 0 0 0.0 2300
+FRESH  turn1: DONE 32 2300 2425.07 714.28 length 14 18 0 0 0 0 0 0.0 2300
+SERVE_RESUME_WRAP_PARITY PASS: 32/32 exact match (reuse verified across pos 2250 > 2112)

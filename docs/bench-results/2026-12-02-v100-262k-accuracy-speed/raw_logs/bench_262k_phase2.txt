@@ -1,0 +1,102 @@
+=== [P2-1] RRSW SELF-TEST ===
+PASS regime=1_peaked_masked                  V=  8192 tv_ana=1.57e-08 tv_emp=0.00232 oob=0
+PASS regime=2_uncertain_fork_masked          V=  8192 tv_ana=3.64e-09 tv_emp=0.00263 oob=0
+PASS regime=3_mismatched_2a_separate_q2      V=  8192 tv_ana=4.22e-09 tv_emp=0.00134 oob=0
+PASS regime=4_chain_cut_topk_topp_minp_temp  V=  8192 tv_ana=1.29e-09 tv_emp=0.00317 oob=0
+PASS regime=5_qwen248k_near_exact_q1         V=248320 tv_ana=5.97e-09 tv_emp=0.00118 oob=0
+RRSW_SELF_TEST PASS (all 5 regimes: tv_ana < 1e-6, tv_emp < 0.005 over N=200000 trials)
+=== [P2-2] FORE SELF-TEST ===
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 14.95 GiB weights in 3.01s (16.06 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=4096 -> 0.03 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=4096, chunk=1024, 14.36 GiB VRAM free)
+PASS pos0=64 (mod4=0 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=65 (mod4=1 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=66 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=67 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2046 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2047 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2048 (mod4=0 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2049 (mod4=1 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2190 (mod4=2 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2191 (mod4=3 long=0): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2192 (mod4=0 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2193 (mod4=1 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2192 (mod4=0 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)
+PASS pos0=2193 (mod4=1 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2194 (mod4=2 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+PASS pos0=2195 (mod4=3 long=1): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)
+FORE_SELF_TEST PASS (all 16 phases across pos 64..67, 2046..2049, 2190..2193, 2192..2195)
+=== [P2-3] 32K SAMPLED (g0b_ja_prompt.tok, T=1.0 top_k=20 top_p=0.95 seed=42 n=256) ===
+--- --fore-mode 1b ---
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 2051 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.19s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=32768 -> 0.25 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=32768, chunk=1024, 13.67 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.24 GiB (12534.2 MiB)
+strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.97 ms/tok)
+PROFILE/FoRE-round(1b): bb=2.85 ms | mtp1=0.73 ms | corr=1.02 ms | head=2.44 ms | verify=37.98 ms | commit=0.38 ms | sum=45.40 ms
+=== GRAPH_STATS dec_hits=8 ver_hits=95 eager_misses=0 ===
+prompt=169 (462.5 ms) | FoRE(1b) gen=256 (4527.5 ms, 56.32 tok/s) | rounds=95 accepted=152/280 mean_tau=2.600 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+tokens: 248068 198 760 1156 369 9859 264 1546 3050 321 6150 3296 421 31341 25 198 16 13 69355 59930 440 2424 5289 71878 318 19 10885 791 2424 8 198 17 13 10636 21473 45543 4757 5732 506 2234 280 15 1332 280 15 984 220 19 931 220 15 198 18 13 73802 2424 292 9 283 280 15 14 19 25786 4125 198 19 13 8169 24323 417 1362 5605 851 24323 357 579 81726 6297 198 20 13 26323 629 16 15 15 220 18 17 5213 318 3445 62 22 15 8 462 28000 32288 220 24 15 15 5213 2600 20908 198 21 13 220 16 44 2193 380 4100 41108 30090 5972 414 23129 220 17 12204 2695 7915 24460 271 9764 728 1683 883 411 15060 13 1061 369 264 3296 421 60322 3679 18369 11 1010 314 864 513 494 1865 19014 5757 321 1010 421 2714 310 381 67102 466 21143 54731 13 6558 728 22903 25 271 16 13 2972 4561 5289 71878 303 69355 59930 318 19 10885 791 2424 31230 25 1061 369 264 1865 7059 13 733 32335 6326 23038 11 488 628 7087 81726 13139 1083 9714 13 1368 488 1809 220 19 10885 791 2424 11 279 2424 1857 364 2234 280 369 6220 1250 14 19 553 271 17 13 2972 8068 21473 45543 4757 5732 506 280 15 984 220 19 931 220 15 92217 733 63520 45543 318 4650 303 10636 623 776 11 458 1825 841
+--- --fore-mode 2a-mtp ---
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 2037 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.21s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=32768 -> 0.25 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=32768, chunk=1024, 13.67 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.24 GiB (12534.2 MiB)
+strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.86 ms/tok)
+PROFILE/FoRE-round(2a-mtp): bb=2.86 ms | mtp1=0.73 ms | corr=1.02 ms | head=2.43 ms | verify=37.98 ms | commit=0.38 ms | sum=45.40 ms
+=== GRAPH_STATS dec_hits=8 ver_hits=95 eager_misses=0 ===
+prompt=169 (442.1 ms) | FoRE(2a-mtp) gen=256 (4526.7 ms, 56.33 tok/s) | rounds=95 accepted=152/280 mean_tau=2.600 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+tokens: 248068 198 760 1156 369 9859 264 1546 3050 321 6150 3296 421 31341 25 198 16 13 69355 59930 440 2424 5289 71878 318 19 10885 791 2424 8 198 17 13 10636 21473 45543 4757 5732 506 2234 280 15 1332 280 15 984 220 19 931 220 15 198 18 13 73802 2424 292 9 283 280 15 14 19 25786 4125 198 19 13 8169 24323 417 1362 5605 851 24323 357 579 81726 6297 198 20 13 26323 629 16 15 15 220 18 17 5213 318 3445 62 22 15 8 462 28000 32288 220 24 15 15 5213 2600 20908 198 21 13 220 16 44 2193 380 4100 41108 30090 5972 414 23129 220 17 12204 2695 7915 24460 271 9764 728 1683 883 411 15060 13 1061 369 264 3296 421 60322 3679 18369 11 1010 314 864 513 494 1865 19014 5757 321 1010 421 2714 310 381 67102 466 21143 54731 13 6558 728 22903 25 271 16 13 2972 4561 5289 71878 303 69355 59930 318 19 10885 791 2424 31230 25 1061 369 264 1865 7059 13 733 32335 6326 23038 11 488 628 7087 81726 13139 1083 9714 13 1368 488 1809 220 19 10885 791 2424 11 279 2424 1857 364 2234 280 369 6220 1250 14 19 553 271 17 13 2972 8068 21473 45543 4757 5732 506 280 15 984 220 19 931 220 15 92217 733 63520 45543 318 4650 303 10636 623 776 11 458 1825 841
+--- --fore-mode 2a ---
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 2038 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.23s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=32768 -> 0.25 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=32768, chunk=1024, 13.67 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.24 GiB (12534.2 MiB)
+strata-qsa27b: FoRE adaptive back-off ran 56 plain tokens (plain_ema=25.12 ms/tok)
+PROFILE/FoRE-round(2a): bb=3.03 ms | mtp1=0.10 ms | corr=1.55 ms | head=1.63 ms | verify=41.57 ms | commit=0.46 ms | sum=48.34 ms
+=== GRAPH_STATS dec_hits=56 ver_hits=87 eager_misses=0 ===
+prompt=169 (446.7 ms) | FoRE(2a) gen=256 (5628.9 ms, 45.30 tok/s) | rounds=87 accepted=112/297 mean_tau=2.287 forks=13 a_hits=3 b_hits=4 misses=6 b_bonus=5
+tokens: 248068 198 760 1156 369 9859 264 1546 3050 321 6150 3296 883 25 271 16 13 69355 59930 440 2424 5289 71878 1396 220 19 10885 198 17 13 10636 21473 45543 12052 5732 506 2234 280 15 1332 280 15 984 220 19 931 220 15 198 18 13 2500 411 11121 264 18169 4125 1332 279 4757 47771 2424 292 9 283 280 15 14 19 198 19 13 8169 328 17656 417 1 2493 5605 851 328 17656 357 579 1 81726 6297 198 20 13 2500 310 28476 279 7915 1881 380 4100 41108 30090 321 414 23129 220 17 579 33303 2695 1172 26323 629 16 15 15 220 18 17 5213 318 3445 62 22 15 8 462 28000 32288 314 220 24 15 15 5213 2600 20908 440 220 16 44 2193 271 9764 728 1683 15060 883 411 13 1061 4816 310 381 264 3296 883 264 1546 3050 318 51343 42140 466 7309 26208 8 1785 17120 13 6558 728 22903 1092 579 1602 4439 25 271 16 13 2972 4561 5289 71878 303 69355 59930 440 220 19 33686 9714 92217 733 32335 6326 23038 11 413 488 1809 81726 13139 1083 9714 314 220 19 10885 321 12204 2424 11258 47187 364 279 32335 6326 19221 11 279 2424 1857 364 2234 280 369 6220 1250 14 19 8 283 280 14 19 318 11326 12436 553 271 17 13 2972 8068 21473 45543 4757 5732 506 280 15 1332 280 15 984 220
+--- --fore-mode 2a-mtp --fore-sampled-fork-p1 0.65 ---
+strata-qsa27b: built Q4_0 draft_head (132.2 MiB) + Q8_0 gpu_embd (249.7 MiB) for 48128/248320 vocab in 2035 ms
+strata-qsa27b: loaded native MTP layer blk.64 (Q6_K/Q8_0)
+strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.19s (15.69 GiB VRAM free)
+strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=32768 -> 0.25 GiB KV)
+strata-qsa27b: blk.64 MTP Sink+Window Ring enabled (S=64, W=2048, slots=2120 -> 4.40 MiB KV)
+strata-qsa27b: engine ready (ctx=32768, chunk=1024, 13.67 GiB VRAM free)
+strata-qsa27b: loaded DFly2 drafter (/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors, 1.39 GiB Q8_0, inj=1, corr=1, corr_ctx=1)
+strata-qsa27b: post-dfly2 VRAM free = 12.24 GiB (12534.2 MiB)
+strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.90 ms/tok)
+PROFILE/FoRE-round(2a-mtp): bb=2.85 ms | mtp1=0.72 ms | corr=1.16 ms | head=2.56 ms | verify=40.77 ms | commit=0.44 ms | sum=48.50 ms
+=== GRAPH_STATS dec_hits=8 ver_hits=95 eager_misses=0 ===
+prompt=169 (461.2 ms) | FoRE(2a-mtp) gen=256 (4823.2 ms, 52.87 tok/s) | rounds=95 accepted=152/315 mean_tau=2.600 forks=12 a_hits=8 b_hits=1 misses=3 b_bonus=1
+tokens: 248068 198 760 1156 369 9859 264 1546 3050 321 6150 3296 421 31341 25 198 16 13 69355 59930 440 2424 5289 71878 318 19 10885 791 2424 8 198 17 13 10636 21473 45543 4757 5732 506 2234 280 15 1332 280 15 984 220 19 931 220 15 198 18 13 73802 2424 292 9 283 280 15 14 19 25786 4125 198 19 13 8169 24323 417 1362 5605 851 24323 357 579 81726 6297 198 20 13 26323 629 16 15 15 220 18 17 5213 318 3445 62 22 15 8 462 28000 32288 220 24 15 15 5213 2600 20908 198 21 13 220 16 44 2193 380 4100 41108 30090 5972 414 23129 220 17 12204 2695 7915 24460 271 9764 728 1683 883 411 15060 13 1061 369 264 3296 421 60322 3679 18369 11 1010 314 864 513 494 1865 19014 5757 321 1010 421 2714 310 381 67102 466 21143 54731 13 6558 728 22903 25 271 16 13 2972 4561 5289 71878 303 69355 59930 318 19 10885 791 2424 31230 25 1061 369 264 1865 7059 13 733 32335 6326 23038 11 488 628 7087 81726 13139 1083 9714 13 1368 488 1809 220 19 10885 791 2424 11 279 2424 1857 364 2234 280 369 6220 1250 14 19 553 271 17 13 2972 8068 21473 45543 4757 5732 506 280 15 984 220 19 931 220 15 92217 733 63520 45543 318 4650 303 10636 623 776 11 458 1825 841
+=== [P2-4] SAMPLED --serve RESUME PARITY (T=1.0 top_k=20 top_p=0.95 seed=42 n=16) ===
+plain 3072->3122 c1024           RESUME 3072  match=True res=[222, 223, 224, 225, 226, 227, 228, 229] fre=[222, 223, 224, 225, 226, 227, 228, 229]
+1b 3072->3122 c1024              RESUME 3072  match=False res=[222, 223, 224, 225, 226, 227, 228, 229] fre=[222, 223, 224, 225, 226, 227, 228, 229]
+Traceback (most recent call last):
+  File "<stdin>", line 39, in <module>
+  File "<stdin>", line 36, in check_resume
+AssertionError: FAILED 1b 3072->3122 c1024: RESUME 3072 res=[222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 73, 10248, 61354, 80, 56077, 62045] fre=[222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 73, 10248, 61354, 80, 5259, 11715]
+
+=== [P2-4b] SAMPLED --serve RESUME PARITY (--no-adaptive-spec, T=1.0 top_k=20 top_p=0.95 seed=42 n=16) ===
+plain 3072->3122 c1024           RESUME 3072  match=True acc_res=DONE 16 3122 356.19 491.53 length 0 0 3072 0 0 0 0 0.0 50 | acc_fre=DONE 16 3122 3436.81 496.98 length 0 0 0 0 0 0 0 0.0 3122
+1b 3072->3122 c1024 no-adapt     RESUME 3072  match=True acc_res=DONE 16 3122 357.21 560.84 length 7 30 3072 0 0 0 0 0.0 50 | acc_fre=DONE 16 3122 3433.88 584.19 length 7 30 0 0 0 0 0 0.0 3122
+2a-mtp 3072->3122 c1024 no-adapt RESUME 3072  match=True acc_res=DONE 16 3122 357.11 557.92 length 7 30 3072 0 0 0 0 0.0 50 | acc_fre=DONE 16 3122 3434.29 586.35 length 7 30 0 0 0 0 0 0.0 3122
+2a-mtp 2250->2300 c50            RESUME 2265  match=True acc_res=DONE 16 2300 353.32 474.03 length 8 22 2265 0 0 0 0 0.0 35 | acc_fre=DONE 16 2300 16010.08 513.79 length 8 22 0 0 0 0 0 0.0 2300
+2a-mtp 2250->2300 c50 no-adapt   RESUME 2265  match=True acc_res=DONE 16 2300 353.77 526.13 length 8 29 2265 0 0 0 0 0.0 35 | acc_fre=DONE 16 2300 16017.82 543.02 length 8 29 0 0 0 0 0 0.0 2300
+SAMPLED_RESUME_PARITY PASS (all 5 cases 16/16 exact)

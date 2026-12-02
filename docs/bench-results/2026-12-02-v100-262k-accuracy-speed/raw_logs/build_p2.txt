@@ -1,0 +1,774 @@
+[1/5] Building CUDA object CMakeFiles/strata_kernels.dir/src/kernels/cuda/sampler.cu.o
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524spec_verify_merge_kernelILb1EEEvPK4int2iiNS0_13SamplerParamsEiiPKiS8_iPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524spec_verify_merge_kernelILb1EEEvPK4int2iiNS0_13SamplerParamsEiiPKiS8_iPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers, 34304 bytes smem, 488 bytes cmem[0], 88 bytes cmem[2]
+ptxas info    : Compile time = 109.802 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524spec_verify_merge_kernelILb0EEEvPK4int2iiNS0_13SamplerParamsEiiPKiS8_iPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524spec_verify_merge_kernelILb0EEEvPK4int2iiNS0_13SamplerParamsEiiPKiS8_iPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers, 34304 bytes smem, 488 bytes cmem[0], 88 bytes cmem[2]
+ptxas info    : Compile time = 106.393 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3523spec_draft_merge_kernelEPK4int2iiiPKNS0_13SamplerParamsEPKiS9_PiiiSA_PfSA_if' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3523spec_draft_merge_kernelEPK4int2iiiPKNS0_13SamplerParamsEPKiS9_PiiiSA_PfSA_if
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 52 registers, used 0 barriers, 33808 bytes smem, 448 bytes cmem[0], 88 bytes cmem[2]
+ptxas info    : Compile time = 74.103 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3520coupled_merge_kernelEPK4int2iiiPKNS0_13SamplerParamsEPKiS9_PiiiSA_Pf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3520coupled_merge_kernelEPK4int2iiiPKNS0_13SamplerParamsEPKiS9_PiiiSA_Pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 55 registers, used 0 barriers, 33808 bytes smem, 432 bytes cmem[0], 168 bytes cmem[2]
+ptxas info    : Compile time = 73.076 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3523coupled_penalize_kernelEPfiPKiiPKNS0_13SamplerParamsES4_ii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3523coupled_penalize_kernelEPfiPKiiPKNS0_13SamplerParamsES4_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 408 bytes cmem[0]
+ptxas info    : Compile time = 21.565 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3520coupled_stage_kernelEPKNS0_13SamplerParamsEPKiPS2_Piii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3520coupled_stage_kernelEPKNS0_13SamplerParamsEPKiPS2_Piii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 1 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 1.981 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3526sampler_split_merge_kernelEPK4int2iiNS0_13SamplerParamsEiPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3526sampler_split_merge_kernelEPK4int2iiNS0_13SamplerParamsEiPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers, 33792 bytes smem, 464 bytes cmem[0], 168 bytes cmem[2]
+ptxas info    : Compile time = 73.816 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3525sampler_split_part_kernelEPKfiPKiiNS0_13SamplerParamsEiiP4int2' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3525sampler_split_part_kernelEPKfiPKiiNS0_13SamplerParamsEiiP4int2
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 80 registers, used 1 barriers, 2560 bytes smem, 480 bytes cmem[0]
+ptxas info    : Compile time = 330.835 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524sampler_one_block_kernelEPKfiPKiiNS0_13SamplerParamsEPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3524sampler_one_block_kernelEPKfiPKiiNS0_13SamplerParamsEPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 1280 bytes smem, 472 bytes cmem[0], 168 bytes cmem[2]
+ptxas info    : Compile time = 98.512 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3514sampler_kernelEPKfiiPKiiNS0_13SamplerParamsEPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3514sampler_kernelEPKfiiPKiiNS0_13SamplerParamsEPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers, 768 bytes smem, 472 bytes cmem[0], 168 bytes cmem[2]
+ptxas info    : Compile time = 87.397 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3529sampler_greedy_cluster_kernelEPKfiPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3529sampler_greedy_cluster_kernelEPKfiPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 4 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.375 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3521sampler_greedy_kernelEPKfiPKiiNS0_13SamplerParamsEiiPi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels43_GLOBAL__N__582e7fd0_10_sampler_cu_71c05d3521sampler_greedy_kernelEPKfiPKiiNS0_13SamplerParamsEiiPi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 256 bytes smem, 480 bytes cmem[0]
+ptxas info    : Compile time = 31.228 ms
+ptxas info    : Compiling entry function '_ZN6strata7kernels25rrsw2_verify_merge_kernelEPK4int2iiNS0_13SamplerParamsEiiPKiiS6_Pi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata7kernels25rrsw2_verify_merge_kernelEPK4int2iiNS0_13SamplerParamsEiiPKiiS6_Pi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 44 registers, used 0 barriers, 34304 bytes smem, 488 bytes cmem[0], 88 bytes cmem[2]
+ptxas info    : Compile time = 164.745 ms
+[2/5] Linking CXX static library libstrata_kernels.a
+[3/5] Building CUDA object CMakeFiles/strata_qsa27b.dir/src/qsa27b/qsa27b_engine.cu.o
+nvcc warning : Support for offline compilation for architectures prior to '<compute/sm/lto>_75' will be removed in a future release (Use -Wno-deprecated-gpu-targets to suppress warning).
+ptxas info    : 24 bytes gmem, 16 bytes cmem[3], 8 bytes cmem[4]
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 136.654 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 152 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 138.955 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 151 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 135.608 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 148 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 148.680 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 143.438 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 151 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 145.346 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 145.070 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 147 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 152.242 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 120.559 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 152 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 122.907 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 151 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 121.262 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 148 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 134.320 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 132.931 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 151 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 132.170 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi512ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 132.565 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi512ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 145.456 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 110.334 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 113.776 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 110.512 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 112.381 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 160 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 118.620 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 161 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 122.634 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 161 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 121.081 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 161 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 120.979 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 105.365 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 113.606 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 105.069 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 105.317 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 164 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 113.787 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 115.088 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi384ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 165 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 115.486 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi384ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 162 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 113.709 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 94.242 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 152 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 93.858 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 93.823 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 147 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 93.372 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 147 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 98.981 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 101.852 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb0ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 148 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 101.895 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 144 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 103.325 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 89.058 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 152 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 90.882 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb0ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0]
+ptxas info    : Compile time = 89.330 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 147 registers, used 1 barriers, 440 bytes cmem[0]
+ptxas info    : Compile time = 89.473 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb1ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 149 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 96.687 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb0ELb1EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 152 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 100.469 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b28k_qsa_mla_decode_splitk_wmmaILi256ELb1ELb1ELb0ELb0EEEvPKfS3_PKhS5_S3_PKiS7_PfS8_S8_S7_iiifPKNS0_8TreeDescE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 150 registers, used 1 barriers, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 97.885 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_flash_wmmaILi256ELb1ELb1EEEvPKfS3_PKhS5_S3_PKiS7_P6__halfS7_iiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 145 registers, used 1 barriers, 440 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 101.862 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b15k_mla_small_bmmILb1EEEvPK6__halfS4_Pfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b15k_mla_small_bmmILb1EEEvPK6__halfS4_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 31 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 10.189 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_gather_embd_q8_0EPKhiPfi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_gather_embd_q8_0EPKhiPfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 380 bytes cmem[0]
+ptxas info    : Compile time = 1.403 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_hmma_verify_gemmINS0_10TraitIQ4XSEEEvPKhPK6__halfPfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_hmma_verify_gemmINS0_10TraitIQ4XSEEEvPKhPK6__halfPfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 82 registers, used 1 barriers, 18944 bytes smem, 388 bytes cmem[0]
+ptxas info    : Compile time = 32.254 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_hmma_verify_gemmINS0_8TraitQ5KEEEvPKhPK6__halfPfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_hmma_verify_gemmINS0_8TraitQ5KEEEvPKhPK6__halfPfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 82 registers, used 1 barriers, 21504 bytes smem, 388 bytes cmem[0]
+ptxas info    : Compile time = 35.083 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_hmma_verify_gemmINS0_8TraitQ4KEEEvPKhPK6__halfPfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_hmma_verify_gemmINS0_8TraitQ4KEEEvPKhPK6__halfPfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 82 registers, used 1 barriers, 19456 bytes smem, 388 bytes cmem[0]
+ptxas info    : Compile time = 32.984 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b12k_swiglu_f16EPKfS2_P6__halfl' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b12k_swiglu_f16EPKfS2_P6__halfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers, 384 bytes cmem[0]
+ptxas info    : Compile time = 4.735 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b15k_mla_small_bmmILb0EEEvPK6__halfS4_Pfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b15k_mla_small_bmmILb0EEEvPK6__halfS4_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 31 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 9.356 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mla_tc_causal_softmaxEPKfS2_P6__halfiiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mla_tc_causal_softmaxEPKfS2_P6__halfiiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 20 registers, used 1 barriers, 128 bytes smem, 396 bytes cmem[0]
+ptxas info    : Compile time = 12.862 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b16k_mla_tc_pack_qrEPKfP6__halfiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b16k_mla_tc_pack_qrEPKfP6__halfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers, 380 bytes cmem[0]
+ptxas info    : Compile time = 2.152 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_mla_tc_dequant_krEPKhP6__halfiiib' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_mla_tc_dequant_krEPKhP6__halfiiib
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 381 bytes cmem[0]
+ptxas info    : Compile time = 1.648 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_mla_tc_dequant_cEPKhP6__halfibi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_mla_tc_dequant_cEPKhP6__halfibi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers, 380 bytes cmem[0]
+ptxas info    : Compile time = 2.016 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b24k_dfly2_mla_corr_add_preEPKfS2_S2_S2_S2_S2_iiiifPf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b24k_dfly2_mla_corr_add_preEPKfS2_S2_S2_S2_S2_iiiifPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 1152 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 23.187 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b30k_dfly2_mla_lse_merge_blk_gateEPKfS2_S2_S2_S2_S2_Pfiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b30k_dfly2_mla_lse_merge_blk_gateEPKfS2_S2_S2_S2_S2_Pfiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 31 registers, used 1 barriers, 1152 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compile time = 28.986 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b25k_dfly2_mla_ctx_merge_lseEPKfS2_S2_P6__halfPfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b25k_dfly2_mla_ctx_merge_lseEPKfS2_S2_P6__halfPfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 37 registers, used 0 barriers, 408 bytes cmem[0]
+ptxas info    : Compile time = 15.690 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_dfly2_mla_ctx_partEPKfS2_PKhS4_S2_PKiiiiPfS7_S7_iiifbbi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_dfly2_mla_ctx_partEPKfS2_PKhS4_S2_PKiiiiPfS7_S7_iiifbbi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 1 barriers, 128 bytes smem, 464 bytes cmem[0]
+ptxas info    : Compile time = 40.432 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_dfly2_mla_pack_qEPKfPfP6__halfiiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_dfly2_mla_pack_qEPKfPfP6__halfiiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 17 registers, used 0 barriers, 396 bytes cmem[0]
+ptxas info    : Compile time = 2.992 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_mla_v_gate_unpackEPKfS2_Pfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_mla_v_gate_unpackEPKfS2_Pfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 20 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 4.726 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_mla_sparse_attn_mergeEPKfS2_S2_P6__halfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_mla_sparse_attn_mergeEPKfS2_S2_P6__halfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 0 barriers, 400 bytes cmem[0]
+ptxas info    : Compile time = 13.928 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_qsa_mla_splitk_merge_lseEPKfS2_S2_P6__halfPfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_qsa_mla_splitk_merge_lseEPKfS2_S2_P6__halfPfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 34 registers, used 1 barriers, 144 bytes smem, 408 bytes cmem[0], 24 bytes cmem[2]
+ptxas info    : Compile time = 13.102 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b31k_qsa_mla_sparse_attn_part_treeEPKfS2_PKhS4_S2_PKiS6_PfS7_S7_S6_PKNS0_8TreeDescEiiiiifbbi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b31k_qsa_mla_sparse_attn_part_treeEPKfS2_PKhS4_S2_PKiS6_PfS7_S7_S6_PKNS0_8TreeDescEiiiiifbbi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 128 bytes smem, 480 bytes cmem[0]
+ptxas info    : Compile time = 46.814 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_qsa_mla_sparse_attn_partEPKfS2_PKhS4_S2_PKiS6_PfS7_S7_S6_iiiiifbbi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_qsa_mla_sparse_attn_partEPKfS2_PKhS4_S2_PKiS6_PfS7_S7_S6_iiiiifbbi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 128 bytes smem, 472 bytes cmem[0]
+ptxas info    : Compile time = 41.646 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b21k_mla_kv_compact_treeEPhS1_PfiiibbiNS0_8TreePathE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b21k_mla_kv_compact_treeEPhS1_PfiiibbiNS0_8TreePathE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers, 432 bytes cmem[0]
+ptxas info    : Compile time = 4.263 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_mla_kv_write_treeEPKfS2_S2_S2_PhS3_PfPKiPKNS0_8TreeDescEiiiiiffbbi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_mla_kv_write_treeEPKfS2_S2_S2_PhS3_PfPKiPKNS0_8TreeDescEiiiiiffbbi
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 0 barriers, 32 bytes cumulative stack size, 460 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 30.291 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b14k_mla_kv_writeEPKfS2_S2_S2_PhS3_PfPKiiiiiiffbbi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b14k_mla_kv_writeEPKfS2_S2_S2_PhS3_PfPKiiiiiiffbbi
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 0 barriers, 32 bytes cumulative stack size, 452 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 29.661 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_f32_to_f16_flatEPKfP6__halfl' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_f32_to_f16_flatEPKfP6__halfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.734 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_mla_q_prep_treeEPKfS2_PfP6__halfS3_iiiiPKiPKNS0_8TreeDescEiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_mla_q_prep_treeEPKfS2_PfP6__halfS3_iiiiPKiPKNS0_8TreeDescEiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 436 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 20.700 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b12k_mla_q_prepEPKfS2_PfP6__halfS3_iiiiPKiiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b12k_mla_q_prepEPKfS2_PfP6__halfS3_iiiiPKiiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 30 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 428 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 20.293 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b21k_qsa_v2_trivial_topkEPiS1_PKiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b21k_qsa_v2_trivial_topkEPiS1_PKiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 384 bytes cmem[0]
+ptxas info    : Compile time = 1.299 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b25k_softmax_top2_prob_mergeEPKfS2_S2_PfS3_' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b25k_softmax_top2_prob_mergeEPKfS2_S2_PfS3_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 1 barriers, 16 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compile time = 4.102 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_argmax_top2_mergeEPKfPKiS2_S4_PiPfS5_S6_' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_argmax_top2_mergeEPKfPKiS2_S4_PiPfS5_S6_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 1 barriers, 32 bytes smem, 416 bytes cmem[0]
+ptxas info    : Compile time = 13.408 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_argmax_top2_partEPKfPfPiS3_S4_i' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_argmax_top2_partEPKfPfPiS3_S4_i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 1 barriers, 128 bytes smem, 396 bytes cmem[0]
+ptxas info    : Compile time = 27.039 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_softmax_prob_mergeEPKfPf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_softmax_prob_mergeEPKfPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 13 registers, used 1 barriers, 16 bytes smem, 368 bytes cmem[0]
+ptxas info    : Compile time = 3.685 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_softmax_sum_partEPKfS2_Pfi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_softmax_sum_partEPKfS2_Pfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 1 barriers, 32 bytes smem, 380 bytes cmem[0]
+ptxas info    : Compile time = 4.381 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b14k_argmax_mergeEPKfPKiPiPf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b14k_argmax_mergeEPKfPKiPiPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 1 barriers, 16 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compile time = 3.896 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b13k_argmax_partEPKfPfPii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b13k_argmax_partEPKfPfPii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 1 barriers, 64 bytes smem, 380 bytes cmem[0]
+ptxas info    : Compile time = 6.195 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mtp_flash_decode_partILi2ELi1ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mtp_flash_decode_partILi2ELi1ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 1968 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 44.959 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mtp_flash_decode_partILi2ELi2ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mtp_flash_decode_partILi2ELi2ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers, 1968 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 45.323 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mtp_flash_decode_partILi1ELi2ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mtp_flash_decode_partILi1ELi2ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 60 registers, used 1 barriers, 1968 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 45.754 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mtp_flash_decode_partILi1ELi1ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mtp_flash_decode_partILi1ELi1ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers, 1968 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 43.744 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b23k_mtp_flash_decode_partILi0ELi0ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b23k_mtp_flash_decode_partILi0ELi0ELi6EEEvPKfPKhS5_PfS6_S6_PKiiiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers, 1968 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 41.087 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_mtp_dense_attn_merge_f16EPKfS2_S2_S2_Pfi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_mtp_dense_attn_merge_f16EPKfS2_S2_S2_Pfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 0 barriers, 396 bytes cmem[0]
+ptxas info    : Compile time = 21.129 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b21k_attn_prep_mtp_quantEPKfS2_S2_S2_S2_PfS3_PhS4_iiiiPKiiffbbiiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b21k_attn_prep_mtp_quantEPKfS2_S2_S2_S2_PfS3_PhS4_iiiiPKiiffbbiiiii
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 29 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 484 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 39.820 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b25k_mtp_dense_attn_part_f16EPKfPK6__halfS5_PfS6_S6_PKiiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b25k_mtp_dense_attn_part_f16EPKfPK6__halfS5_PfS6_S6_PKiiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 27 registers, used 1 barriers, 1152 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compile time = 9.442 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_mtp_eh_concat_rmsEPKfS2_S2_S2_Pfif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_mtp_eh_concat_rmsEPKfS2_S2_S2_Pfif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 128 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compile time = 8.994 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b13k_argmax_probEPKfPiPfi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b13k_argmax_probEPKfPiPfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 17 registers, used 1 barriers, 192 bytes smem, 380 bytes cmem[0]
+ptxas info    : Compile time = 13.017 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b8k_argmaxEPKfPii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b8k_argmaxEPKfPii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 15 registers, used 1 barriers, 64 bytes smem, 372 bytes cmem[0]
+ptxas info    : Compile time = 6.295 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b22k_dfly2_corr_merge_preEPKfS2_S2_S2_S2_S2_S2_S2_iiiifPf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b22k_dfly2_corr_merge_preEPKfS2_S2_S2_S2_S2_S2_S2_iiiifPf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 31 registers, used 1 barriers, 1152 bytes smem, 448 bytes cmem[0]
+ptxas info    : Compile time = 29.554 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b25k_dfly2_corr_ctx_part_f16EPKfPK6__halfS5_PKiiiPfS8_S8_iiifS7_S7_' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b25k_dfly2_corr_ctx_part_f16EPKfPK6__halfS5_PKiiiPfS8_S8_iiifS7_S7_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 1 barriers, 1152 bytes smem, 448 bytes cmem[0]
+ptxas info    : Compile time = 52.480 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_dfly2_block_attn_part_f16EPKfPK6__halfS5_PKiiiS2_S2_iPfS8_S8_iiifS7_S7_' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_dfly2_block_attn_part_f16EPKfPK6__halfS5_PKiiiS2_S2_iPfS8_S8_iiifS7_S7_
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 34 registers, used 1 barriers, 1152 bytes smem, 472 bytes cmem[0]
+ptxas info    : Compile time = 69.654 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_dfly2_norm_ropeEPKfS2_PfiiiiffPKii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_dfly2_norm_ropeEPKfS2_PfiiiiffPKii
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 412 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 17.007 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_dfly2_prep_qkv_blkEPKfS2_S2_S2_S2_PfS3_S3_S3_iiiiiffPKi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_dfly2_prep_qkv_blkEPKfS2_S2_S2_S2_PfS3_S3_S3_iiiiiffPKi
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 464 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 20.201 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b27k_qsa_sparse_attn_merge_f16EPKfS2_S2_S2_Pf' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b27k_qsa_sparse_attn_merge_f16EPKfS2_S2_S2_Pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 31 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 11.282 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_qsa_sparse_attn_part_f16EPKfPK6__halfS5_PKiS7_PfS8_S8_S7_iiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_qsa_sparse_attn_part_f16EPKfPK6__halfS5_PKiS7_PfS8_S8_S7_iiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 35 registers, used 1 barriers, 1152 bytes smem, 444 bytes cmem[0]
+ptxas info    : Compile time = 35.959 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b24k_qsa_v2_idx_commit_treeEPK6__halfPS1_iiNS0_8TreePathE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b24k_qsa_v2_idx_commit_treeEPK6__halfPS1_iiNS0_8TreePathE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers, 412 bytes cmem[0]
+ptxas info    : Compile time = 4.530 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_qsa_v2_trivial_topk_treeEPiS1_PKiPKNS0_8TreeDescEii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_qsa_v2_trivial_topk_treeEPiS1_PKiPKNS0_8TreeDescEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 1.415 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b25k_qsa_v2_select_topk_treeEPKfPiS3_PKiPKNS0_8TreeDescEiiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b25k_qsa_v2_select_topk_treeEPKfPiS3_PKiPKNS0_8TreeDescEiiiii
+    64 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 64 bytes cumulative stack size, 8352 bytes smem, 412 bytes cmem[0]
+ptxas info    : Compile time = 82.086 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b26k_qsa_v2_score_decode_treeEPKfPK6__halfS5_PfPKiPKNS0_8TreeDescEii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b26k_qsa_v2_score_decode_treeEPKfPK6__halfS5_PfPKiPKNS0_8TreeDescEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 1 barriers, 16384 bytes smem, 408 bytes cmem[0]
+ptxas info    : Compile time = 16.801 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_qsa_v2_q_prep_treeEPKfS2_PfPKiPKNS0_8TreeDescEiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_qsa_v2_q_prep_treeEPKfS2_PfPKiPKNS0_8TreeDescEiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 32 bytes cumulative stack size, 640 bytes smem, 404 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 15.729 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_qsa_v2_k_pool_treeEPK6__halfS3_PKfPS1_PKiPKNS0_8TreeDescEiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_qsa_v2_k_pool_treeEPK6__halfS3_PKfPS1_PKiPKNS0_8TreeDescEiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 1 barriers, 32 bytes cumulative stack size, 640 bytes smem, 412 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 19.824 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b22k_qsa_v2_k_append_treeEPKfS2_P6__halfif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b22k_qsa_v2_k_append_treeEPKfS2_P6__halfif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 1 barriers, 128 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compile time = 4.066 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b20k_qsa_v2_select_topkEPKfPiS3_PKiiiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b20k_qsa_v2_select_topkEPKfPiS3_PKiiiiii
+    64 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 64 bytes cumulative stack size, 8352 bytes smem, 404 bytes cmem[0]
+ptxas info    : Compile time = 81.597 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b21k_qsa_v2_score_decodeEPKfPK6__halfPfPKiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b21k_qsa_v2_score_decodeEPKfPK6__halfPfPKiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 1 barriers, 16384 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compile time = 15.399 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_qsa_v2_score_wmmaEPKfPK6__halfPfPKiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_qsa_v2_score_wmmaEPKfPK6__halfPfPKiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 72 registers, used 1 barriers, 34816 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compile time = 35.128 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b14k_qsa_v2_scoreEPKfPK6__halfPfPKii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b14k_qsa_v2_scoreEPKfPK6__halfPfPKii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 27 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 8.853 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b15k_qsa_v2_q_prepEPKfS2_PfPKiiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b15k_qsa_v2_q_prepEPKfS2_PfPKiiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 32 bytes cumulative stack size, 640 bytes smem, 396 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 16.141 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b15k_qsa_v2_k_poolEPK6__halfPKfPS1_iiiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b15k_qsa_v2_k_poolEPK6__halfPKfPS1_iiiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 32 bytes cumulative stack size, 640 bytes smem, 396 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 16.313 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b19k_qsa_v2_k_pool_dynEPK6__halfPKfPS1_PKiiiiff' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b19k_qsa_v2_k_pool_dynEPK6__halfPKfPS1_PKiiiiff
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 23 registers, used 1 barriers, 32 bytes cumulative stack size, 640 bytes smem, 404 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 17.374 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_qsa_v2_k_appendEPKfS2_P6__halfPKiiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_qsa_v2_k_appendEPKfS2_P6__halfPKiiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 15 registers, used 1 barriers, 128 bytes smem, 396 bytes cmem[0]
+ptxas info    : Compile time = 4.253 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b15k_attn_prep_f16EPKfS2_S2_S2_S2_PfS3_P6__halfS5_iiiiPKiiffb' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b15k_attn_prep_f16EPKfS2_S2_S2_S2_PfS3_P6__halfS5_iiiiPKiiffb
+    32 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 28 registers, used 1 barriers, 32 bytes cumulative stack size, 1152 bytes smem, 461 bytes cmem[0], 8 bytes cmem[2]
+ptxas info    : Compile time = 20.624 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_gdn_rmsnorm_gateEPKfS2_S2_Pfif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_gdn_rmsnorm_gateEPKfS2_S2_Pfif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 19 registers, used 1 barriers, 16 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compile time = 6.308 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b14k_gdn_wy_recurEPfPK6__halfPKfS4_S4_S6_S6_S1_ii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b14k_gdn_wy_recurEPfPK6__halfPKfS4_S4_S6_S6_S1_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 129 registers, used 1 barriers, 45056 bytes smem, 424 bytes cmem[0]
+ptxas info    : Compile time = 49.798 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b13k_gdn_wy_prepEPKfS2_S2_P6__halfPfS4_S4_S5_S5_iiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b13k_gdn_wy_prepEPKfS2_S2_P6__halfPfS4_S4_S5_S5_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 106 registers, used 1 barriers, 27776 bytes smem, 440 bytes cmem[0]
+ptxas info    : Compile time = 38.347 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_gdn_seq_indexedEPfPKfiS3_S3_iiNS0_8TreePathE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_gdn_seq_indexedEPfPKfiS3_S3_iiNS0_8TreePathE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 64 registers, used 1 barriers, 2560 bytes smem, 436 bytes cmem[0]
+ptxas info    : Compile time = 19.350 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_conv_seq_indexedEPfPKfS3_S1_iifNS0_8TreePathE' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_conv_seq_indexedEPfPKfS3_S1_iifNS0_8TreePathE
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 35 registers, used 1 barriers, 16 bytes smem, 432 bytes cmem[0]
+ptxas info    : Compile time = 15.605 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b17k_gdn_tree_verifyEPKfS2_iS2_S2_S2_S2_fPfPKNS0_8TreeDescEii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b17k_gdn_tree_verifyEPKfS2_iS2_S2_S2_S2_fPfPKNS0_8TreeDescEii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 88 registers, used 1 barriers, 5184 bytes smem, 440 bytes cmem[0]
+ptxas info    : Compile time = 49.067 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_conv_tree_verifyEPKfS2_S2_PfPKNS0_8TreeDescEiif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_conv_tree_verifyEPKfS2_S2_PfPKNS0_8TreeDescEiif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 1 barriers, 16 bytes smem, 404 bytes cmem[0]
+ptxas info    : Compile time = 9.063 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b9k_gdn_seqEPfPKfiS3_S3_S3_S3_fS1_iiib' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b9k_gdn_seqEPfPKfiS3_S3_S3_S3_fS1_iiib
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 74 registers, used 1 barriers, 5184 bytes smem, 437 bytes cmem[0]
+ptxas info    : Compile time = 30.692 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b21k_attn_tc_unpack_gateEPKfS2_Pfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b21k_attn_tc_unpack_gateEPKfS2_Pfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 20 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 4.994 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b24k_attn_tc_causal_softmaxEPKfP6__halfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b24k_attn_tc_causal_softmaxEPKfP6__halfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 17 registers, used 1 barriers, 128 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compile time = 11.735 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b16k_attn_tc_pack_qEPKfP6__halfiiii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b16k_attn_tc_pack_qEPKfP6__halfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 18 registers, used 0 barriers, 384 bytes cmem[0]
+ptxas info    : Compile time = 2.406 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b18k_conv_hist_updateEPfPKfii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b18k_conv_hist_updateEPfPKfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.757 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b14k_conv_prefillEPKfS2_S2_Pfiifi' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b14k_conv_prefillEPKfS2_S2_Pfiifi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 24 registers, used 1 barriers, 16 bytes smem, 400 bytes cmem[0]
+ptxas info    : Compile time = 8.109 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b10k_conv_seqEPfPKfS3_S1_iifib' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b10k_conv_seqEPfPKfS3_S1_iifib
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 1 barriers, 16 bytes smem, 401 bytes cmem[0]
+ptxas info    : Compile time = 14.378 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b8k_gdn_gbEPfPKfS3_S1_ii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b8k_gdn_gbEPfPKfS3_S1_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers, 392 bytes cmem[0]
+ptxas info    : Compile time = 4.534 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b8k_gdn_abEPKfS2_S2_S2_S2_PfS3_ii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b8k_gdn_abEPKfS2_S2_S2_S2_PfS3_ii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 51 registers, used 0 barriers, 416 bytes cmem[0]
+ptxas info    : Compile time = 15.322 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b10k_gemv_f32EPKfS2_Pfii' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b10k_gemv_f32EPKfS2_Pfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 51 registers, used 0 barriers, 384 bytes cmem[0]
+ptxas info    : Compile time = 9.660 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b8k_to_f16EPKfP6__halfl' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b8k_to_f16EPKfP6__halfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 12 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.702 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b8k_swigluEPKfS2_Pfl' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b8k_swigluEPKfS2_Pfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 15 registers, used 0 barriers, 384 bytes cmem[0]
+ptxas info    : Compile time = 4.474 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b11k_add_gatedEPfPKfS3_S3_i' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b11k_add_gatedEPfPKfS3_S3_i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers, 388 bytes cmem[0]
+ptxas info    : Compile time = 0.678 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b5k_addEPfPKfl' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b5k_addEPfPKfl
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 376 bytes cmem[0]
+ptxas info    : Compile time = 0.711 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b9k_add_rmsEPfPKfS3_S1_if' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b9k_add_rmsEPfPKfS3_S1_if
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 17 registers, used 1 barriers, 128 bytes smem, 392 bytes cmem[0]
+ptxas info    : Compile time = 8.902 ms
+ptxas info    : Compiling entry function '_ZN6strata6qsa27b5k_rmsEPKfS2_Pfif' for 'sm_70'
+ptxas info    : Function properties for _ZN6strata6qsa27b5k_rmsEPKfS2_Pfif
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 17 registers, used 1 barriers, 128 bytes smem, 384 bytes cmem[0]
+ptxas info    : Compile time = 9.054 ms
+[4/5] Linking CXX static library libstrata_qsa27b.a
+[5/5] Linking CXX executable strata-qsa27b
