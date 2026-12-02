@@ -1,0 +1,142 @@
+{
+  "build_sm70": {
+    "status": "BUILD_OK_0_SPILLS",
+    "register_spills_bytes": 0
+  },
+  "g2_self_test": {
+    "status": "FORE_SELF_TEST PASS",
+    "ctx": 8192,
+    "gpu": 1,
+    "phases_passed": 8,
+    "details": [
+      {
+        "pos0": 64,
+        "mod4": 0,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 65,
+        "mod4": 1,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 66,
+        "mod4": 2,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 67,
+        "mod4": 3,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 2046,
+        "mod4": 2,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 2047,
+        "mod4": 3,
+        "long_idx": 0,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      },
+      {
+        "pos0": 2048,
+        "mod4": 0,
+        "long_idx": 1,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,258)"
+      },
+      {
+        "pos0": 2049,
+        "mod4": 1,
+        "long_idx": 1,
+        "checks": "G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(356,82)"
+      }
+    ]
+  },
+  "test_b_32k_greedy_p4": {
+    "gpu": 0,
+    "prompt": "/tmp/g0b_ja_prompt.tok",
+    "n_gen": 128,
+    "configs_passed": 8,
+    "all_exact_128_of_128": true,
+    "details": [
+      {
+        "config": "1a",
+        "parity": "128/128",
+        "summary": "prompt=169 (444.8 ms) | FoRE(1a) gen=128 (2353.6 ms, 53.96 tok/s) | rounds=50 accepted=62/95 mean_tau=2.240 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0"
+      },
+      {
+        "config": "1b",
+        "parity": "128/128",
+        "summary": "prompt=169 (462.8 ms) | FoRE(1b) gen=128 (1972.9 ms, 64.37 tok/s) | rounds=48 accepted=80/103 mean_tau=2.667 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0"
+      },
+      {
+        "config": "1b+vis",
+        "parity": "128/128",
+        "summary": "prompt=169 (444.2 ms) | FoRE(1b+vis) gen=128 (1927.4 ms, 65.89 tok/s) | rounds=46 accepted=82/104 mean_tau=2.783 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0"
+      },
+      {
+        "config": "2a(adapt)",
+        "parity": "128/128",
+        "summary": "prompt=169 (455.1 ms) | FoRE(2a) gen=128 (2110.6 ms, 60.17 tok/s) | rounds=47 accepted=81/124 mean_tau=2.723 forks=17 a_hits=2 b_hits=12 misses=3 b_bonus=16"
+      },
+      {
+        "config": "2a(forced)",
+        "parity": "128/128",
+        "summary": "prompt=169 (468.3 ms) | FoRE(2a) gen=128 (2317.5 ms, 54.80 tok/s) | rounds=47 accepted=81/153 mean_tau=2.723 forks=47 a_hits=30 b_hits=14 misses=3 b_bonus=19"
+      },
+      {
+        "config": "2a+vis(forced)",
+        "parity": "128/128",
+        "summary": "prompt=169 (449.6 ms) | FoRE(2a+vis) gen=128 (2466.7 ms, 51.48 tok/s) | rounds=47 accepted=81/155 mean_tau=2.723 forks=47 a_hits=30 b_hits=14 misses=3 b_bonus=19"
+      },
+      {
+        "config": "2a-mtp(adapt)",
+        "parity": "128/128",
+        "summary": "prompt=169 (444.5 ms) | FoRE(2a-mtp) gen=128 (1991.3 ms, 63.78 tok/s) | rounds=48 accepted=80/103 mean_tau=2.667 forks=1 a_hits=0 b_hits=1 misses=0 b_bonus=1"
+      },
+      {
+        "config": "2a-mtp(forced)",
+        "parity": "128/128",
+        "summary": "prompt=169 (460.5 ms) | FoRE(2a-mtp) gen=128 (2239.1 ms, 56.72 tok/s) | rounds=46 accepted=82/148 mean_tau=2.783 forks=43 a_hits=38 b_hits=5 misses=0 b_bonus=6"
+      }
+    ]
+  },
+  "test_c_sampled_and_serve_p4": {
+    "gpu": 0,
+    "sampled_configs_completed": 4,
+    "serve_resume_165": [
+      {
+        "config": "serve Ref",
+        "result": "t1=32 t2=32 resume=[165]"
+      },
+      {
+        "config": "serve 2a",
+        "result": "t1=32/32 t2=32/32 resume=[165]"
+      },
+      {
+        "config": "serve 2a-mtp",
+        "result": "t1=32/32 t2=32/32 resume=[165]"
+      }
+    ]
+  },
+  "job_a_32k_greedy_p5": {
+    "gpu": 0,
+    "n_gen": 256,
+    "configs_passed": 7,
+    "all_exact_256_of_256": true
+  },
+  "job_b_14prompts_multi_domain": {
+    "gpu": 0,
+    "prompts": 14,
+    "configs_compared_vs_plain": 5,
+    "exact_runs_passed": "70/70",
+    "total_tokens_verified": 17920
+  }
+}

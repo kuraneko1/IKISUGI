@@ -1,0 +1,38 @@
+=== 64K GREEDY n=32 (filled 65536 prompt) ===
+[64K | Plain] prompt=65536 (69556.2 ms) | gen=32 (835.5 ms, 37.10 tok/s)
+[64K | MTP_Q8] prompt=65536 (70227.9 ms) | MTP(k=5) gen=32 (996.9 ms, 31.10 tok/s) | rounds=12 accepted=13/37 mean_tau=2.083
+    PROFILE/MTP-round: mtp_layer=13.59 ms | head=5.07 ms | verify=45.79 ms | commit+kv=0.39 ms | sum=64.83 ms
+    strata-qsa27b: MTP adaptive back-off ran 8 plain tokens (plain_ema=28.59 ms/tok)
+[64K | DFly2_Q8_48Kv2] prompt=65536 (69822.8 ms) | DFly2 gen=32 (657.1 ms, 47.18 tok/s) | rounds=14 accepted=17/32 mean_tau=2.214
+    PROFILE/round: backbone=3.30 ms | corr(5x)=1.24 ms | draft_head(5x)=0.56 ms | verify(T=6)=41.53 ms | commit=0.19 ms | sum=46.83 ms
+[64K | FoRE_1b] prompt=65536 (70223.0 ms) | FoRE(1b) gen=32 (712.8 ms, 43.49 tok/s) | rounds=14 accepted=19/32 mean_tau=2.357 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b): bb=3.15 ms | mtp1=3.78 ms | corr=0.87 ms | head=1.70 ms | verify=40.57 ms | commit=0.76 ms | sum=50.83 ms
+[64K | FoRE_1b+vis] prompt=65536 (70246.5 ms) | FoRE(1b+vis) gen=32 (711.5 ms, 43.57 tok/s) | rounds=14 accepted=19/32 mean_tau=2.357 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b+vis): bb=3.15 ms | mtp1=3.77 ms | corr=0.87 ms | head=1.69 ms | verify=40.51 ms | commit=0.75 ms | sum=50.75 ms
+[64K | FoRE_2a(adapt)] prompt=65536 (70299.0 ms) | FoRE(2a) gen=32 (773.0 ms, 40.10 tok/s) | rounds=14 accepted=19/39 mean_tau=2.357 forks=6 a_hits=0 b_hits=4 misses=2 b_bonus=6
+    PROFILE/FoRE-round(2a): bb=3.16 ms | mtp1=1.95 ms | corr=1.45 ms | head=1.42 ms | verify=46.00 ms | commit=0.68 ms | sum=54.66 ms
+[64K | FoRE_2a-mtp(adapt)] prompt=65536 (70207.9 ms) | FoRE(2a-mtp) gen=32 (664.1 ms, 46.68 tok/s) | rounds=13 accepted=20/28 mean_tau=2.538 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(2a-mtp): bb=3.15 ms | mtp1=3.91 ms | corr=0.82 ms | head=1.69 ms | verify=40.85 ms | commit=0.59 ms | sum=51.01 ms
+[64K | FoRE_2a-mtp(adapt+vis)] prompt=65536 (70198.2 ms) | FoRE(2a-mtp+vis) gen=32 (661.7 ms, 46.85 tok/s) | rounds=13 accepted=20/29 mean_tau=2.538 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(2a-mtp+vis): bb=3.16 ms | mtp1=3.94 ms | corr=0.85 ms | head=1.71 ms | verify=40.57 ms | commit=0.59 ms | sum=50.82 ms
+=== 1M GREEDY n=64 (ctx=1048576) ===
+[1M | DFly2_Q8_48Kv2] prompt=169 (446.8 ms) | DFly2 gen=64 (1303.3 ms, 48.34 tok/s) | rounds=23 accepted=24/41 mean_tau=2.043
+    strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.00 GiB weights in 4.92s (16.02 GiB VRAM free)
+    strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=1048576 -> 7.88 GiB KV)
+    strata-qsa27b: engine ready (ctx=1048576, chunk=512, 5.72 GiB VRAM free)
+    PROFILE/round: backbone=3.01 ms | corr(5x)=1.02 ms | draft_head(5x)=0.49 ms | verify(T=6)=34.45 ms | commit=0.17 ms | sum=39.14 ms
+[1M | FoRE_1b] prompt=169 (441.8 ms) | FoRE(1b) gen=64 (994.4 ms, 63.35 tok/s) | rounds=23 accepted=41/53 mean_tau=2.783 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.10s (15.69 GiB VRAM free)
+    strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=1048576 -> 7.88 GiB KV)
+    strata-qsa27b: engine ready (ctx=1048576, chunk=512, 3.23 GiB VRAM free)
+    PROFILE/FoRE-round(1b): bb=2.85 ms | mtp1=0.97 ms | corr=0.81 ms | head=1.68 ms | verify=36.13 ms | commit=0.73 ms | sum=43.17 ms
+[1M | FoRE_2a(adapt)] prompt=169 (441.6 ms) | FoRE(2a) gen=64 (1043.3 ms, 60.38 tok/s) | rounds=22 accepted=42/60 mean_tau=2.909 forks=9 a_hits=1 b_hits=7 misses=1 b_bonus=9
+    strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.10s (15.69 GiB VRAM free)
+    strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=1048576 -> 7.88 GiB KV)
+    strata-qsa27b: engine ready (ctx=1048576, chunk=512, 3.23 GiB VRAM free)
+    PROFILE/FoRE-round(2a): bb=2.85 ms | mtp1=0.33 ms | corr=1.34 ms | head=1.42 ms | verify=40.20 ms | commit=0.69 ms | sum=46.84 ms
+[1M | FoRE_2a-mtp(adapt)] prompt=169 (461.2 ms) | FoRE(2a-mtp) gen=64 (1006.0 ms, 62.62 tok/s) | rounds=23 accepted=41/53 mean_tau=2.783 forks=1 a_hits=0 b_hits=1 misses=0 b_bonus=1
+    strata-qsa27b: loaded 64 layers (48 GDN + 16 QSA v2), 15.33 GiB weights in 5.13s (15.69 GiB VRAM free)
+    strata-qsa27b: QSA-MLA enabled (avg_rank=384.0, max_rank=512, dr=4, kv=Q4_0, krope=Q8_0, ctx=1048576 -> 7.88 GiB KV)
+    strata-qsa27b: engine ready (ctx=1048576, chunk=512, 3.23 GiB VRAM free)
+    PROFILE/FoRE-round(2a-mtp): bb=2.85 ms | mtp1=1.19 ms | corr=0.81 ms | head=1.70 ms | verify=36.63 ms | commit=0.50 ms | sum=43.68 ms

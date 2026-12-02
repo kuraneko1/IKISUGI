@@ -1,0 +1,66 @@
+=== 32K GREEDY n=256 ===
+[GREEDY | Plain] prompt=169 (457.9 ms) | gen=256 (6311.5 ms, 40.40 tok/s)
+[GREEDY | MTP_Q8] prompt=169 (457.7 ms) | MTP(k=5) gen=256 (3772.5 ms, 67.59 tok/s) | rounds=76 accepted=172/229 mean_tau=3.263
+    PROFILE/MTP-round: mtp_layer=2.45 ms | head=5.07 ms | verify=39.02 ms | commit+kv=0.39 ms | sum=46.92 ms
+    strata-qsa27b: MTP adaptive back-off ran 8 plain tokens (plain_ema=26.95 ms/tok)
+[GREEDY | DFly2_Q8_48Kv2] prompt=169 (458.0 ms) | DFly2 gen=256 (5025.3 ms, 50.74 tok/s) | rounds=100 accepted=100/163 mean_tau=2.000
+    PROFILE/round: backbone=2.99 ms | corr(5x)=0.95 ms | draft_head(5x)=0.46 ms | verify(T=6)=31.68 ms | commit=0.18 ms | sum=36.26 ms
+    strata-qsa27b: adaptive back-off ran 56 plain tokens (plain_ema=24.86 ms/tok)
+[GREEDY | FoRE_1a] prompt=169 (446.0 ms) | FoRE(1a) gen=256 (5076.2 ms, 50.23 tok/s) | rounds=100 accepted=100/163 mean_tau=2.000 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1a): bb=2.83 ms | mtp1=0.00 ms | corr=0.94 ms | head=0.46 ms | verify=31.51 ms | commit=0.44 ms | sum=36.18 ms
+    strata-qsa27b: FoRE adaptive back-off ran 56 plain tokens (plain_ema=24.96 ms/tok)
+[GREEDY | FoRE_1b] prompt=169 (448.7 ms) | FoRE(1b) gen=256 (4203.9 ms, 60.66 tok/s) | rounds=100 accepted=148/204 mean_tau=2.480 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b): bb=2.83 ms | mtp1=0.98 ms | corr=0.72 ms | head=1.64 ms | verify=33.10 ms | commit=0.66 ms | sum=39.93 ms
+    strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.70 ms/tok)
+[GREEDY | FoRE_1b+vis] prompt=169 (464.9 ms) | FoRE(1b+vis) gen=256 (4206.2 ms, 60.63 tok/s) | rounds=100 accepted=148/203 mean_tau=2.480 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b+vis): bb=2.84 ms | mtp1=0.99 ms | corr=0.72 ms | head=1.64 ms | verify=33.08 ms | commit=0.66 ms | sum=39.94 ms
+    strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.80 ms/tok)
+[GREEDY | FoRE_2a(adapt)] prompt=169 (451.7 ms) | FoRE(2a) gen=256 (4643.6 ms, 54.91 tok/s) | rounds=98 accepted=142/248 mean_tau=2.449 forks=40 a_hits=5 b_hits=26 misses=9 b_bonus=37
+    PROFILE/FoRE-round(2a): bb=2.83 ms | mtp1=0.29 ms | corr=1.27 ms | head=1.29 ms | verify=36.37 ms | commit=0.57 ms | sum=42.63 ms
+    strata-qsa27b: FoRE adaptive back-off ran 16 plain tokens (plain_ema=25.43 ms/tok)
+[GREEDY | FoRE_2a(adapt+sl)] prompt=169 (445.4 ms) | FoRE(2a) gen=256 (4715.2 ms, 54.08 tok/s) | rounds=99 accepted=133/232 mean_tau=2.343 forks=35 a_hits=3 b_hits=23 misses=9 b_bonus=34
+    PROFILE/FoRE-round(2a): bb=2.83 ms | mtp1=0.30 ms | corr=1.20 ms | head=0.70 ms | verify=35.33 ms | commit=0.54 ms | sum=40.89 ms
+    strata-qsa27b: FoRE adaptive back-off ran 24 plain tokens (plain_ema=25.05 ms/tok)
+[GREEDY | FoRE_2a(forced)] prompt=169 (459.6 ms) | FoRE(2a) gen=256 (4880.9 ms, 52.24 tok/s) | rounds=101 accepted=155/323 mean_tau=2.535 forks=101 a_hits=57 b_hits=34 misses=10 b_bonus=48
+    PROFILE/FoRE-round(2a): bb=2.83 ms | mtp1=0.56 ms | corr=1.52 ms | head=2.05 ms | verify=40.13 ms | commit=0.76 ms | sum=47.85 ms
+[GREEDY | FoRE_2a-mtp(adapt)] prompt=169 (443.2 ms) | FoRE(2a-mtp) gen=256 (4167.6 ms, 61.19 tok/s) | rounds=102 accepted=154/214 mean_tau=2.510 forks=12 a_hits=5 b_hits=7 misses=0 b_bonus=9
+    PROFILE/FoRE-round(2a-mtp): bb=2.83 ms | mtp1=1.23 ms | corr=0.75 ms | head=1.67 ms | verify=33.90 ms | commit=0.43 ms | sum=40.80 ms
+[GREEDY | FoRE_2a-mtp(adapt+sl)] prompt=169 (450.3 ms) | FoRE(2a-mtp) gen=256 (4234.9 ms, 60.21 tok/s) | rounds=104 accepted=144/203 mean_tau=2.385 forks=9 a_hits=5 b_hits=3 misses=1 b_bonus=3
+    PROFILE/FoRE-round(2a-mtp): bb=2.64 ms | mtp1=1.25 ms | corr=0.67 ms | head=0.55 ms | verify=33.19 ms | commit=0.40 ms | sum=38.69 ms
+    strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.86 ms/tok)
+[GREEDY | FoRE_2a-mtp(adapt+vis)] prompt=169 (453.0 ms) | FoRE(2a-mtp+vis) gen=256 (4202.2 ms, 60.68 tok/s) | rounds=101 accepted=155/218 mean_tau=2.535 forks=12 a_hits=5 b_hits=7 misses=0 b_bonus=9
+    PROFILE/FoRE-round(2a-mtp+vis): bb=3.17 ms | mtp1=1.24 ms | corr=0.77 ms | head=1.68 ms | verify=34.26 ms | commit=0.43 ms | sum=41.54 ms
+=== 32K SAMPLED n=256 ===
+[SAMPLED | Plain] prompt=169 (460.4 ms) | gen=256 (6336.9 ms, 40.24 tok/s)
+[SAMPLED | MTP_Q8] prompt=169 (458.9 ms) | MTP(k=5) gen=256 (3972.4 ms, 64.19 tok/s) | rounds=75 accepted=181/283 mean_tau=3.413
+    PROFILE/MTP-round: mtp_layer=2.69 ms | head=6.39 ms | verify=43.49 ms | commit+kv=0.40 ms | sum=52.96 ms
+[SAMPLED | DFly2_Q8_48Kv2] prompt=169 (441.9 ms) | DFly2 gen=256 (5711.0 ms, 44.65 tok/s) | rounds=102 accepted=89/248 mean_tau=1.873
+    PROFILE/round: backbone=2.98 ms | corr(5x)=1.23 ms | draft_head(5x)=1.10 ms | verify(T=6)=34.75 ms | commit=0.17 ms | sum=40.24 ms
+    strata-qsa27b: adaptive back-off ran 64 plain tokens (plain_ema=24.94 ms/tok)
+[SAMPLED | FoRE_1a] prompt=169 (467.5 ms) | FoRE(1a) gen=256 (5237.1 ms, 48.69 tok/s) | rounds=106 accepted=117/274 mean_tau=2.104 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1a): bb=2.83 ms | mtp1=0.00 ms | corr=1.27 ms | head=1.14 ms | verify=35.49 ms | commit=0.47 ms | sum=41.20 ms
+    strata-qsa27b: FoRE adaptive back-off ran 32 plain tokens (plain_ema=25.04 ms/tok)
+[SAMPLED | FoRE_1b] prompt=169 (449.7 ms) | FoRE(1b) gen=256 (4889.6 ms, 52.15 tok/s) | rounds=95 accepted=136/271 mean_tau=2.432 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b): bb=2.84 ms | mtp1=0.97 ms | corr=1.01 ms | head=2.34 ms | verify=37.22 ms | commit=0.66 ms | sum=45.04 ms
+    strata-qsa27b: FoRE adaptive back-off ran 24 plain tokens (plain_ema=25.06 ms/tok)
+[SAMPLED | FoRE_1b+vis] prompt=169 (446.0 ms) | FoRE(1b+vis) gen=256 (4986.2 ms, 51.14 tok/s) | rounds=86 accepted=129/258 mean_tau=2.500 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+    PROFILE/FoRE-round(1b+vis): bb=2.84 ms | mtp1=1.01 ms | corr=1.06 ms | head=2.38 ms | verify=38.31 ms | commit=0.65 ms | sum=46.24 ms
+    strata-qsa27b: FoRE adaptive back-off ran 40 plain tokens (plain_ema=24.92 ms/tok)
+[SAMPLED | FoRE_2a(adapt)] prompt=169 (472.0 ms) | FoRE(2a) gen=256 (5944.8 ms, 42.89 tok/s) | rounds=95 accepted=105/300 mean_tau=2.105 forks=30 a_hits=3 b_hits=18 misses=9 b_bonus=28
+    PROFILE/FoRE-round(2a): bb=2.84 ms | mtp1=0.22 ms | corr=1.50 ms | head=1.86 ms | verify=40.24 ms | commit=0.52 ms | sum=47.18 ms
+    strata-qsa27b: FoRE adaptive back-off ran 56 plain tokens (plain_ema=25.00 ms/tok)
+[SAMPLED | FoRE_2a(adapt+sl)] prompt=169 (447.1 ms) | FoRE(2a) gen=256 (5577.4 ms, 45.72 tok/s) | rounds=89 accepted=112/276 mean_tau=2.258 forks=24 a_hits=3 b_hits=14 misses=7 b_bonus=21
+    PROFILE/FoRE-round(2a): bb=2.83 ms | mtp1=0.18 ms | corr=1.48 ms | head=1.40 ms | verify=39.85 ms | commit=0.50 ms | sum=46.25 ms
+    strata-qsa27b: FoRE adaptive back-off ran 56 plain tokens (plain_ema=24.97 ms/tok)
+[SAMPLED | FoRE_2a(forced)] prompt=169 (452.7 ms) | FoRE(2a) gen=256 (6307.9 ms, 40.43 tok/s) | rounds=72 accepted=105/335 mean_tau=2.458 forks=56 a_hits=24 b_hits=25 misses=7 b_bonus=38
+    PROFILE/FoRE-round(2a): bb=2.83 ms | mtp1=0.44 ms | corr=2.00 ms | head=2.82 ms | verify=50.53 ms | commit=0.71 ms | sum=59.33 ms
+    strata-qsa27b: FoRE adaptive back-off ran 80 plain tokens (plain_ema=24.92 ms/tok)
+[SAMPLED | FoRE_2a-mtp(adapt)] prompt=169 (473.3 ms) | FoRE(2a-mtp) gen=256 (5193.7 ms, 49.10 tok/s) | rounds=107 accepted=141/326 mean_tau=2.318 forks=14 a_hits=9 b_hits=2 misses=3 b_bonus=2
+    PROFILE/FoRE-round(2a-mtp): bb=2.83 ms | mtp1=0.95 ms | corr=1.08 ms | head=2.28 ms | verify=38.74 ms | commit=0.65 ms | sum=46.54 ms
+    strata-qsa27b: FoRE adaptive back-off ran 8 plain tokens (plain_ema=26.96 ms/tok)
+[SAMPLED | FoRE_2a-mtp(adapt+sl)] prompt=169 (450.7 ms) | FoRE(2a-mtp) gen=256 (5178.7 ms, 49.24 tok/s) | rounds=101 accepted=132/303 mean_tau=2.307 forks=18 a_hits=5 b_hits=4 misses=9 b_bonus=7
+    PROFILE/FoRE-round(2a-mtp): bb=2.83 ms | mtp1=0.96 ms | corr=1.06 ms | head=1.17 ms | verify=38.54 ms | commit=0.65 ms | sum=45.21 ms
+    strata-qsa27b: FoRE adaptive back-off ran 24 plain tokens (plain_ema=25.12 ms/tok)
+[SAMPLED | FoRE_2a-mtp(adapt+vis)] prompt=169 (445.0 ms) | FoRE(2a-mtp+vis) gen=256 (5422.6 ms, 47.03 tok/s) | rounds=88 accepted=128/303 mean_tau=2.455 forks=16 a_hits=9 b_hits=2 misses=5 b_bonus=2
+    PROFILE/FoRE-round(2a-mtp+vis): bb=3.36 ms | mtp1=0.96 ms | corr=1.21 ms | head=2.40 ms | verify=41.55 ms | commit=0.67 ms | sum=50.14 ms
+    strata-qsa27b: FoRE adaptive back-off ran 40 plain tokens (plain_ema=24.99 ms/tok)

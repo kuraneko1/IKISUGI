@@ -1,0 +1,17 @@
+[REF Plain Greedy] prompt=169 (473.6 ms) | gen=128 (3143.7 ms, 40.40 tok/s)
+[Test B 1a] parity=128/128 | prompt=169 (444.8 ms) | FoRE(1a) gen=128 (2353.6 ms, 53.96 tok/s) | rounds=50 accepted=62/95 mean_tau=2.240 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+[Test B 1b] parity=128/128 | prompt=169 (462.8 ms) | FoRE(1b) gen=128 (1972.9 ms, 64.37 tok/s) | rounds=48 accepted=80/103 mean_tau=2.667 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+[Test B 1b+vis] parity=128/128 | prompt=169 (444.2 ms) | FoRE(1b+vis) gen=128 (1927.4 ms, 65.89 tok/s) | rounds=46 accepted=82/104 mean_tau=2.783 forks=0 a_hits=0 b_hits=0 misses=0 b_bonus=0
+[Test B 2a(adapt)] parity=128/128 | prompt=169 (455.1 ms) | FoRE(2a) gen=128 (2110.6 ms, 60.17 tok/s) | rounds=47 accepted=81/124 mean_tau=2.723 forks=17 a_hits=2 b_hits=12 misses=3 b_bonus=16
+[Test B 2a(forced)] parity=128/128 | prompt=169 (468.3 ms) | FoRE(2a) gen=128 (2317.5 ms, 54.80 tok/s) | rounds=47 accepted=81/153 mean_tau=2.723 forks=47 a_hits=30 b_hits=14 misses=3 b_bonus=19
+[Test B 2a+vis(forced)] parity=128/128 | prompt=169 (449.6 ms) | FoRE(2a+vis) gen=128 (2466.7 ms, 51.48 tok/s) | rounds=47 accepted=81/155 mean_tau=2.723 forks=47 a_hits=30 b_hits=14 misses=3 b_bonus=19
+[Test B 2a-mtp(adapt)] parity=128/128 | prompt=169 (444.5 ms) | FoRE(2a-mtp) gen=128 (1991.3 ms, 63.78 tok/s) | rounds=48 accepted=80/103 mean_tau=2.667 forks=1 a_hits=0 b_hits=1 misses=0 b_bonus=1
+[Test B 2a-mtp(forced)] parity=128/128 | prompt=169 (460.5 ms) | FoRE(2a-mtp) gen=128 (2239.1 ms, 56.72 tok/s) | rounds=46 accepted=82/148 mean_tau=2.783 forks=43 a_hits=38 b_hits=5 misses=0 b_bonus=6
+[Test C 2a(adapt)+samp] len=128 | prompt=169 (445.3 ms) | FoRE(2a) gen=128 (2874.6 ms, 44.18 tok/s) | rounds=48 accepted=64/175 mean_tau=2.333 forks=11 a_hits=1 b_hits=7 misses=3 b_bonus=10
+[Test C 2a(forced)+samp] len=128 | prompt=169 (449.8 ms) | FoRE(2a) gen=128 (2727.8 ms, 46.56 tok/s) | rounds=40 accepted=79/202 mean_tau=2.975 forks=28 a_hits=16 b_hits=12 misses=0 b_bonus=21
+[Test C 2a-mtp(adapt)+samp] len=128 | prompt=169 (457.2 ms) | FoRE(2a-mtp) gen=128 (2497.3 ms, 50.86 tok/s) | rounds=42 accepted=70/147 mean_tau=2.667 forks=1 a_hits=0 b_hits=0 misses=1 b_bonus=0
+[Test C 2a-mtp(forced)+samp] len=128 | prompt=169 (449.2 ms) | FoRE(2a-mtp) gen=128 (3315.2 ms, 38.31 tok/s) | rounds=37 accepted=68/254 mean_tau=2.838 forks=37 a_hits=33 b_hits=2 misses=2 b_bonus=4
+[Test C serve Ref] t1=32 t2=32 resume=[165]
+[Test C serve 2a] t1=32/32 t2=32/32 resume=[165]
+[Test C serve 2a-mtp] t1=32/32 t2=32/32 resume=[165]
+ALL TEST B + TEST C PASSED

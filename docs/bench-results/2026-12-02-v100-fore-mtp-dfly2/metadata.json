@@ -1,0 +1,57 @@
+{
+  "experiment_date": "2026-12-02",
+  "branch": "feat/fore-mtp-dfly2",
+  "code_commit": "f16e1996b0d0f9896d68c78183c9eb9023aebcc3",
+  "phase0_base_commit": "9bd6b5e",
+  "design_pr": "kuraneko1/qsa-mla#8 (v2.1, APPROVE/GO)",
+  "host": "z170-desktop1729",
+  "gpus": {
+    "gpu0": "Tesla V100-PCIE-32GB",
+    "gpu1": "Tesla PG500-216 (32GB)"
+  },
+  "cuda_arch": "sm_70",
+  "binary": "/home/ryu/projects/IKISUGI-phase0/engine/build-sm70/strata-qsa27b",
+  "model": {
+    "path": "/mnt/data2/qsa27b/gguf/mla/Qwen3.8-27B-QSA-MLA-B4-merged-UD-Q4_K_M-Q8W.gguf",
+    "layers": "48 GDN + 16 QSA v2 (avg_rank=384.0, max_rank=512, kv=Q4_0, krope=Q8_0) + native MTP blk.64 (Q6_K/Q8_0)"
+  },
+  "drafters": {
+    "draft_vocab": "/mnt/data2/qsa27b/draft_vocab_48k_v2.txt",
+    "dfly2_p4": "/mnt/data2/qsa27b/dfly2-runs/dfly2-p4/best.safetensors",
+    "dfly2_p5": {
+      "path": "/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/best.safetensors",
+      "sha256": "cf9ebe63b301d6106d9555dae2b346360887d82d9f4eea065416527053afb4c5",
+      "step": 1500,
+      "last_loss": 0.9470033049583435,
+      "best_tau_eval": 3.2926297535893854
+    }
+  },
+  "datasets": {
+    "ja_prompt_32k": {
+      "path": "/tmp/g0b_ja_prompt.tok",
+      "tokens": 169
+    },
+    "filled_64k": {
+      "path": "/tmp/phase0_64k.tok",
+      "tokens": 65536
+    },
+    "multi_domain_14": {
+      "path": "/mnt/data2/qsa27b/dfly2-runs/dfly2-p5/prompts_p5_14.json",
+      "prompts": 14,
+      "n_gen": 256
+    }
+  },
+  "artifacts": {
+    "longctx_csv_rows": 58,
+    "prompts14_csv_rows": 84,
+    "domain_summary_csv_rows": 42,
+    "raw_logs": [
+      "01_build_and_g2_selftest.txt",
+      "02_parity_testB_testC.txt",
+      "03_bench_32k_p4.txt",
+      "04_bench_64k_1m_p4.txt",
+      "05_bench_32k_64k_1m_p5.txt",
+      "06_bench_14prompts_p4_vs_p5.txt"
+    ]
+  }
+}
