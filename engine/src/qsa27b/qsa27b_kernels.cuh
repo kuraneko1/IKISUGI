@@ -2494,6 +2494,297 @@ inline void launch_mtp_flash_decode_part(
     }
 }
 
+// ---- Hybrid Quantized QSA-GQA Kernels (Phase 3) ----
+
+__global__ void k_gqa_prep_quant(
+    const float* __restrict__ qg, const float* __restrict__ kx, const float* __restrict__ vx,
+    const float* __restrict__ qw, const float* __restrict__ kw,
+    float* __restrict__ q, float* __restrict__ gate, uint8_t* __restrict__ kc, uint8_t* __restrict__ vc,
+    int H, int HKV, int HD, int n_rot,
+    const int32_t* __restrict__ d_pos, const TreeDesc* __restrict__ td,
+    int ctx, float base, float eps, int k_fmt, int v_fmt) {
+    const int pos0 = *d_pos;
+    __shared__ float sh[32];
+    __shared__ float buf[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int rope_pos = td ? (pos0 + (int) td->depth[t]) : (pos0 + t);
+    const int kv_slot = pos0 + t;
+    const bool isq = head < H;
+    const int kh = head - H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + kh) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.0f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const float theta = (float) rope_pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else if (kv_slot >= 0 && kv_slot < ctx) {
+        mtp_write_kv_vec(v, kc, kh, kv_slot, ctx, HD, k_fmt, i);
+        const float vv = vx[((size_t) t * HKV + kh) * HD + i];
+        mtp_write_kv_vec(vv, vc, kh, kv_slot, ctx, HD, v_fmt, i);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_gqa_kv_compact_tree(
+    uint8_t* __restrict__ kc, uint8_t* __restrict__ vc,
+    int pos0, int ctx, int HKV, int HD, int k_fmt, int v_fmt, TreePath path) {
+    const int kvh = blockIdx.x;
+    if (kvh >= HKV) return;
+    const int tid = threadIdx.x;
+    const size_t k_rb = mtp_kv_row_bytes(k_fmt, HD);
+    const size_t v_rb = mtp_kv_row_bytes(v_fmt, HD);
+    for (int k = 1; k < path.n_kept; ++k) {
+        const int src_node = path.node[k];
+        if (src_node != k) {
+            const int src_p = pos0 + src_node;
+            const int dst_p = pos0 + k;
+            if (src_p >= 0 && src_p < ctx && dst_p >= 0 && dst_p < ctx) {
+                const uint8_t* ks = kc + ((size_t) kvh * ctx + src_p) * k_rb;
+                uint8_t* kd = kc + ((size_t) kvh * ctx + dst_p) * k_rb;
+                for (size_t i = (size_t) tid; i < k_rb; i += blockDim.x) kd[i] = ks[i];
+                const uint8_t* vs = vc + ((size_t) kvh * ctx + src_p) * v_rb;
+                uint8_t* vd = vc + ((size_t) kvh * ctx + dst_p) * v_rb;
+                for (size_t i = (size_t) tid; i < v_rb; i += blockDim.x) vd[i] = vs[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int K_FMT, int V_FMT, bool IS_TREE, bool IS_DENSE, int G = 6>
+__global__ void __launch_bounds__(256, 3)
+k_gqa_attn_part_quant(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ kc,
+    const uint8_t* __restrict__ vc,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    float* __restrict__ pacc,
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    const int32_t* __restrict__ d_pos,
+    const TreeDesc* __restrict__ td,
+    int H, int HKV, int ctx, int top_k, int n_splits, float scale) {
+    constexpr int HD = 256;
+    constexpr int kTile = 4;
+    const int sp = blockIdx.x;
+    const int by = blockIdx.y;
+    const int t = by / HKV;
+    const int kvh = by % HKV;
+    const int i = threadIdx.x;
+    const int warp = i >> 5;
+    const int lane = i & 31;
+
+    const int pos0 = *d_pos;
+    const int pos = IS_TREE ? (pos0 + (int) td->depth[t]) : (pos0 + t);
+    int n_blks_tok = 0, tail_start = 0, n_kv = pos + 1;
+    const int32_t* blks = nullptr;
+    if constexpr (!IS_DENSE) {
+        const int n_sel = n_sel_arr[t];
+        n_blks_tok = n_sel * kQsaBlock;
+        tail_start = (pos / kQsaBlock) * kQsaBlock;
+        n_kv = n_blks_tok + (pos - tail_start + 1);
+        blks = top_blocks + (size_t) t * top_k;
+    }
+
+    const int chunk = (n_kv + n_splits - 1) / n_splits;
+    const int j_start = min(n_kv, sp * chunk);
+    const int j_end = min(n_kv, j_start + chunk);
+    if (j_start >= j_end) {
+        if (i < G) {
+            const int h = kvh * G + i;
+            const size_t out_idx = ((size_t) t * H + h) * n_splits + sp;
+            pm[out_idx] = -1e30f;
+            pl[out_idx] = 0.0f;
+        }
+        return;
+    }
+
+    float q_reg[G];
+    float acc[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const int h = kvh * G + g;
+        q_reg[g] = q[((size_t) t * H + h) * HD + i];
+        acc[g] = 0.0f;
+    }
+
+    const size_t k_row_bytes = mtp_kv_row_bytes(K_FMT, HD);
+    const size_t v_row_bytes = mtp_kv_row_bytes(V_FMT, HD);
+    const uint8_t* Kh = kc + (size_t) kvh * ctx * k_row_bytes;
+    const uint8_t* Vh = vc + (size_t) kvh * ctx * v_row_bytes;
+
+    __shared__ float sh_dot[2][kTile][G][8];
+    __shared__ float sh_e1[2][kTile][G];
+    __shared__ float sh_e2[2][kTile][G];
+    __shared__ int32_t sh_p[2][kTile];
+    __shared__ float sh_m[G];
+    __shared__ float sh_l[G];
+    int buf = 0;
+
+    if (i < G) {
+        sh_m[i] = -INFINITY;
+        sh_l[i] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int j0 = j_start; j0 < j_end; j0 += kTile) {
+        if (i < kTile) {
+            const int j = j0 + i;
+            int p = -1;
+            if (j < j_end) {
+                int p_log;
+                if constexpr (IS_DENSE) {
+                    p_log = j;
+                } else {
+                    p_log = (j < n_blks_tok)
+                        ? (__ldg(blks + (j >> 2)) * kQsaBlock + (j & 3))
+                        : (tail_start + (j - n_blks_tok));
+                }
+                if (p_log <= pos) {
+                    if constexpr (IS_TREE) {
+                        if (p_log >= pos0) {
+                            const int anc = (int) td->anc_at_depth[t][p_log - pos0];
+                            p = (anc >= 0 && (pos0 + anc) < ctx) ? (pos0 + anc) : -1;
+                        } else {
+                            p = p_log;
+                        }
+                    } else {
+                        p = p_log;
+                    }
+                }
+            }
+            sh_p[buf][i] = p;
+        }
+        __syncthreads();
+
+        float vv[kTile] = {};
+#pragma unroll
+        for (int b = 0; b < kTile; ++b) {
+            const int p = sh_p[buf][b];
+            if (p >= 0) {
+                const float kv = load_mtp_block_elem<K_FMT>(Kh, p, HD, warp, lane, i);
+                vv[b] = load_mtp_block_elem<V_FMT>(Vh, p, HD, warp, lane, i);
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float d = q_reg[g] * kv;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                    if (lane == 0) sh_dot[buf][b][g][warp] = d;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (i < G) {
+            const int g = i;
+            float mg = sh_m[g];
+            float lg = sh_l[g];
+#pragma unroll
+            for (int b = 0; b < kTile; ++b) {
+                if (sh_p[buf][b] >= 0) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) s += sh_dot[buf][b][g][w];
+                    const float score = s * scale;
+                    const float mn = fmaxf(mg, score);
+                    const float e1 = (mg == -INFINITY) ? 0.0f : expf(mg - mn);
+                    const float e2 = expf(score - mn);
+                    sh_e1[buf][b][g] = e1;
+                    sh_e2[buf][b][g] = e2;
+                    lg = lg * e1 + e2;
+                    mg = mn;
+                }
+            }
+            sh_m[g] = mg;
+            sh_l[g] = lg;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int b = 0; b < kTile; ++b) {
+            if (sh_p[buf][b] >= 0) {
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    acc[g] = fmaf(acc[g], sh_e1[buf][b][g], sh_e2[buf][b][g] * vv[b]);
+                }
+            }
+        }
+        buf ^= 1;
+    }
+
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const int h = kvh * G + g;
+        const size_t out_idx = ((size_t) t * H + h) * n_splits + sp;
+        pacc[out_idx * HD + i] = acc[g];
+        if (i == 0) {
+            pm[out_idx] = sh_m[g];
+            pl[out_idx] = sh_l[g];
+        }
+    }
+}
+
+template <int K_FMT, int V_FMT, bool IS_TREE, bool IS_DENSE>
+inline void launch_gqa_attn_quant_t(
+    const float* q, const uint8_t* kc, const uint8_t* vc,
+    const int32_t* top_blocks, const int32_t* n_sel_arr,
+    float* pacc, float* pm, float* pl, const float* gate, float* att,
+    const int32_t* d_pos, const TreeDesc* td,
+    int H, int HKV, int HD, int T, int ctx, int top_k, int n_splits, float scale, cudaStream_t st) {
+    k_gqa_attn_part_quant<K_FMT, V_FMT, IS_TREE, IS_DENSE, 6><<<dim3(n_splits, HKV * T), HD, 0, st>>>(
+        q, kc, vc, top_blocks, n_sel_arr, pacc, pm, pl, d_pos, td, H, HKV, ctx, top_k, n_splits, scale);
+    k_mtp_dense_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att, n_splits);
+}
+
+inline void launch_gqa_attn_quant(
+    const float* q, const uint8_t* kc, const uint8_t* vc,
+    const int32_t* top_blocks, const int32_t* n_sel_arr,
+    float* pacc, float* pm, float* pl, const float* gate, float* att,
+    const int32_t* d_pos, const TreeDesc* td,
+    int H, int HKV, int HD, int T, int ctx, int top_k, int n_splits, float scale,
+    int k_fmt, int v_fmt, bool is_tree, bool is_dense, cudaStream_t st) {
+    if (HD != 256 || H != HKV * 6) {
+        std::fprintf(stderr, "strata-qsa27b: GQA quant attn requires HD=256 and G=6 (got H=%d HKV=%d HD=%d)\n", H, HKV, HD);
+        std::abort();
+    }
+    auto disp_mode = [&](auto k_tag, auto v_tag) {
+        constexpr int KF = decltype(k_tag)::value;
+        constexpr int VF = decltype(v_tag)::value;
+        if (is_tree) {
+            if (is_dense) launch_gqa_attn_quant_t<KF, VF, true,  true >(q, kc, vc, top_blocks, n_sel_arr, pacc, pm, pl, gate, att, d_pos, td, H, HKV, HD, T, ctx, top_k, n_splits, scale, st);
+            else          launch_gqa_attn_quant_t<KF, VF, true,  false>(q, kc, vc, top_blocks, n_sel_arr, pacc, pm, pl, gate, att, d_pos, td, H, HKV, HD, T, ctx, top_k, n_splits, scale, st);
+        } else {
+            if (is_dense) launch_gqa_attn_quant_t<KF, VF, false, true >(q, kc, vc, top_blocks, n_sel_arr, pacc, pm, pl, gate, att, d_pos, td, H, HKV, HD, T, ctx, top_k, n_splits, scale, st);
+            else          launch_gqa_attn_quant_t<KF, VF, false, false>(q, kc, vc, top_blocks, n_sel_arr, pacc, pm, pl, gate, att, d_pos, td, H, HKV, HD, T, ctx, top_k, n_splits, scale, st);
+        }
+    };
+    const int fmt_pair = (k_fmt << 2) | v_fmt;
+    switch (fmt_pair) {
+        case (kMtpKvFp16 << 2) | kMtpKvFp16: disp_mode(std::integral_constant<int, kMtpKvFp16>{}, std::integral_constant<int, kMtpKvFp16>{}); break;
+        case (kMtpKvQ8_0 << 2) | kMtpKvQ8_0: disp_mode(std::integral_constant<int, kMtpKvQ8_0>{}, std::integral_constant<int, kMtpKvQ8_0>{}); break;
+        case (kMtpKvQ8_0 << 2) | kMtpKvQ4_0: disp_mode(std::integral_constant<int, kMtpKvQ8_0>{}, std::integral_constant<int, kMtpKvQ4_0>{}); break;
+        case (kMtpKvQ4_0 << 2) | kMtpKvQ4_0: disp_mode(std::integral_constant<int, kMtpKvQ4_0>{}, std::integral_constant<int, kMtpKvQ4_0>{}); break;
+        case (kMtpKvQ4_0 << 2) | kMtpKvQ8_0: disp_mode(std::integral_constant<int, kMtpKvQ4_0>{}, std::integral_constant<int, kMtpKvQ8_0>{}); break;
+        default:
+            std::fprintf(stderr, "strata-qsa27b: unsupported GQA KV format pair k=%d v=%d\n", k_fmt, v_fmt);
+            std::abort();
+    }
+}
+
 __global__ void k_argmax_part(const float* __restrict__ logits,
                               float* __restrict__ pmax,
                               int32_t* __restrict__ pidx,
@@ -3140,7 +3431,7 @@ __global__ void k_qsa_mla_sparse_attn_part(
     float* __restrict__ pm,                   // [H*T*splits]
     float* __restrict__ pl,                   // [H*T*splits]
     const int32_t* __restrict__ d_pos,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank, bool is_dense = false) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -3164,12 +3455,6 @@ __global__ void k_qsa_mla_sparse_attn_part(
     const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
     const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
     const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
-    const int32_t* blks = top_blocks + (size_t) t * top_k;
-    const int n_sel = n_sel_arr[t];
-
-    const int b_per_sp = (n_sel + kQsaAttnSplits - 1) / kQsaAttnSplits;
-    const int b0 = sp * b_per_sp;
-    const int b1 = min(n_sel, b0 + b_per_sp);
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
@@ -3212,17 +3497,29 @@ __global__ void k_qsa_mla_sparse_attn_part(
         m_max = m_new;
     };
 
-    for (int bi = b0; bi < b1; ++bi) {
-        const int p0 = blks[bi] * kQsaBlock;
-        attend_token(p0);
-        attend_token(p0 + 1);
-        attend_token(p0 + 2);
-        attend_token(p0 + 3);
-    }
-
-    if (sp == 0) {
-        const int tail_start = (pos / kQsaBlock) * kQsaBlock;
-        for (int p = tail_start; p <= pos; ++p) attend_token(p);
+    if (is_dense) {
+        const int n_tot = pos + 1;
+        const int p_per_sp = (n_tot + kQsaAttnSplits - 1) / kQsaAttnSplits;
+        const int p_s = sp * p_per_sp;
+        const int p_e = min(n_tot, p_s + p_per_sp);
+        for (int p = p_s; p < p_e; ++p) attend_token(p);
+    } else {
+        const int32_t* blks = top_blocks + (size_t) t * top_k;
+        const int n_sel = n_sel_arr[t];
+        const int b_per_sp = (n_sel + kQsaAttnSplits - 1) / kQsaAttnSplits;
+        const int b0 = sp * b_per_sp;
+        const int b1 = min(n_sel, b0 + b_per_sp);
+        for (int bi = b0; bi < b1; ++bi) {
+            const int p0 = blks[bi] * kQsaBlock;
+            attend_token(p0);
+            attend_token(p0 + 1);
+            attend_token(p0 + 2);
+            attend_token(p0 + 3);
+        }
+        if (sp == 0) {
+            const int tail_start = (pos / kQsaBlock) * kQsaBlock;
+            for (int p = tail_start; p <= pos; ++p) attend_token(p);
+        }
     }
 
     const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
@@ -3246,7 +3543,7 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
     float* __restrict__ pl,
     const int32_t* __restrict__ d_pos,
     const TreeDesc* __restrict__ td,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank, bool is_dense = false) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -3270,12 +3567,6 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
     const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
     const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
     const float* IR_h = k_inv_rms + (size_t) kvh * ctx;
-    const int32_t* blks = top_blocks + (size_t) t * top_k;
-    const int n_sel = n_sel_arr[t];
-
-    const int b_per_sp = (n_sel + kQsaAttnSplits - 1) / kQsaAttnSplits;
-    const int b0 = sp * b_per_sp;
-    const int b1 = min(n_sel, b0 + b_per_sp);
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
@@ -3326,17 +3617,29 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
         m_max = m_new;
     };
 
-    for (int bi = b0; bi < b1; ++bi) {
-        const int p0 = blks[bi] * kQsaBlock;
-        attend_token(p0);
-        attend_token(p0 + 1);
-        attend_token(p0 + 2);
-        attend_token(p0 + 3);
-    }
-
-    if (sp == 0) {
-        const int tail_start = (pos / kQsaBlock) * kQsaBlock;
-        for (int p = tail_start; p <= pos; ++p) attend_token(p);
+    if (is_dense) {
+        const int n_tot = pos + 1;
+        const int p_per_sp = (n_tot + kQsaAttnSplits - 1) / kQsaAttnSplits;
+        const int p_s = sp * p_per_sp;
+        const int p_e = min(n_tot, p_s + p_per_sp);
+        for (int p = p_s; p < p_e; ++p) attend_token(p);
+    } else {
+        const int32_t* blks = top_blocks + (size_t) t * top_k;
+        const int n_sel = n_sel_arr[t];
+        const int b_per_sp = (n_sel + kQsaAttnSplits - 1) / kQsaAttnSplits;
+        const int b0 = sp * b_per_sp;
+        const int b1 = min(n_sel, b0 + b_per_sp);
+        for (int bi = b0; bi < b1; ++bi) {
+            const int p0 = blks[bi] * kQsaBlock;
+            attend_token(p0);
+            attend_token(p0 + 1);
+            attend_token(p0 + 2);
+            attend_token(p0 + 3);
+        }
+        if (sp == 0) {
+            const int tail_start = (pos / kQsaBlock) * kQsaBlock;
+            for (int p = tail_start; p <= pos; ++p) attend_token(p);
+        }
     }
 
     const size_t pidx = (size_t) row * kQsaAttnSplits + sp;
@@ -3361,7 +3664,7 @@ k_qsa_mla_sparse_flash_wmma(
     const int32_t* __restrict__ n_sel_arr,    // [T]
     __half* __restrict__ out_lat_f16,         // [4, 6*T, R]
     const int32_t* __restrict__ d_pos,
-    int T, int ctx, int top_k, float scale) {
+    int T, int ctx, int top_k, float scale, bool is_dense = false) {
     using namespace nvcuda;
     constexpr int H = 24, HKV = 4, G = 6;
     constexpr int C_STRIDE = R + 8;
@@ -3433,10 +3736,10 @@ k_qsa_mla_sparse_flash_wmma(
 #pragma unroll
     for (int vt = 0; vt < NV; ++vt) wmma::fill_fragment(o_frag[vt], 0.0f);
 
-    const int n_sel = n_sel_arr[t];
+    const int n_sel = is_dense ? 0 : n_sel_arr[t];
     const int n_blks_tok = n_sel * kQsaBlock;
-    const int tail_start = (pos / kQsaBlock) * kQsaBlock;
-    const int n_kv = n_blks_tok + (pos - tail_start + 1);
+    const int tail_start = is_dense ? 0 : ((pos / kQsaBlock) * kQsaBlock);
+    const int n_kv = is_dense ? (pos + 1) : (n_blks_tok + (pos - tail_start + 1));
     const int32_t* blks = top_blocks + (size_t) t * top_k;
 
     const int rkvh = warp_id >> 1;
@@ -3689,7 +3992,7 @@ k_qsa_mla_decode_splitk_wmma(
     float* __restrict__ pl,                   // [T * 24 * kMlaDecSplits]
     const int32_t* __restrict__ d_pos,        // target: d_pos; DFly2: d_anchor
     int T, int ctx, int top_k, float scale,
-    const TreeDesc* __restrict__ td = nullptr) {
+    const TreeDesc* __restrict__ td = nullptr, bool is_dense = false) {
     using namespace nvcuda;
     constexpr int H = 24, HKV = 4, G = 6;
     constexpr int C_STRIDE = R + 8;
@@ -3706,10 +4009,10 @@ k_qsa_mla_decode_splitk_wmma(
     if constexpr (!IS_DFLY2_CTX) {
         pos0 = *d_pos;
         const int pos = IS_TREE ? (pos0 + (int) td->depth[t]) : (pos0 + t);
-        n_sel = n_sel_arr[t];
+        n_sel = is_dense ? 0 : n_sel_arr[t];
         n_blks_tok = n_sel * kQsaBlock;
-        tail_start = (pos / kQsaBlock) * kQsaBlock;
-        n_kv = n_blks_tok + (pos - tail_start + 1);
+        tail_start = is_dense ? 0 : ((pos / kQsaBlock) * kQsaBlock);
+        n_kv = is_dense ? (pos + 1) : (n_blks_tok + (pos - tail_start + 1));
         max_valid_p = pos + 1;
         blks = top_blocks + (size_t) t * top_k;
     } else {
@@ -4128,14 +4431,14 @@ inline void launch_qsa_mla_sparse_flash_wmma(
     const float* q_rope, const float* q_lat, const uint8_t* c_kv_cache, const uint8_t* k_rope_cache,
     const float* k_inv_rms, const int32_t* top_blocks, const int32_t* n_sel_arr, __half* out_lat_f16,
     const int32_t* d_pos, int T, int ctx, int top_k, float scale, bool kv_q8, bool krope_q8, int rank,
-    cudaStream_t st) {
+    cudaStream_t st, bool is_dense = false) {
     dispatch_mla_wmma_combo(rank, kv_q8, krope_q8, [&](auto tag_r, auto tag_k, auto tag_kr) {
         constexpr int RR = decltype(tag_r)::value;
         constexpr bool KQ8 = decltype(tag_k)::value;
         constexpr bool RQ8 = decltype(tag_kr)::value;
         k_qsa_mla_sparse_flash_wmma<RR, KQ8, RQ8><<<T, 256, mla_flash_wmma_smem_bytes<RR>(), st>>>(
             q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr, out_lat_f16,
-            d_pos, T, ctx, top_k, scale);
+            d_pos, T, ctx, top_k, scale, is_dense);
     });
 }
 
@@ -4145,7 +4448,7 @@ inline void launch_qsa_mla_decode_splitk_wmma(
     const float* k_inv_rms, const int32_t* top_blocks, const int32_t* n_sel_arr,
     float* pacc, float* pm, float* pl,
     const int32_t* d_pos, int T, int ctx, int top_k, float scale, bool kv_q8, bool krope_q8, int rank,
-    cudaStream_t st) {
+    cudaStream_t st, bool is_dense = false) {
     dispatch_mla_wmma_combo(rank, kv_q8, krope_q8, [&](auto tag_r, auto tag_k, auto tag_kr) {
         constexpr int RR = decltype(tag_r)::value;
         constexpr bool KQ8 = decltype(tag_k)::value;
@@ -4153,7 +4456,7 @@ inline void launch_qsa_mla_decode_splitk_wmma(
         k_qsa_mla_decode_splitk_wmma<RR, KQ8, RQ8, IS_DFLY2_CTX>
             <<<dim3(kMlaDecSplits, T), 256, mla_flash_wmma_smem_bytes<RR>(), st>>>(
                 q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
-                pacc, pm, pl, d_pos, T, ctx, top_k, scale);
+                pacc, pm, pl, d_pos, T, ctx, top_k, scale, nullptr, is_dense);
     });
 }
 
@@ -4162,7 +4465,7 @@ inline void launch_qsa_mla_decode_splitk_wmma_tree(
     const float* k_inv_rms, const int32_t* top_blocks, const int32_t* n_sel_arr,
     float* pacc, float* pm, float* pl,
     const int32_t* d_pos, const TreeDesc* td, int T, int ctx, int top_k, float scale,
-    bool kv_q8, bool krope_q8, int rank, cudaStream_t st) {
+    bool kv_q8, bool krope_q8, int rank, cudaStream_t st, bool is_dense = false) {
     dispatch_mla_wmma_combo(rank, kv_q8, krope_q8, [&](auto tag_r, auto tag_k, auto tag_kr) {
         constexpr int RR = decltype(tag_r)::value;
         constexpr bool KQ8 = decltype(tag_k)::value;
@@ -4170,7 +4473,7 @@ inline void launch_qsa_mla_decode_splitk_wmma_tree(
         k_qsa_mla_decode_splitk_wmma<RR, KQ8, RQ8, false, true>
             <<<dim3(kMlaDecSplits, T), 256, mla_flash_wmma_smem_bytes<RR>(), st>>>(
                 q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
-                pacc, pm, pl, d_pos, T, ctx, top_k, scale, td);
+                pacc, pm, pl, d_pos, T, ctx, top_k, scale, td, is_dense);
     });
 }
 

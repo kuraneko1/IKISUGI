@@ -58,6 +58,8 @@ struct Mat {
 
 struct Layer {
     bool is_qsa = false;
+    bool is_mla = false;
+    bool force_dense = false;
     int qsa_idx = -1;
     int gdn_idx = -1;
 
@@ -98,6 +100,7 @@ struct Layer {
 
 struct Model {
     std::shared_ptr<strata::GgufModel> file;
+    std::shared_ptr<strata::GgufModel> teacher_file;
 
     int n_layers = 64;
     int n_qsa = 16;
@@ -121,6 +124,9 @@ struct Model {
     int idx_top_k = 2048;
 
     bool is_mla = false;
+    bool has_mla = false;
+    bool has_gqa = false;
+    bool dfly2_paired_mla = false;
     int mla_rank = 0;
     int mla_max_rank = 0;
     int mla_rope_heads = 0;
@@ -262,7 +268,46 @@ __global__ void k_gather_embd_q8_0(const uint8_t* __restrict__ table_q8, int row
     dst[(b << 5) + i] = d * (float) q;
 }
 
-static bool load_model(const std::string& path, Model& m, std::string& err, bool want_mtp = false, int draft_vocab = 0, const std::string& draft_vocab_file = "") {
+static bool parse_qsa_layer_spec(const std::string& spec_in, int n_layers, int interval,
+                                 std::vector<bool>& out_mask, std::string& err) {
+    out_mask.assign((size_t) n_layers, false);
+    if (spec_in.empty() || spec_in == "none") return true;
+    std::string spec = spec_in;
+    if (spec == "top3") spec = "27,47,35";
+    else if (spec == "top5") spec = "27,47,35,43,31";
+    else if (spec == "top6") spec = "27,47,35,43,31,63";
+    else if (spec == "top8") spec = "27,47,35,43,31,39,63,23";
+    else if (spec == "top13" || spec == "non-dfly2") spec = "3,7,11,15,19,23,27,31,35,39,43,47,63";
+    else if (spec == "all") {
+        for (int l = 0; l < n_layers; ++l) {
+            if ((l + 1) % interval == 0) out_mask[(size_t) l] = true;
+        }
+        return true;
+    }
+    std::stringstream ss(spec);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (item.empty()) continue;
+        int l = -1;
+        try {
+            l = std::stoi(item);
+        } catch (...) {
+            err = "invalid QSA layer id '" + item + "' in spec '" + spec_in + "'";
+            return false;
+        }
+        if (l < 0 || l >= n_layers || ((l + 1) % interval != 0)) {
+            err = "layer " + std::to_string(l) + " is not a valid QSA layer (interval=" + std::to_string(interval) + ")";
+            return false;
+        }
+        out_mask[(size_t) l] = true;
+    }
+    return true;
+}
+
+static bool load_model(const std::string& path, Model& m, std::string& err, bool want_mtp = false,
+                       int draft_vocab = 0, const std::string& draft_vocab_file = "",
+                       const std::string& teacher_path = "", const std::string& gqa_layers_spec = "",
+                       const std::string& dense_layers_spec = "") {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
@@ -298,8 +343,8 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
     m.eps = get_f("attention.layer_norm_rms_epsilon", 1e-6f);
     m.rope_base = get_f("rope.freq_base", 1e7f);
     m.mla_rank = get_u("attention.mla_kv_lora_rank", 0);
-    if (m.mla_rank > 0) {
-        m.is_mla = true;
+    const bool file_is_mla = (m.mla_rank > 0);
+    if (file_is_mla) {
         m.mla_rope_heads = get_u("attention.mla_num_rope_heads", m.n_head_kv);
         if (m.mla_rope_heads != m.n_head_kv) {
             err = "unsupported MLA config (expected rope_heads=n_head_kv)";
@@ -307,25 +352,38 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
         }
     }
 
+    std::vector<bool> gqa_mask, dense_mask;
+    if (!parse_qsa_layer_spec(gqa_layers_spec, m.n_layers, m.full_attn_interval, gqa_mask, err)) return false;
+    if (!parse_qsa_layer_spec(dense_layers_spec, m.n_layers, m.full_attn_interval, dense_mask, err)) return false;
+    int n_gqa_swap = 0;
+    for (int l = 0; l < m.n_layers; ++l) if (gqa_mask[(size_t) l]) ++n_gqa_swap;
+    if (file_is_mla && n_gqa_swap > 0) {
+        if (teacher_path.empty()) {
+            err = "--teacher-gguf <path> required when --gqa-layers selects MLA layers";
+            return false;
+        }
+        m.teacher_file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(teacher_path));
+    }
+
     uint64_t vram_bytes = 0;
-    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
-        const auto* t = gm.find(name, &s);
+    auto find_in = [&](const strata::GgufModel& src_gm, const std::string& name, size_t& s) -> const strata::TensorInfo* {
+        const auto* t = src_gm.find(name, &s);
         if (!t) {
             err = "missing tensor: " + name;
             return nullptr;
         }
         return t;
     };
-    auto f32 = [&](const std::string& name) -> const float* {
+    auto f32_in = [&](const strata::GgufModel& src_gm, const std::string& name) -> const float* {
         size_t s = 0;
-        const auto* t = find(name, s);
+        const auto* t = find_in(src_gm, name, s);
         if (!t) { std::fprintf(stderr, "strata-qsa27b: %s\n", err.c_str()); std::exit(1); }
         vram_bytes += t->elements() * 4;
-        return upload_f32(m, *t, gm.shard(s).tensor_data(*t));
+        return upload_f32(m, *t, src_gm.shard(s).tensor_data(*t));
     };
-    auto mat = [&](const std::string& name) -> Mat {
+    auto mat_in = [&](const strata::GgufModel& src_gm, const std::string& name) -> Mat {
         size_t s = 0;
-        const auto* t = find(name, s);
+        const auto* t = find_in(src_gm, name, s);
         if (!t) { std::fprintf(stderr, "strata-qsa27b: %s\n", err.c_str()); std::exit(1); }
         Mat w;
         w.type = (int) t->type;
@@ -338,12 +396,15 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src_gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
         m.device_allocs.push_back(d);
         vram_bytes += nb;
         w.d = d;
         return w;
     };
+    auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* { return find_in(gm, name, s); };
+    auto f32 = [&](const std::string& name) -> const float* { return f32_in(gm, name); };
+    auto mat = [&](const std::string& name) -> Mat { return mat_in(gm, name); };
 
     {
         size_t s = 0;
@@ -534,14 +595,21 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
             y.ssm_norm = f32(L("ssm_norm.weight"));
         } else {
             y.qsa_idx = qi++;
+            y.is_mla = file_is_mla && !gqa_mask[(size_t) l];
+            y.force_dense = dense_mask[(size_t) l];
             y.wq = mat(L("attn_q.weight"));
-            y.wo = mat(L("attn_output.weight"));
             y.q_norm = f32(L("attn_q_norm.weight"));
-            y.k_norm = f32(L("attn_k_norm.weight"));
-            if (!m.is_mla) {
-                y.wk = mat(L("attn_k.weight"));
-                y.wv = mat(L("attn_v.weight"));
+            if (!y.is_mla) {
+                m.has_gqa = true;
+                const strata::GgufModel& kvo_gm = (file_is_mla && m.teacher_file) ? *m.teacher_file : gm;
+                y.wk = mat_in(kvo_gm, L("attn_k.weight"));
+                y.wv = mat_in(kvo_gm, L("attn_v.weight"));
+                y.k_norm = f32_in(kvo_gm, L("attn_k_norm.weight"));
+                y.wo = mat_in(kvo_gm, L("attn_output.weight"));
             } else {
+                m.has_mla = true;
+                y.wo = mat(L("attn_output.weight"));
+                y.k_norm = f32(L("attn_k_norm.weight"));
                 y.w_dkv = mat(L("attn_kv_a_mqa.weight"));
                 y.mla_rank = y.w_dkv.n_out;
                 if (y.mla_rank <= 0 || (y.mla_rank % 32) != 0 || y.mla_rank > 1024) {
@@ -592,6 +660,31 @@ static bool load_model(const std::string& path, Model& m, std::string& err, bool
     }
     m.n_qsa = qi;
     m.n_gdn = gi;
+    m.is_mla = m.has_mla;
+    m.dfly2_paired_mla = (m.n_layers > 59 && m.layers[51].is_mla && m.layers[55].is_mla && m.layers[59].is_mla);
+    if (file_is_mla && m.has_gqa) {
+        std::string swapped_list;
+        for (int l = 0; l < m.n_layers; ++l) {
+            if (m.layers[(size_t) l].is_qsa && !m.layers[(size_t) l].is_mla) {
+                if (!swapped_list.empty()) swapped_list += ",";
+                swapped_list += std::to_string(l);
+            }
+        }
+        std::fprintf(stderr, "strata-qsa27b: swapped QSA layers to teacher GQA (%s) from %s\n",
+                     swapped_list.c_str(), teacher_path.c_str());
+    }
+    if (!dense_layers_spec.empty() && dense_layers_spec != "none") {
+        std::string dlist;
+        for (int l = 0; l < m.n_layers; ++l) {
+            if (m.layers[(size_t) l].force_dense) {
+                if (!dlist.empty()) dlist += ",";
+                dlist += std::to_string(l);
+            }
+        }
+        if (!dlist.empty()) {
+            std::fprintf(stderr, "strata-qsa27b: forced dense attention on QSA layers (%s)\n", dlist.c_str());
+        }
+    }
 
     if (want_mtp && n_mtp > 0) {
         size_t s_chk = 0;
@@ -765,8 +858,10 @@ public:
     std::vector<float*> conv;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
 
-    // QSA FP16 KV cache + Indexer state
-    std::vector<__half*> kc, vc;
+    // QSA KV cache (per-layer GQA quantized or FP16) + Indexer state
+    int gqa_k_fmt = kMtpKvFp16;
+    int gqa_v_fmt = kMtpKvFp16;
+    std::vector<uint8_t*> kc, vc;
     // QSA-MLA compressed 3-buffer KV cache (Milestone 14: 744 B/tok/layer Q4_0, 936 B Q8_0)
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
@@ -931,15 +1026,23 @@ public:
             v_beta[i] = (float*) dalloc((size_t) kMaxVerify * HV * 4);
         }
 
-        kc.resize((size_t) m->n_qsa);
-        vc.resize((size_t) m->n_qsa);
+        kc.assign((size_t) m->n_qsa, nullptr);
+        vc.assign((size_t) m->n_qsa, nullptr);
         idx_k_pre.resize((size_t) m->n_qsa);
         idx_pooled.resize((size_t) m->n_qsa);
+        idx_stage.resize((size_t) m->n_qsa);
+        for (int i = 0; i < m->n_qsa; ++i) {
+            idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
+            idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+            idx_stage[i] = (__half*) dalloc((size_t) kMaxVerify * kQsaIdxDim * 2);
+        }
+        idx_pool_tmp = (__half*) dalloc((size_t) 4 * kQsaIdxDim * 2);
+
         const bool scalar_sparse_env = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
-        bool all_wmma_ranks = m->is_mla && (H == 24 && HKV == 4);
+        bool all_wmma_ranks = m->has_mla && (H == 24 && HKV == 4);
         if (all_wmma_ranks) {
             for (const Layer& ly : m->layers) {
-                if (ly.is_qsa && ly.mla_rank != 256 && ly.mla_rank != 384 && ly.mla_rank != 512) {
+                if (ly.is_qsa && ly.is_mla && ly.mla_rank != 256 && ly.mla_rank != 384 && ly.mla_rank != 512) {
                     all_wmma_ranks = false;
                     break;
                 }
@@ -947,25 +1050,24 @@ public:
         }
         const int mla_splits_alloc = std::max(kQsaAttnSplits, kMlaDecSplits);
 
-        if (m->is_mla) {
+        if (m->has_mla) {
             preconfigure_mla_wmma_kernels();
-            mla_c_kv.resize((size_t) m->n_qsa);
-            mla_k_rope.resize((size_t) m->n_qsa);
-            mla_k_inv_rms.resize((size_t) m->n_qsa);
+            mla_c_kv.assign((size_t) m->n_qsa, nullptr);
+            mla_k_rope.assign((size_t) m->n_qsa, nullptr);
+            mla_k_inv_rms.assign((size_t) m->n_qsa, nullptr);
             const size_t kr_row_bytes = mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
             size_t total_c_bytes = 0;
-            int rank_sum = 0;
+            int rank_sum = 0, n_mla_layers = 0;
             for (const Layer& ly : m->layers) {
-                if (!ly.is_qsa) continue;
+                if (!ly.is_qsa || !ly.is_mla) continue;
                 const int i = ly.qsa_idx;
                 const size_t c_row_bytes = mla_kv_q8 ? (size_t) (ly.mla_rank / 32) * 34 : (size_t) (ly.mla_rank / 32) * 18;
                 total_c_bytes += (size_t) ctx * c_row_bytes;
                 rank_sum += ly.mla_rank;
+                ++n_mla_layers;
                 mla_c_kv[i] = (uint8_t*) dalloc((size_t) ctx * c_row_bytes);
                 mla_k_rope[i] = (uint8_t*) dalloc((size_t) HKV * ctx * kr_row_bytes);
                 mla_k_inv_rms[i] = (float*) dalloc((size_t) HKV * ctx * 4);
-                idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
-                idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
             }
             const int nope_dim = HD - m->n_rot;
             const int max_r = m->mla_max_rank > 0 ? m->mla_max_rank : kMlaRank;
@@ -984,16 +1086,30 @@ public:
             mla_tc_kr_f16   = (__half*) dalloc((size_t) HKV * kMaxDenseL * 64 * 2);
             mla_tc_qr_f16   = (__half*) dalloc((size_t) H * T * 64 * 2);
             mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * max_r * 2);
-            const double kv_gib = ((double) total_c_bytes + (double) m->n_qsa * ctx * (HKV * kr_row_bytes + HKV * 4)) / (1024.0 * 1024.0 * 1024.0);
-            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (avg_rank=%.1f, max_rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
-                         (double) rank_sum / m->n_qsa, max_r, m->mla_rope_heads, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
-        } else {
-            for (int i = 0; i < m->n_qsa; ++i) {
-                kc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-                vc[i] = (__half*) dalloc((size_t) HKV * ctx * HD * 2);
-                idx_k_pre[i] = (__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2);
-                idx_pooled[i] = (__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2);
+            const double kv_gib = ((double) total_c_bytes + (double) n_mla_layers * ctx * (HKV * kr_row_bytes + HKV * 4)) / (1024.0 * 1024.0 * 1024.0);
+            std::fprintf(stderr, "strata-qsa27b: QSA-MLA enabled (layers=%d, avg_rank=%.1f, max_rank=%d, dr=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n",
+                         n_mla_layers, (double) rank_sum / std::max(1, n_mla_layers), max_r, m->mla_rope_heads,
+                         mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx, kv_gib);
+        }
+        if (m->has_gqa) {
+            const size_t gqa_k_rb = mtp_kv_row_bytes(gqa_k_fmt, HD);
+            const size_t gqa_v_rb = mtp_kv_row_bytes(gqa_v_fmt, HD);
+            size_t total_gqa_bytes = 0;
+            int n_gqa_layers = 0;
+            for (const Layer& ly : m->layers) {
+                if (!ly.is_qsa || ly.is_mla) continue;
+                const int i = ly.qsa_idx;
+                kc[i] = (uint8_t*) dalloc((size_t) HKV * ctx * gqa_k_rb);
+                vc[i] = (uint8_t*) dalloc((size_t) HKV * ctx * gqa_v_rb);
+                total_gqa_bytes += (size_t) HKV * ctx * (gqa_k_rb + gqa_v_rb);
+                ++n_gqa_layers;
             }
+            auto fmt_name = [](int fmt) -> const char* {
+                return (fmt == kMtpKvFp16) ? "FP16" : ((fmt == kMtpKvQ8_0) ? "Q8_0" : "Q4_0");
+            };
+            std::fprintf(stderr, "strata-qsa27b: QSA-GQA enabled (layers=%d, kv=%s/%s, ctx=%d -> %.2f GiB KV)\n",
+                         n_gqa_layers, fmt_name(gqa_k_fmt), fmt_name(gqa_v_fmt), ctx,
+                         (double) total_gqa_bytes / (1024.0 * 1024.0 * 1024.0));
         }
         for (int k = 0; k < 3; ++k) {
             snap_top_blocks[k] = (int32_t*) dalloc((size_t) kQsaMaxSelBlocks * sizeof(int32_t));
@@ -1004,13 +1120,6 @@ public:
         d_anchor_emb = (float*) dalloc((size_t) N * 4);
         d_vis_c1_emb = (float*) dalloc((size_t) N * 4);
         d_tree_desc = (TreeDesc*) dalloc(sizeof(TreeDesc));
-        if (m->is_mla) {
-            idx_stage.resize((size_t) m->n_qsa, nullptr);
-            for (int i = 0; i < m->n_qsa; ++i) {
-                idx_stage[i] = (__half*) dalloc((size_t) kMaxVerify * kQsaIdxDim * 2);
-            }
-            idx_pool_tmp = (__half*) dalloc((size_t) 4 * kQsaIdxDim * 2);
-        }
         if (m->mtp.loaded) {
             if (H != HKV * 6 || HD != 256) {
                 std::fprintf(stderr, "strata-qsa27b: MTP Flash-Decode requires G=6 and HD=256 (got H=%d HKV=%d HD=%d)\n",
@@ -1066,13 +1175,20 @@ public:
         gate = (float*) dalloc((size_t) T * H * HD * 4);
         att = (float*) dalloc((size_t) T * H * HD * 4);
 
-        if (!m->is_mla) {
-            pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
+        const int gqa_n_splits_dec = 32;
+        if (m->has_gqa) {
+            const size_t gqa_pacc_slices = std::max((size_t) T, (size_t) kMaxVerify * gqa_n_splits_dec);
+            pacc = (float*) dalloc(gqa_pacc_slices * (size_t) H * (size_t) HD * 4);
         }
-        const int pm_t = (m->is_mla && !scalar_sparse_env && all_wmma_ranks) ? kMaxVerify : T;
-        const int pm_splits = m->is_mla ? mla_splits_alloc : kQsaAttnSplits;
-        pm = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
-        pl = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
+        const size_t mla_pm_slices = m->has_mla
+            ? ((size_t) ((!scalar_sparse_env && all_wmma_ranks) ? kMaxVerify : T) * (size_t) mla_splits_alloc)
+            : 0;
+        const size_t gqa_pm_slices = m->has_gqa
+            ? std::max((size_t) T, (size_t) kMaxVerify * gqa_n_splits_dec)
+            : 0;
+        const size_t pm_slices = std::max(mla_pm_slices, gqa_pm_slices);
+        pm = (float*) dalloc(pm_slices * (size_t) H * 4);
+        pl = (float*) dalloc(pm_slices * (size_t) H * 4);
         q_tc_f16 = (__half*) dalloc((size_t) H * T * HD * 2);
         attn_s_f32 = (float*) dalloc((size_t) H * T * kMaxDenseL * 4);
         attn_p_f16 = (__half*) dalloc((size_t) H * T * kMaxDenseL * 2);
@@ -1431,12 +1547,13 @@ public:
             const int qi = L.qsa_idx;
             const int p_qp1 = prof_begin(PB_QSA_PROJ);
             apply(L.wq, qg, T);
-            if (!m->is_mla) {
+            if (!L.is_mla) {
                 apply(L.wk, kx, T);
                 apply(L.wv, vx, T);
-                k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
+                k_gqa_prep_quant<<<dim3(H + HKV, T), kThreads, 0, st>>>(
                     qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
-                    H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+                    H, HKV, HD, m->n_rot, d_pos, is_tree ? d_tree_desc : nullptr, ctx,
+                    m->rope_base, m->eps, gqa_k_fmt, gqa_v_fmt);
             } else {
                 const int R = L.mla_rank;
                 const int nope_dim = HD - m->n_rot;
@@ -1482,7 +1599,9 @@ public:
             }
             prof_end(p_qp1);
 
-            // QSA v2 Indexer
+            // QSA v2 Indexer (skipped on non-paired layers forced dense)
+            const bool skip_idx = L.force_dense && !(qi >= 12 && qi <= 14);
+            if (!skip_idx) {
             const int p_ip = prof_begin(PB_IDX_PREP);
             f32mm(L.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
             static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
@@ -1584,13 +1703,15 @@ public:
                 }
                 prof_end(p_sn);
             }
+            }
 
-            if (m->is_mla) {
+            if (L.is_mla) {
                 const int R = L.mla_rank;
                 const int G = H / HKV;
                 const int nope_dim = HD - m->n_rot;
                 const int max_completed_mla = (p0 + (is_tree ? tree_max_depth : (T - 1))) / kQsaBlock;
                 const float one = 1.0f, zero = 0.0f;
+                static const bool scalar_sparse_mla = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
                 // 1. Query absorption: q_lat = w_kb_f16 @ q_nope_f16
                 const int p_mp1 = prof_begin(PB_MLA_PROJ);
                 if (T <= kMaxVerify && (nope_dim & 1) == 0) {
@@ -1608,7 +1729,7 @@ public:
                 prof_end(p_mp1);
                 // 2. Absorbed MLA Attention: Tensor-Core Dense Prefill or Split-K Sparse / Tree
                 const int p_ma = prof_begin(PB_MLA_ATTN);
-                if (!verify && T > gemm_t && max_completed_mla <= eff_max_sel_blocks() && (p0 + T) <= kMaxDenseL) {
+                if (!verify && T > gemm_t && (L.force_dense || max_completed_mla <= eff_max_sel_blocks()) && (p0 + T) <= kMaxDenseL) {
                     const int L_cur = p0 + T;
                     const float sc = 1.0f / sqrtf((float) HD);
                     k_mla_tc_dequant_c<<<L_cur, R, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8, R);
@@ -1645,22 +1766,22 @@ public:
                         std::fprintf(stderr, "strata-qsa27b: MLA TC cublas PC failed\n");
                         std::exit(1);
                     }
-                } else if (!verify && !scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
+                } else if (!verify && !scalar_sparse_mla && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
                     launch_qsa_mla_sparse_flash_wmma(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                         top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaMaxSelBlocks,
-                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
-                } else if (!scalar_sparse && T <= kMaxVerify && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st, L.force_dense);
+                } else if (!scalar_sparse_mla && T <= kMaxVerify && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
                     if (is_tree) {
                         launch_qsa_mla_decode_splitk_wmma_tree(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                             top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaMaxSelBlocks,
-                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st, L.force_dense);
                     } else {
                         launch_qsa_mla_decode_splitk_wmma<false>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                             top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaMaxSelBlocks,
-                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st, L.force_dense);
                     }
                     k_qsa_mla_splitk_merge_lse<<<H * T, R, 0, st>>>(
                         mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, T, R);
@@ -1669,12 +1790,12 @@ public:
                         k_qsa_mla_sparse_attn_part_tree<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                             top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
-                            H, HKV, T, ctx, kQsaMaxSelBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                            H, HKV, T, ctx, kQsaMaxSelBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, L.force_dense);
                     } else {
                         k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
                             mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                             top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaMaxSelBlocks,
-                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, L.force_dense);
                     }
                     k_qsa_mla_sparse_attn_merge<<<H * T, R, 0, st>>>(
                         mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T, R);
@@ -1700,7 +1821,8 @@ public:
             } else {
                 const int p_ma = prof_begin(PB_MLA_ATTN);
                 const int max_completed_qsa = (p0 + (is_tree ? tree_max_depth : (T - 1))) / kQsaBlock;
-                if (!verify && T > gemm_t && max_completed_qsa <= eff_max_sel_blocks() && (p0 + T) <= kMaxDenseL) {
+                if (!verify && T > gemm_t && gqa_k_fmt == kMtpKvFp16 && gqa_v_fmt == kMtpKvFp16 &&
+                    (L.force_dense || max_completed_qsa <= eff_max_sel_blocks()) && (p0 + T) <= kMaxDenseL) {
                     // Milestone 9: Volta HMMA.884 Tensor Core Dense Causal Prefill Attention
                     const int G = H / HKV;
                     const int L_cur = p0 + T;
@@ -1709,7 +1831,7 @@ public:
                     k_attn_tc_pack_q<<<dim3(H, T), HD, 0, st>>>(q, q_tc_f16, T, H, HKV, HD);
                     if (cublasGemmStridedBatchedEx(
                             blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, HD,
-                            &sc, kc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
+                            &sc, (const __half*) kc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
                             q_tc_f16, CUDA_R_16F, HD, (long long) (G * T) * HD,
                             &zero, attn_s_f32, CUDA_R_32F, L_cur, (long long) (G * T) * L_cur,
                             HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -1719,7 +1841,7 @@ public:
                     k_attn_tc_causal_softmax<<<H * T, 256, 0, st>>>(attn_s_f32, attn_p_f16, T, G, L_cur, p0);
                     if (cublasGemmStridedBatchedEx(
                             blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, G * T, L_cur,
-                            &one, vc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
+                            &one, (const __half*) vc[qi], CUDA_R_16F, HD, (long long) ctx * HD,
                             attn_p_f16, CUDA_R_16F, L_cur, (long long) (G * T) * L_cur,
                             &zero, attn_o_f32, CUDA_R_32F, HD, (long long) (G * T) * HD,
                             HKV, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
@@ -1728,11 +1850,11 @@ public:
                     }
                     k_attn_tc_unpack_gate<<<dim3(H, T), HD, 0, st>>>(attn_o_f32, gate, att, T, H, HKV, HD);
                 } else {
-                    // Split-K Sparse QSA Attention (8x parallel on sm_70!)
-                    k_qsa_sparse_attn_part_f16<<<dim3(kQsaAttnSplits, H * T), HD, 0, st>>>(
-                        q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, d_pos, H, HKV, ctx, kQsaMaxSelBlocks,
-                        1.0f / sqrtf((float) HD));
-                    k_qsa_sparse_attn_merge_f16<<<H * T, HD, 0, st>>>(pacc, pm, pl, gate, att);
+                    const int n_splits = (T > kMaxVerify) ? 1 : (L.force_dense ? 32 : kQsaAttnSplits);
+                    launch_gqa_attn_quant(
+                        q, kc[qi], vc[qi], top_blocks, n_sel, pacc, pm, pl, gate, att,
+                        d_pos, is_tree ? d_tree_desc : nullptr, H, HKV, HD, T, ctx, kQsaMaxSelBlocks,
+                        n_splits, 1.0f / sqrtf((float) HD), gqa_k_fmt, gqa_v_fmt, is_tree, L.force_dense, st);
                 }
                 prof_end(p_ma);
             }
@@ -2282,7 +2404,7 @@ public:
         load_tok_emb_dev(anchor_tok, d_tok_emb, h_embd_pin);
 
         CK(cudaEventRecord(ev_df_bb0, st));
-        if (m->is_mla) {
+        if (m->dfly2_paired_mla) {
             uint8_t* c_p[3] = {mla_c_kv[12], mla_c_kv[13], mla_c_kv[14]};
             uint8_t* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
             float* ir_p[3]  = {mla_k_inv_rms[12], mla_k_inv_rms[13], mla_k_inv_rms[14]};
@@ -2292,8 +2414,8 @@ public:
             df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
                                     snap_top_blocks, snap_n_sel, pos, ctx, mla_kv_q8, mla_krope_q8);
         } else {
-            __half* kc_p[3] = {kc[12], kc[13], kc[14]};
-            __half* vc_p[3] = {vc[12], vc[13], vc[14]};
+            __half* kc_p[3] = {( __half*) kc[12], (__half*) kc[13], (__half*) kc[14]};
+            __half* vc_p[3] = {( __half*) vc[12], (__half*) vc[13], (__half*) vc[14]};
             df.forward_backbone(blas, st, d_tok_emb, d_last_h, kc_p, vc_p, snap_top_blocks, snap_n_sel, pos, ctx);
         }
         CK(cudaEventRecord(ev_df_bb1, st));
@@ -2309,11 +2431,11 @@ public:
                 load_tok_emb_dev(cand[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
             }
             CK(cudaEventRecord(ev_df_sl0, st));
-            const float* dh = m->is_mla
+            const float* dh = m->dfly2_paired_mla
                 ? df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
                                      m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
                                      snap_top_blocks[2], snap_n_sel[2], pos, ctx, mla_kv_q8, mla_krope_q8)
-                : df.refine_slot(blas, st, s, d_tok_emb, kc[14], vc[14],
+                : df.refine_slot(blas, st, s, d_tok_emb, (__half*) kc[14], (__half*) vc[14],
                                  snap_top_blocks[2], snap_n_sel[2], pos, ctx);
             CK(cudaEventRecord(ev_df_sl1, st));
             k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
@@ -2612,16 +2734,22 @@ public:
         gdn_async_pending = true;
 
         const int HKV = m->n_head_kv;
+        const int HD = m->head_dim;
         const int pos0 = pos;
         for (const auto& L : m->layers) {
             if (!L.is_qsa) continue;
             const int qi = L.qsa_idx;
-            if (m->is_mla && !contiguous) {
-                k_mla_kv_compact_tree<<<1, 256, 0, st>>>(
-                    mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    pos0, ctx, HKV, mla_kv_q8, mla_krope_q8, L.mla_rank, path);
+            if (!contiguous) {
+                if (L.is_mla) {
+                    k_mla_kv_compact_tree<<<1, 256, 0, st>>>(
+                        mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        pos0, ctx, HKV, mla_kv_q8, mla_krope_q8, L.mla_rank, path);
+                } else {
+                    k_gqa_kv_compact_tree<<<HKV, 256, 0, st>>>(
+                        kc[qi], vc[qi], pos0, ctx, HKV, HD, gqa_k_fmt, gqa_v_fmt, path);
+                }
             }
-            if (m->is_mla) {
+            if (!(L.force_dense && !(qi >= 12 && qi <= 14))) {
                 k_qsa_v2_idx_commit_tree<<<1, kQsaIdxDim, 0, st>>>(
                     idx_stage[qi], idx_k_pre[qi], pos0, ctx, path);
                 k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
@@ -3365,8 +3493,8 @@ public:
     }
 
     bool run_fore_self_test() {
-        if (!m->is_mla || !m->mtp.loaded) {
-            std::fprintf(stderr, "fore-self-test: requires MLA + MTP model\n");
+        if (!m->mtp.loaded) {
+            std::fprintf(stderr, "fore-self-test: requires MTP model (--mtp)\n");
             return false;
         }
         const int V = m->vocab_size;
@@ -3885,6 +4013,9 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
 
 int run(int argc, char** argv) {
     std::string model_path;
+    std::string teacher_path;
+    std::string gqa_layers_spec;
+    std::string dense_layers_spec;
     std::string dfly2_path;
     std::string tokens_str = "9707";
     std::string tokens_file;
@@ -3926,6 +4057,9 @@ int run(int argc, char** argv) {
     std::string draft_vocab_file;
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
+    int gqa_k_fmt = kMtpKvFp16;
+    int gqa_v_fmt = kMtpKvFp16;
+    bool gqa_kv_explicit = false;
     Engine::SampleParams cli_sp;
 
     bool serve_mode = false;
@@ -3945,6 +4079,13 @@ int run(int argc, char** argv) {
         else if (a == "--mla-kv-q8") mla_kv_q8 = true;
         else if (a == "--mla-krope-q8") mla_krope_q8 = true;
         else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
+        else if (a == "--teacher-gguf") teacher_path = need();
+        else if (a == "--gqa-layers") gqa_layers_spec = need();
+        else if (a == "--dense-layers") dense_layers_spec = need();
+        else if (a == "--gqa-kv-fp16") { gqa_k_fmt = kMtpKvFp16; gqa_v_fmt = kMtpKvFp16; gqa_kv_explicit = true; }
+        else if (a == "--gqa-kv-q8") { gqa_k_fmt = kMtpKvQ8_0; gqa_v_fmt = kMtpKvQ8_0; gqa_kv_explicit = true; }
+        else if (a == "--gqa-kv-k8v4") { gqa_k_fmt = kMtpKvQ8_0; gqa_v_fmt = kMtpKvQ4_0; gqa_kv_explicit = true; }
+        else if (a == "--gqa-kv-q4") { gqa_k_fmt = kMtpKvQ4_0; gqa_v_fmt = kMtpKvQ4_0; gqa_kv_explicit = true; }
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--fore") { use_fore = true; use_mtp = true; }
         else if (a == "--fore-mode") {
@@ -4015,9 +4156,19 @@ int run(int argc, char** argv) {
 
     Model model;
     std::string err;
-    if (!load_model(model_path, model, err, use_mtp, draft_vocab, draft_vocab_file)) {
+    if (!load_model(model_path, model, err, use_mtp, draft_vocab, draft_vocab_file,
+                    teacher_path, gqa_layers_spec, dense_layers_spec)) {
         std::fprintf(stderr, "strata-qsa27b: load failed: %s\n", err.c_str());
         return 1;
+    }
+    if (!gqa_kv_explicit) {
+        if (!gqa_layers_spec.empty() && model.has_gqa) {
+            gqa_k_fmt = kMtpKvQ8_0;
+            gqa_v_fmt = kMtpKvQ8_0;
+        } else {
+            gqa_k_fmt = kMtpKvFp16;
+            gqa_v_fmt = kMtpKvFp16;
+        }
     }
 
     // Enable Volta (sm_70) interleaved MMVQ lookup tables by default (-4% to -5.4% verify latency, bit-exact);
@@ -4058,8 +4209,20 @@ int run(int argc, char** argv) {
     eng.mtp_ring_enable = mtp_ring_enable;
     eng.mtp_ring_sink = mtp_ring_sink;
     eng.mtp_ring_win = mtp_ring_win;
-    if (use_fore && !model.is_mla) {
-        std::fprintf(stderr, "strata-qsa27b: --fore requires a QSA-MLA model\n");
+    eng.gqa_k_fmt = gqa_k_fmt;
+    eng.gqa_v_fmt = gqa_v_fmt;
+    if (!dfly2_path.empty()) {
+        if (model.has_mla && !model.dfly2_paired_mla) {
+            std::fprintf(stderr, "strata-qsa27b: --dfly2 on hybrid MLA requires layers 51, 55, 59 to remain MLA\n");
+            return 1;
+        }
+        if (!model.has_mla && (gqa_k_fmt != kMtpKvFp16 || gqa_v_fmt != kMtpKvFp16)) {
+            std::fprintf(stderr, "strata-qsa27b: --dfly2 on pure GQA requires FP16 KV (--gqa-kv-fp16)\n");
+            return 1;
+        }
+    }
+    if (use_fore && !fore_self_test && !model.dfly2_paired_mla) {
+        std::fprintf(stderr, "strata-qsa27b: --fore requires paired layers 51, 55, 59 to be MLA\n");
         return 1;
     }
     if (do_profile_detail) eng.use_cuda_graph = false;
@@ -4071,7 +4234,7 @@ int run(int argc, char** argv) {
     DFly2Runtime dfly2;
     if (!dfly2_path.empty()) {
         if (do_profile_detail) dfly2.use_graph = false;
-        if (!dfly2.load(dfly2_path, err, dfly2_qmode, model.is_mla ? model.mla_max_rank : strata::qsa27b::kMlaRank)) {
+        if (!dfly2.load(dfly2_path, err, dfly2_qmode, model.dfly2_paired_mla ? model.mla_max_rank : strata::qsa27b::kMlaRank)) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }
@@ -4330,7 +4493,7 @@ int run(int argc, char** argv) {
                     const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
                     return do_sample ? eng.decode_one_sampled(tok, sp, req_seed, ptail, pn) : eng.decode_one(tok);
                 };
-                if (use_fore && model.is_mla && model.mtp.loaded && dfly2.loaded) {
+                if (use_fore && model.dfly2_paired_mla && model.mtp.loaded && dfly2.loaded) {
                     while (emitted < limit) {
                         const int rem_draft = std::max(0, limit - emitted - 1);
                         if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
@@ -4493,7 +4656,7 @@ int run(int argc, char** argv) {
         return cli_sample ? eng.decode_one_sampled(tok, cli_sp, cli_seed, ptail, pn) : eng.decode_one(tok);
     };
 
-    if (use_fore && model.is_mla && model.mtp.loaded && dfly2.loaded) {
+    if (use_fore && model.dfly2_paired_mla && model.mtp.loaded && dfly2.loaded) {
         int rounds = 0;
         int total_accept = 0;
         SpecBackoff bo;
