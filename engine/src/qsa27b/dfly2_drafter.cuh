@@ -423,6 +423,10 @@ struct DFly2Runtime {
             vram_bytes += qbytes;
             return (const __half*) dev;
         }
+        if (quant_mode != 0) {
+            std::fprintf(stderr, "dfly2: unsupported quant_mode=%d or unaligned tensor n=%zu (refusing silent FP16 fallback)\n", quant_mode, n);
+            std::abort();
+        }
         std::vector<__half> h(n);
         if (t.dtype == "F16") {
             std::memcpy(h.data(), raw, n * 2);
@@ -440,6 +444,10 @@ struct DFly2Runtime {
 
     bool load(const std::string& path, std::string& err, int qmode = 0,
               int max_mla_rank = strata::qsa27b::kMlaRank) {
+        if (qmode != 0 && qmode != 2 && qmode != 8 && qmode != 12) {
+            err = "unsupported DFly2 quant_mode=" + std::to_string(qmode) + " (supported: 0=FP16, 2=Q4_0, 8=Q8_0, 12=Q4_K)";
+            return false;
+        }
         quant_mode = qmode;
         mla_max_rank = max_mla_rank > 0 ? max_mla_rank : strata::qsa27b::kMlaRank;
         std::vector<uint8_t> buf;

@@ -929,6 +929,8 @@ public:
             const size_t mtp_v_row_b = mtp_kv_row_bytes(mtp_v_fmt, HD);
             kc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_k_row_b);
             vc_mtp = (uint8_t*) dalloc((size_t) HKV * ctx * mtp_v_row_b);
+            CK(cudaMemset(kc_mtp, 0, (size_t) HKV * ctx * mtp_k_row_b));
+            CK(cudaMemset(vc_mtp, 0, (size_t) HKV * ctx * mtp_v_row_b));
             mtp_pacc = (float*) dalloc((size_t) H * kMtpAttnSplits * HD * 4);
             mtp_pm = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
             mtp_pl = (float*) dalloc((size_t) H * kMtpAttnSplits * 4);
@@ -1412,7 +1414,7 @@ public:
                 if (T <= kMaxVerify) {
                     // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
                     k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
-                        idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T,
+                        idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T, max_blks,
                         m->n_rot, m->rope_base, m->eps);
                 } else {
                     const int blk_start = p0 / kQsaBlock;
@@ -1791,6 +1793,10 @@ public:
 
     void mtp_kv_only(const int32_t* toks, const float* h_in_dev, int T_mtp, int p0) {
         if (!m->mtp.loaded || T_mtp <= 0) return;
+        if (T_mtp > max_chunk) {
+            std::fprintf(stderr, "strata-qsa27b: mtp_kv_only T_mtp=%d > max_chunk=%d\n", T_mtp, max_chunk);
+            std::abort();
+        }
         const int N = m->n_embd, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         wait_embd_dma();
         for (int t = 0; t < T_mtp; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
@@ -2469,9 +2475,9 @@ public:
             }
             if (m->is_mla) {
                 k_qsa_v2_idx_commit_tree<<<1, kQsaIdxDim, 0, st>>>(
-                    idx_stage[qi], idx_k_pre[qi], pos0, path);
+                    idx_stage[qi], idx_k_pre[qi], pos0, ctx, path);
                 k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
-                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, path.n_kept,
+                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, path.n_kept, max_blks,
                     m->n_rot, m->rope_base, m->eps);
             }
         }
@@ -2584,8 +2590,7 @@ public:
             prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
         }
 
-        // Wait for async GDN commit & stage dedicated d_anchor_emb + d_tok_emb (d_last_h read by DFly2/MTP).
-        wait_async_gdn();
+        // Stage dedicated d_anchor_emb + d_tok_emb (async GDN commit overlaps drafting; waited in forward_tokens/forward_tree).
         wait_embd_dma();
         m->dequant_embd(anchor_tok, h_embd_pin);
         CK(cudaMemcpyAsync(d_anchor_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
@@ -2735,7 +2740,7 @@ public:
                         cand_a[s] = d_tok;
                         len_a = s;
                     }
-                } else {
+                } else if (do_profile) {
                     CK(cudaStreamSynchronize(st));
                     float bb_f = 0.0f;
                     CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
@@ -2743,10 +2748,11 @@ public:
                 }
             }
 
-            if (do_fork && (kMaxVerify - 1 - len_a) >= 1) {
+            const int room_b_mtp = std::min(kMaxVerify - 1 - len_a, std::max(0, ctx - pos0 - 1 - len_a));
+            if (do_fork && room_b_mtp >= 1) {
                 cand_b[1] = m_tok2;
                 len_b = 1;
-                const int max_b = std::min({eff_cap, kDfly2Gamma, kMaxVerify - 1 - len_a});
+                const int max_b = std::min({eff_cap, kDfly2Gamma, room_b_mtp});
                 if (max_b >= 2) {
                     if (do_sp) {
                         CK(cudaMemcpyAsync(d_spec_ring + kSpecHistCap, &m_tok2, sizeof(int32_t), cudaMemcpyHostToDevice, st));
@@ -2758,10 +2764,12 @@ public:
                                                     c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
                                                     snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
                         CK(cudaEventRecord(ev_df_bb1, st));
-                        CK(cudaStreamSynchronize(st));
-                        float bb_f = 0.0f;
-                        CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
-                        bb_ms += (double) bb_f;
+                        if (do_profile) {
+                            CK(cudaStreamSynchronize(st));
+                            float bb_f = 0.0f;
+                            CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                            bb_ms += (double) bb_f;
+                        }
                     }
                     const double emp = std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92);
                     const double p_slot1 = sampled ? std::max((double) m_p2, emp) : (double) m_p2;
@@ -2848,7 +2856,8 @@ public:
                 len_a = s;
             }
 
-            if (fore_mode == 2 && want_fork && len_a >= 1 && (kMaxVerify - 1 - len_a) >= 1) {
+            const int room_b_2a = std::min(kMaxVerify - 1 - len_a, std::max(0, ctx - pos0 - 1 - len_a));
+            if (fore_mode == 2 && want_fork && len_a >= 1 && room_b_2a >= 1) {
                 int32_t m_tok1 = 0, m_tok2 = 0;
                 float m_p1 = 0.0f, m_p2 = 0.0f;
                 mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
@@ -2856,7 +2865,7 @@ public:
 
                 const int32_t b1 = (m_tok1 != cand_a[1]) ? m_tok1 : m_tok2;
                 const float p_b1 = (m_tok1 != cand_a[1]) ? m_p1 : m_p2;
-                const int max_b = std::min({eff_cap, kDfly2Gamma, kMaxVerify - 1 - len_a});
+                const int max_b = std::min({eff_cap, kDfly2Gamma, room_b_2a});
                 if (max_b >= 1 && b1 >= 0 && b1 != cand_a[1] && p_b1 >= fore_fork_p2) {
                     cand_b[1] = b1;
                     len_b = 1;
@@ -2871,10 +2880,12 @@ public:
                                                         c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
                                                         snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
                             CK(cudaEventRecord(ev_df_bb1, st));
-                            CK(cudaStreamSynchronize(st));
-                            float bb_f = 0.0f;
-                            CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
-                            bb_ms += (double) bb_f;
+                            if (do_profile) {
+                                CK(cudaStreamSynchronize(st));
+                                float bb_f = 0.0f;
+                                CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                                bb_ms += (double) bb_f;
+                            }
                         }
                         const double p_slot1 = sampled
                             ? std::max((double) p_b1, std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92))
@@ -2916,7 +2927,7 @@ public:
         int win_branch = -1; // -1=miss, 0=A, 1=B
         TreePath win_path{};
         int32_t win_cand[kMaxVerify] = {};
-        const bool use_tree_ver = (len_b > 0) || (len_a > 0 && fore_mode <= 1) || (fore_mode == 3 && sampled && len_a > 0);
+        const bool use_tree_ver = (len_b > 0) || (len_a > 0 && fore_mode <= 1) || ((fore_mode == 2 || fore_mode == 3) && sampled && len_a > 0);
 
         const auto tv0 = Clock::now();
         int T_ver = 1;
@@ -3535,6 +3546,10 @@ int run(int argc, char** argv) {
     }
     eng.mtp_k_fmt = mtp_k_fmt;
     eng.mtp_v_fmt = mtp_v_fmt;
+    if (use_fore && !model.is_mla) {
+        std::fprintf(stderr, "strata-qsa27b: --fore requires a QSA-MLA model\n");
+        return 1;
+    }
     if (do_profile_detail) eng.use_cuda_graph = false;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
@@ -3548,6 +3563,10 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "strata-qsa27b: post-dfly2 VRAM free = %.2f GiB (%.1f MiB)\n",
+                     (double) free_b / (1024.0 * 1024.0 * 1024.0), (double) free_b / (1024.0 * 1024.0));
     }
 
     if (fore_self_test) {
@@ -3764,7 +3783,7 @@ int run(int argc, char** argv) {
                     const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
                     return do_sample ? eng.decode_one_sampled(tok, sp, req_seed, ptail, pn) : eng.decode_one(tok);
                 };
-                if (use_fore && model.mtp.loaded && dfly2.loaded) {
+                if (use_fore && model.is_mla && model.mtp.loaded && dfly2.loaded) {
                     while (emitted < limit) {
                         const int rem_draft = std::max(0, limit - emitted - 1);
                         if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
@@ -3775,7 +3794,7 @@ int run(int argc, char** argv) {
                                                cudaMemcpyDeviceToDevice, eng.st));
                             next_tok = run_plain_step(prev_tok);
                             live_tokens.push_back(prev_tok);
-                            eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                            if (eng.fore_mode != 0) eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
                             const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
                             if (rem_draft > 0) bo.record_plain(pms);
                             if (!emit_tok(next_tok)) break;
@@ -3927,7 +3946,7 @@ int run(int argc, char** argv) {
         return cli_sample ? eng.decode_one_sampled(tok, cli_sp, cli_seed, ptail, pn) : eng.decode_one(tok);
     };
 
-    if (use_fore && model.mtp.loaded && dfly2.loaded) {
+    if (use_fore && model.is_mla && model.mtp.loaded && dfly2.loaded) {
         int rounds = 0;
         int total_accept = 0;
         SpecBackoff bo;
@@ -3939,7 +3958,7 @@ int run(int argc, char** argv) {
                 CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4, cudaMemcpyDeviceToDevice, eng.st));
                 next_tok = run_cli_plain(prev_tok);
                 cli_hist.push_back(prev_tok);
-                eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                if (eng.fore_mode != 0) eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
                 const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
                 bo.record_plain(pms);
                 gen.push_back(next_tok);
@@ -3951,8 +3970,8 @@ int run(int argc, char** argv) {
             int n_acc = 0;
             const int32_t* ptail = cli_hist.data() + cli_pen_base;
             const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
-            next_tok = eng.fore_round(dfly2, anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn,
-                                      std::max(0, ctx - eng.pos - 1));
+            const int rem_cap = std::min(std::max(0, ctx - eng.pos - 1), std::max(0, n_gen - (int) gen.size() - 1));
+            next_tok = eng.fore_round(dfly2, anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn, rem_cap);
             const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
             cli_hist.push_back(anchor);
             for (int k = 0; k < n_acc && (prev_sz + (size_t) k) < gen.size(); ++k) {
