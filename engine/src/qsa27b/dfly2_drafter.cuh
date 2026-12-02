@@ -209,6 +209,7 @@ struct DFly2Runtime {
     cudaGraphExec_t graph_bb = nullptr;
     cudaGraphExec_t graph_slot[8] = {};
     cudaGraphExec_t graph_bb_mla = nullptr;
+    cudaGraphExec_t graph_bb_mla_vis = nullptr;
     cudaGraphExec_t graph_slot_mla[8] = {};
 
     std::vector<void*> allocs;
@@ -217,6 +218,7 @@ struct DFly2Runtime {
         if (graph_bb) cudaGraphExecDestroy(graph_bb);
         for (int i = 0; i < 8; ++i) if (graph_slot[i]) cudaGraphExecDestroy(graph_slot[i]);
         if (graph_bb_mla) cudaGraphExecDestroy(graph_bb_mla);
+        if (graph_bb_mla_vis) cudaGraphExecDestroy(graph_bb_mla_vis);
         for (int i = 0; i < 8; ++i) if (graph_slot_mla[i]) cudaGraphExecDestroy(graph_slot_mla[i]);
         for (void* p : allocs) cudaFree(p);
     }
@@ -757,7 +759,8 @@ struct DFly2Runtime {
                                    const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
                                    const int paired_ranks[3],
                                    int32_t* const snap_top[3], const int32_t snap_nsel[3],
-                                   int anchor, int ctx, bool kv_q8, bool krope_q8, bool use_wmma) {
+                                   int anchor, int ctx, bool kv_q8, bool krope_q8, bool use_wmma,
+                                   const float* d_vis_c1_emb = nullptr) {
         last_prep_ptr = nullptr;
         last_prep_elems = 0;
         last_prep_has_il = false;
@@ -769,7 +772,14 @@ struct DFly2Runtime {
         } else {
             cudaMemcpyAsync(h_blk, d_anchor_emb, (size_t) N * 4, cudaMemcpyDeviceToDevice, st);
         }
-        cudaMemcpyAsync(h_blk + N, mask_emb, (size_t) gamma * N * 4, cudaMemcpyDeviceToDevice, st);
+        if (d_vis_c1_emb != nullptr) {
+            cudaMemcpyAsync(h_blk + N, d_vis_c1_emb, (size_t) N * 4, cudaMemcpyDeviceToDevice, st);
+            if (gamma > 1) {
+                cudaMemcpyAsync(h_blk + 2 * N, mask_emb + N, (size_t) (gamma - 1) * N * 4, cudaMemcpyDeviceToDevice, st);
+            }
+        } else {
+            cudaMemcpyAsync(h_blk + N, mask_emb, (size_t) gamma * N * 4, cudaMemcpyDeviceToDevice, st);
+        }
 
         const float scale = 1.0f / sqrtf((float) HD);
         const int G = H / HKV;
@@ -893,6 +903,54 @@ struct DFly2Runtime {
             forward_backbone_mla_body(blas, st, d_anchor_emb, d_last_hidden, c_kv_paired, kr_paired, ir_paired,
                                       w_kb_paired, w_vb_paired, paired_ranks, snap_top, snap_nsel,
                                       anchor, ctx, kv_q8, krope_q8, use_wmma);
+        }
+    }
+
+    // FoRE Visible-Prefix Backbone (d_vis_c1_emb staged at slot 1, mask_emb[1..4] at slots 2..5)
+    void forward_backbone_mla_vis(cublasHandle_t blas, cudaStream_t st,
+                                  const float* d_anchor_emb, const float* d_vis_c1_emb, const float* d_last_hidden,
+                                  uint8_t* const c_kv_paired[3], uint8_t* const kr_paired[3],
+                                  float* const ir_paired[3],
+                                  const __half* const w_kb_paired[3], const __half* const w_vb_paired[3],
+                                  const int paired_ranks[3],
+                                  int32_t* const snap_top[3], const int32_t snap_nsel[3],
+                                  int anchor, int ctx, bool kv_q8, bool krope_q8) {
+        const int32_t a_val = (int32_t) anchor;
+        cudaMemcpyAsync(d_anchor, &a_val, sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_snap_nsel, snap_nsel, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
+        const bool use_wmma = !scalar_sparse && H == 24 && HKV == 4 &&
+                              (paired_ranks[0] == 256 || paired_ranks[0] == 384 || paired_ranks[0] == 512) &&
+                              (paired_ranks[1] == 256 || paired_ranks[1] == 384 || paired_ranks[1] == 512) &&
+                              (paired_ranks[2] == 256 || paired_ranks[2] == 384 || paired_ranks[2] == 512);
+        if (use_graph && quant_mode != 0 && use_wmma && d_last_hidden != nullptr) {
+            if (!graph_bb_mla_vis) {
+                cudaGraph_t g = nullptr;
+                cudaError_t err = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla_vis BeginCapture failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                forward_backbone_mla_body(blas, st, d_anchor_emb, d_last_hidden, c_kv_paired, kr_paired, ir_paired,
+                                          w_kb_paired, w_vb_paired, paired_ranks, snap_top, snap_nsel,
+                                          anchor, ctx, kv_q8, krope_q8, use_wmma, d_vis_c1_emb);
+                err = cudaStreamEndCapture(st, &g);
+                if (err != cudaSuccess || !g) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla_vis EndCapture failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+                err = cudaGraphInstantiate(&graph_bb_mla_vis, g, nullptr, nullptr, 0);
+                cudaGraphDestroy(g);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "strata-qsa27b: graph_bb_mla_vis Instantiate failed: %s\n", cudaGetErrorString(err));
+                    std::exit(1);
+                }
+            }
+            cudaGraphLaunch(graph_bb_mla_vis, st);
+        } else {
+            forward_backbone_mla_body(blas, st, d_anchor_emb, d_last_hidden, c_kv_paired, kr_paired, ir_paired,
+                                      w_kb_paired, w_vb_paired, paired_ranks, snap_top, snap_nsel,
+                                      anchor, ctx, kv_q8, krope_q8, use_wmma, d_vis_c1_emb);
         }
     }
 

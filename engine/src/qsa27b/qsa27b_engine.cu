@@ -651,16 +651,16 @@ public:
     int graph_hits_dec = 0, graph_hits_ver = 0, graph_misses = 0;
     bool adaptive_spec = true;
     // Strata hy4_spec.hip.h-style online cost model (ms), calibrated to V100 post-Phase-4 + sm_70 table
-    static constexpr double kInitBbMs = 3.2;
-    static constexpr double kInitSlotMs = 0.45;
-    static constexpr double kInitVerMs[kDfly2BlockLen + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5};
-    double ema_bb_ms = kInitBbMs;
-    double ema_slot_ms = kInitSlotMs;
-    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5};
-    double sample_alpha_num = 3.0;
-    double sample_alpha_den = 5.0;
     static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
+    static constexpr double kInitBbMs = 3.2;
+    static constexpr double kInitSlotMs = 0.45;
+    static constexpr double kInitVerMs[kMaxVerify + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5, 41.0, 43.5};
+    double ema_bb_ms = kInitBbMs;
+    double ema_slot_ms = kInitSlotMs;
+    double ema_ver_ms[kMaxVerify + 1] = {0.0, 26.0, 29.5, 32.0, 34.5, 36.5, 38.5, 41.0, 43.5};
+    double sample_alpha_num = 3.0;
+    double sample_alpha_den = 5.0;
     static constexpr int kSpecHistCap = strata::core::kCoupledHistCap;
 
     const Model* m = nullptr;
@@ -718,8 +718,28 @@ public:
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
     cudaGraphExec_t graph_dec_long = nullptr;
     cudaGraphExec_t graph_ver_long[kMaxVerify + 1] = {};
+    cudaGraphExec_t graph_ver_tree[kMaxVerify + 1] = {};
+    cudaGraphExec_t graph_ver_tree_long[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
+    float* d_anchor_emb = nullptr; // [N] dedicated anchor embedding for FoRE (isolated from d_tok_emb)
+    float* d_vis_c1_emb = nullptr; // [N] visible slot-1 embedding staging for FoRE 1b/2a
+    TreeDesc* d_tree_desc = nullptr;
+    std::vector<__half*> idx_stage;
+    __half* idx_pool_tmp = nullptr;
+    int32_t* d_spec_qrows_b = nullptr;
+    int32_t* d_pick2 = nullptr;
+    float* d_prob2 = nullptr;
+    float* d_am_pmax2 = nullptr;
+    int32_t* d_am_pidx2 = nullptr;
+    float* d_am_max2 = nullptr;
+    int fore_mode = 2; // 0=1a, 1=1b, 2=2a
+    bool fore_vis = false;
+    bool fore_mtp_shortlist = false;
+    float fore_fork_p1 = 0.65f;
+    float fore_fork_p2 = 0.15f;
+    double prof_fore_mtp_ms = 0.0;
+    int fore_forks = 0, fore_a_hits = 0, fore_b_hits = 0, fore_misses = 0, fore_b_bonus_toks = 0;
     // Native MTP (blk.64) 1-layer quantized KV cache + dedicated split-K scratch buffers (allocated only when m->mtp.loaded)
     uint8_t* kc_mtp = nullptr;
     uint8_t* vc_mtp = nullptr;
@@ -889,6 +909,16 @@ public:
         }
         d_last_h = (float*) dalloc((size_t) N * 4);
         d_tok_emb = (float*) dalloc((size_t) N * 4);
+        d_anchor_emb = (float*) dalloc((size_t) N * 4);
+        d_vis_c1_emb = (float*) dalloc((size_t) N * 4);
+        d_tree_desc = (TreeDesc*) dalloc(sizeof(TreeDesc));
+        if (m->is_mla) {
+            idx_stage.resize((size_t) m->n_qsa, nullptr);
+            for (int i = 0; i < m->n_qsa; ++i) {
+                idx_stage[i] = (__half*) dalloc((size_t) kMaxVerify * kQsaIdxDim * 2);
+            }
+            idx_pool_tmp = (__half*) dalloc((size_t) 4 * kQsaIdxDim * 2);
+        }
         if (m->mtp.loaded) {
             if (H != HKV * 6 || HD != 256) {
                 std::fprintf(stderr, "strata-qsa27b: MTP Flash-Decode requires G=6 and HD=256 (got H=%d HKV=%d HD=%d)\n",
@@ -959,17 +989,23 @@ public:
 
         logits = (float*) dalloc((size_t) kMaxVerify * m->vocab_size * 4);
         d_pick = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+        d_pick2 = (int32_t*) dalloc(sizeof(int32_t));
         d_pos = (int32_t*) dalloc(sizeof(int32_t));
         for (int k = 0; k < 3; ++k) d_ver_n_sel[k] = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
         d_prob = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
+        d_prob2 = (float*) dalloc(sizeof(float));
         d_am_pmax = (float*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(float));
         d_am_pidx = (int32_t*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(int32_t));
         d_am_max = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
+        d_am_pmax2 = (float*) dalloc((size_t) kArgmaxSplits * sizeof(float));
+        d_am_pidx2 = (int32_t*) dalloc((size_t) kArgmaxSplits * sizeof(int32_t));
+        d_am_max2 = (float*) dalloc(sizeof(float));
 
         d_spec_params = (K::SamplerParams*) dalloc(sizeof(K::SamplerParams));
         d_spec_ring = (int32_t*) dalloc((size_t) (kSpecHistCap + kMaxVerify) * sizeof(int32_t));
         d_spec_step_rec = (int32_t*) dalloc(sizeof(int32_t));
         d_spec_qrows = (int32_t*) dalloc((size_t) kMaxVerify * strata::core::kSpecQStride * sizeof(int32_t));
+        d_spec_qrows_b = (int32_t*) dalloc((size_t) kMaxVerify * strata::core::kSpecQStride * sizeof(int32_t));
         d_spec_dtok = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
         d_spec_hist = (int32_t*) dalloc((size_t) kMaxVerify * kSpecHistCap * sizeof(int32_t));
         const size_t spec_scratch_bytes = K::coupled_draft_scratch_bytes(m->vocab_size);
@@ -1002,6 +1038,8 @@ public:
         for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver[i]) cudaGraphExecDestroy(graph_ver[i]);
         if (graph_dec_long) cudaGraphExecDestroy(graph_dec_long);
         for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver_long[i]) cudaGraphExecDestroy(graph_ver_long[i]);
+        for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver_tree[i]) cudaGraphExecDestroy(graph_ver_tree[i]);
+        for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver_tree_long[i]) cudaGraphExecDestroy(graph_ver_tree_long[i]);
         if (h_embd_pin) cudaFreeHost(h_embd_pin);
         if (ev_ver_done) cudaEventDestroy(ev_ver_done);
         if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
@@ -1081,15 +1119,21 @@ public:
     void reset_spec_stats() {
         ema_bb_ms = kInitBbMs;
         ema_slot_ms = kInitSlotMs;
-        for (int i = 0; i <= kDfly2BlockLen; ++i) ema_ver_ms[i] = kInitVerMs[i];
+        for (int i = 0; i <= kMaxVerify; ++i) ema_ver_ms[i] = kInitVerMs[i];
         reset_spec_alpha();
         prof_bb_ms = 0.0;
         prof_corr_ms = 0.0;
         prof_head_ms = 0.0;
         prof_ver_ms = 0.0;
         prof_com_ms = 0.0;
+        prof_fore_mtp_ms = 0.0;
         prof_rounds = 0;
         total_drafted = 0;
+        fore_forks = 0;
+        fore_a_hits = 0;
+        fore_b_hits = 0;
+        fore_misses = 0;
+        fore_b_bonus_toks = 0;
     }
 
     void wait_embd_dma() {
@@ -1204,7 +1248,8 @@ public:
         }
     }
 
-    void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap, bool fuse_prev_y) {
+    void run_layer(const Layer& L, int T, int p0, bool verify, bool capture_last_snap, bool fuse_prev_y,
+                   bool is_tree = false, int tree_max_depth = 0) {
         const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
 
@@ -1237,31 +1282,38 @@ public:
             prof_end(p_gp1);
 
             const int p_gr = prof_begin(PB_GDN_RECUR);
-            if (T > gemm_t && !verify && T >= 3) {
-                k_conv_prefill<<<dim3(C / 128, T), 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T);
-                k_conv_hist_update<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, C, T);
+            if (is_tree) {
+                k_conv_tree_verify<<<dim3(C / 128, T), 128, 0, st>>>(
+                    conv[gi], qkv_b, L.conv, hc_b, d_tree_desc, C, 2 * HK, m->eps);
+                k_gdn_tree_verify<<<dim3(HV, 2), dim3(128, 4), 0, st>>>(
+                    S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, d_tree_desc, HK, HV);
             } else {
-                k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
-            }
-            if (T >= kGdnChunk && !verify) {
-                const int n_chk = T / kGdnChunk;
-                const int t_chk = n_chk * kGdnChunk;
-                k_gdn_wy_prep<<<dim3(HV, n_chk), 128, 0, st>>>(
-                    hc_b, al_b, be_b, gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, C, HK, HV, n_chk);
-                k_gdn_wy_recur<<<dim3(HV, 4), 128, 0, st>>>(
-                    S[gi], gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, gdn_oraw, HV, n_chk);
-                k_gdn_rmsnorm_gate<<<dim3(HV, t_chk), 128, 0, st>>>(
-                    gdn_oraw, z, L.ssm_norm, gdn_y, HV, m->eps);
-                if (t_chk < T) {
-                    const int rem = T - t_chk;
-                    k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(
-                        S[gi], hc_b + (size_t) t_chk * C, C,
-                        al_b + (size_t) t_chk * HV, be_b + (size_t) t_chk * HV,
-                        z + (size_t) t_chk * HV * 128, L.ssm_norm, m->eps,
-                        gdn_y + (size_t) t_chk * HV * 128, HK, HV, rem, true);
+                if (T > gemm_t && !verify && T >= 3) {
+                    k_conv_prefill<<<dim3(C / 128, T), 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T);
+                    k_conv_hist_update<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, C, T);
+                } else {
+                    k_conv_seq<<<C / 128, 128, 0, st>>>(conv[gi], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
                 }
-            } else {
-                k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+                if (T >= kGdnChunk && !verify) {
+                    const int n_chk = T / kGdnChunk;
+                    const int t_chk = n_chk * kGdnChunk;
+                    k_gdn_wy_prep<<<dim3(HV, n_chk), 128, 0, st>>>(
+                        hc_b, al_b, be_b, gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, C, HK, HV, n_chk);
+                    k_gdn_wy_recur<<<dim3(HV, 4), 128, 0, st>>>(
+                        S[gi], gdn_W, gdn_U, gdn_Qsc, gdn_Ksc, gdn_L, gdn_Gend, gdn_oraw, HV, n_chk);
+                    k_gdn_rmsnorm_gate<<<dim3(HV, t_chk), 128, 0, st>>>(
+                        gdn_oraw, z, L.ssm_norm, gdn_y, HV, m->eps);
+                    if (t_chk < T) {
+                        const int rem = T - t_chk;
+                        k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(
+                            S[gi], hc_b + (size_t) t_chk * C, C,
+                            al_b + (size_t) t_chk * HV, be_b + (size_t) t_chk * HV,
+                            z + (size_t) t_chk * HV * 128, L.ssm_norm, m->eps,
+                            gdn_y + (size_t) t_chk * HV * 128, HK, HV, rem, true);
+                    }
+                } else {
+                    k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+                }
             }
             prof_end(p_gr);
 
@@ -1284,9 +1336,15 @@ public:
                 const float one = 1.0f, zero = 0.0f;
                 apply(L.w_dkv, mla_c_raw, T);
                 apply(L.w_kr, mla_kr_raw, T);
-                k_mla_q_prep<<<dim3(H, T), kThreads, 0, st>>>(
-                    qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
-                    H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps);
+                if (is_tree) {
+                    k_mla_q_prep_tree<<<dim3(H, T), kThreads, 0, st>>>(
+                        qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
+                        H, HKV, HD, m->n_rot, d_pos, d_tree_desc, T, m->rope_base, m->eps);
+                } else {
+                    k_mla_q_prep<<<dim3(H, T), kThreads, 0, st>>>(
+                        qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
+                        H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps);
+                }
                 k_f32_to_f16_flat<<<grid1((int64_t) T * R), kThreads, 0, st>>>(
                     mla_c_raw, mla_c_f16, (int64_t) T * R);
                 // Pre-quant u_raw = w_uk_raw_f16 @ c_raw for Exact KNorm inv_rms
@@ -1302,61 +1360,98 @@ public:
                     std::fprintf(stderr, "strata-qsa27b: MLA cublas u_raw failed\n");
                     std::exit(1);
                 }
-                k_mla_kv_write<<<T, R, 0, st>>>(
-                    mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
-                    mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R);
+                if (is_tree) {
+                    k_mla_kv_write_tree<<<T, R, 0, st>>>(
+                        mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
+                        mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        d_pos, d_tree_desc, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps,
+                        mla_kv_q8, mla_krope_q8, R);
+                } else {
+                    k_mla_kv_write<<<T, R, 0, st>>>(
+                        mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
+                        mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                        d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R);
+                }
             }
             prof_end(p_qp1);
 
             // QSA v2 Indexer
             const int p_ip = prof_begin(PB_IDX_PREP);
             f32mm(L.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
-            k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], d_pos, T, ctx, m->eps);
-
-            if (T <= kMaxVerify) {
-                // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
-                k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
-                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T,
-                    m->n_rot, m->rope_base, m->eps);
-            } else {
-                const int blk_start = p0 / kQsaBlock;
-                const int blk_end = (p0 + T) / kQsaBlock;
-                if (blk_end > blk_start) {
-                    k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
-                        idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
-                        m->n_rot, m->rope_base, m->eps);
-                }
-            }
-
             static const bool scalar_sparse = (std::getenv("STRATA_SCALAR_SPARSE") != nullptr);
-            const int max_completed = (p0 + T - 1) / kQsaBlock;
-            if (max_completed <= kQsaTopBlocks) {
-                prof_end(p_ip);
-                const int p_it = prof_begin(PB_IDX_TOPK);
-                k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, d_pos, kQsaTopBlocks);
-                prof_end(p_it);
-            } else {
-                f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
-                k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
-                    idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
-                prof_end(p_ip);
-                const int p_is = prof_begin(PB_IDX_SCORE);
-                if (!scalar_sparse && T > gemm_t) {
-                    k_qsa_v2_score_wmma<<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
-                        idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
-                } else if (T <= kMaxVerify) {
-                    k_qsa_v2_score_decode<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
-                        idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
+            if (is_tree) {
+                k_qsa_v2_k_append_tree<<<T, kQsaIdxDim, 0, st>>>(
+                    idx_k_raw, L.idx_k_pre_norm, idx_stage[qi], T, m->eps);
+                const int max_completed = (p0 + tree_max_depth) / kQsaBlock;
+                if (max_completed <= kQsaTopBlocks) {
+                    prof_end(p_ip);
+                    const int p_it = prof_begin(PB_IDX_TOPK);
+                    k_qsa_v2_trivial_topk_tree<<<T, kThreads, 0, st>>>(
+                        top_blocks, n_sel, d_pos, d_tree_desc, kQsaTopBlocks);
+                    prof_end(p_it);
                 } else {
-                    k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
-                        idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
+                    f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
+                    k_qsa_v2_q_prep_tree<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
+                        idx_q_raw, L.idx_q_norm, idx_q, d_pos, d_tree_desc, m->n_rot, m->rope_base, m->eps);
+                    k_qsa_v2_k_pool_tree<<<dim3(2, 2), kQsaIdxDim, 0, st>>>(
+                        idx_k_pre[qi], idx_stage[qi], L.idx_k_norm, idx_pool_tmp,
+                        d_pos, d_tree_desc, m->n_rot, m->rope_base, m->eps);
+                    prof_end(p_ip);
+                    const int p_is = prof_begin(PB_IDX_SCORE);
+                    k_qsa_v2_score_decode_tree<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[qi], idx_pool_tmp, idx_scores, d_pos, d_tree_desc, T, max_blks);
+                    prof_end(p_is);
+                    const int p_it = prof_begin(PB_IDX_TOPK);
+                    k_qsa_v2_select_topk_tree<<<T, 512, 0, st>>>(
+                        idx_scores, top_blocks, n_sel, d_pos, d_tree_desc, max_blks, kQsaTopBlocks);
+                    prof_end(p_it);
                 }
-                prof_end(p_is);
-                const int p_it = prof_begin(PB_IDX_TOPK);
-                k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
-                    idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
-                prof_end(p_it);
+            } else {
+                k_qsa_v2_k_append<<<T, kQsaIdxDim, 0, st>>>(idx_k_raw, L.idx_k_pre_norm, idx_k_pre[qi], d_pos, T, ctx, m->eps);
+
+                if (T <= kMaxVerify) {
+                    // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
+                    k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
+                        idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T,
+                        m->n_rot, m->rope_base, m->eps);
+                } else {
+                    const int blk_start = p0 / kQsaBlock;
+                    const int blk_end = (p0 + T) / kQsaBlock;
+                    if (blk_end > blk_start) {
+                        k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
+                            idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
+                            m->n_rot, m->rope_base, m->eps);
+                    }
+                }
+
+                const int max_completed = (p0 + T - 1) / kQsaBlock;
+                if (max_completed <= kQsaTopBlocks) {
+                    prof_end(p_ip);
+                    const int p_it = prof_begin(PB_IDX_TOPK);
+                    k_qsa_v2_trivial_topk<<<T, kThreads, 0, st>>>(top_blocks, n_sel, d_pos, kQsaTopBlocks);
+                    prof_end(p_it);
+                } else {
+                    f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
+                    k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
+                        idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
+                    prof_end(p_ip);
+                    const int p_is = prof_begin(PB_IDX_SCORE);
+                    if (!verify && !scalar_sparse && T > gemm_t) {
+                        k_qsa_v2_score_wmma<<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
+                            idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
+                    } else if (T <= kMaxVerify) {
+                        k_qsa_v2_score_decode<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                            idx_q, idx_pooled[qi], idx_scores, d_pos, T, max_blks);
+                    } else {
+                        k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
+                            idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
+                    }
+                    prof_end(p_is);
+                    const int p_it = prof_begin(PB_IDX_TOPK);
+                    k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
+                        idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
+                    prof_end(p_it);
+                }
             }
 
             // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
@@ -1382,6 +1477,7 @@ public:
                 const int R = L.mla_rank;
                 const int G = H / HKV;
                 const int nope_dim = HD - m->n_rot;
+                const int max_completed_mla = (p0 + (is_tree ? tree_max_depth : (T - 1))) / kQsaBlock;
                 const float one = 1.0f, zero = 0.0f;
                 // 1. Query absorption: q_lat = w_kb_f16 @ q_nope_f16
                 const int p_mp1 = prof_begin(PB_MLA_PROJ);
@@ -1398,9 +1494,9 @@ public:
                     std::exit(1);
                 }
                 prof_end(p_mp1);
-                // 2. Absorbed MLA Attention: Tensor-Core Dense Prefill (L_cur <= kMaxDenseL) or Split-K Sparse
+                // 2. Absorbed MLA Attention: Tensor-Core Dense Prefill or Split-K Sparse / Tree
                 const int p_ma = prof_begin(PB_MLA_ATTN);
-                if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                if (!verify && T > gemm_t && max_completed_mla <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
                     const int L_cur = p0 + T;
                     const float sc = 1.0f / sqrtf((float) HD);
                     k_mla_tc_dequant_c<<<L_cur, R, 0, st>>>(mla_c_kv[qi], mla_tc_c_f16, L_cur, mla_kv_q8, R);
@@ -1408,7 +1504,6 @@ public:
                     k_mla_tc_pack_qr<<<dim3(H, T), 64, 0, st>>>(mla_q_rope, mla_tc_qr_f16, H, HKV, T);
                     k_f32_to_f16_flat<<<grid1((int64_t) H * T * R), kThreads, 0, st>>>(
                         mla_q_lat_f32, mla_tc_ql_f16, (int64_t) H * T * R);
-                    // S = sc * (C^T @ Q_lat + K_rope^T @ Q_rope)
                     if (cublasGemmStridedBatchedEx(
                             blas, CUBLAS_OP_T, CUBLAS_OP_N, L_cur, G * T, R,
                             &sc, mla_tc_c_f16, CUDA_R_16F, R, 0LL,
@@ -1429,7 +1524,6 @@ public:
                     }
                     k_mla_tc_causal_softmax<<<H * T, 256, 0, st>>>(
                         attn_s_f32, mla_k_inv_rms[qi], attn_p_f16, T, G, L_cur, ctx, p0);
-                    // out_lat_f16 = C @ P  ([R, L_cur] @ [L_cur, G*T] -> [R, G*T])
                     if (cublasGemmStridedBatchedEx(
                             blas, CUBLAS_OP_N, CUBLAS_OP_N, R, G * T, L_cur,
                             &one, mla_tc_c_f16, CUDA_R_16F, R, 0LL,
@@ -1439,23 +1533,37 @@ public:
                         std::fprintf(stderr, "strata-qsa27b: MLA TC cublas PC failed\n");
                         std::exit(1);
                     }
-                } else if (!scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
+                } else if (!verify && !scalar_sparse && T > gemm_t && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
                     launch_qsa_mla_sparse_flash_wmma(
                         mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
                         top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
                         1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
                 } else if (!scalar_sparse && T <= kMaxVerify && H == 24 && HKV == 4 && (R == 256 || R == 384 || R == 512)) {
-                    launch_qsa_mla_decode_splitk_wmma<false>(
-                        mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
-                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                    if (is_tree) {
+                        launch_qsa_mla_decode_splitk_wmma_tree(
+                            mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaTopBlocks,
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                    } else {
+                        launch_qsa_mla_decode_splitk_wmma<false>(
+                            mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                    }
                     k_qsa_mla_splitk_merge_lse<<<H * T, R, 0, st>>>(
                         mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, T, R);
                 } else {
-                    k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
-                        mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
-                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                    if (is_tree) {
+                        k_qsa_mla_sparse_attn_part_tree<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                            mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
+                            H, HKV, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                    } else {
+                        k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                            mla_q_rope, mla_q_lat_f32, mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                            top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                            1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                    }
                     k_qsa_mla_sparse_attn_merge<<<H * T, R, 0, st>>>(
                         mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T, R);
                 }
@@ -1479,7 +1587,8 @@ public:
                 prof_end(p_mp2);
             } else {
                 const int p_ma = prof_begin(PB_MLA_ATTN);
-                if (T > gemm_t && max_completed <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
+                const int max_completed_qsa = (p0 + (is_tree ? tree_max_depth : (T - 1))) / kQsaBlock;
+                if (!verify && T > gemm_t && max_completed_qsa <= kQsaTopBlocks && (p0 + T) <= kMaxDenseL) {
                     // Milestone 9: Volta HMMA.884 Tensor Core Dense Causal Prefill Attention
                     const int G = H / HKV;
                     const int L_cur = p0 + T;
@@ -1554,10 +1663,11 @@ public:
         }
     }
 
-    void run_forward_body(int T, int p0, bool compute_logits, bool verify) {
+    void run_forward_body(int T, int p0, bool compute_logits, bool verify,
+                          bool is_tree = false, int tree_max_depth = 0) {
         const int N = m->n_embd;
         for (int l = 0; l < m->n_layers; ++l) {
-            run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0);
+            run_layer(m->layers[(size_t) l], T, p0, verify, compute_logits, l > 0, is_tree, tree_max_depth);
         }
         const int p_end = prof_begin(PB_OTHER);
         k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, y, (int64_t) T * N);
@@ -1857,9 +1967,10 @@ public:
     }
 
     void draft_slot_pick(int dv, bool use_dh, bool do_sp, bool sampled, int pos0, int j,
-                         int32_t* out_tok, float* out_p) {
+                         int32_t* out_tok, float* out_p, int32_t* qrows_dst = nullptr,
+                         bool force_prob = false) {
         if (!do_sp) {
-            if (draft_thresh > 0.0f) {
+            if (draft_thresh > 0.0f || force_prob) {
                 k_argmax_part<<<dim3(kArgmaxSplits, 1), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, dv);
                 k_argmax_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, d_am_max);
                 k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
@@ -1879,11 +1990,12 @@ public:
         CK(cudaMemcpyAsync(d_spec_step_rec, &step_cell, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         const int32_t* sub_to_id = use_dh ? m->d_draft_d2t : nullptr;
         const int32_t* id_to_sub = use_dh ? m->d_draft_t2d : nullptr;
+        int32_t* qdst = qrows_dst ? qrows_dst : d_spec_qrows;
         if (sampled) {
             // gate_pick=0 writes q_max (independent of the realized draw) so target rejection sampling stays exact.
             K::spec_draft_sample(logits, dv, sub_to_id, id_to_sub, m->vocab_size,
                                  d_spec_params, d_spec_ring, kSpecHistCap, j, d_spec_step_rec,
-                                 d_spec_scratch, d_pick, d_prob, d_spec_qrows,
+                                 d_spec_scratch, d_pick, d_prob, qdst,
                                  0, strata::core::spec_draft_temp_scale(), st);
         } else {
             K::coupled_draft_sample(logits, dv, sub_to_id, id_to_sub, m->vocab_size,
@@ -2114,7 +2226,7 @@ public:
         prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
         const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         ema_bb_ms = 0.8 * ema_bb_ms + 0.2 * bb_cur;
-        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
+        if (T_ver >= 1 && T_ver <= kMaxVerify) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
         if (slots_run > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) slots_run);
         ++prof_rounds;
         return next_anchor;
@@ -2243,10 +2355,985 @@ public:
         prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
         const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
-        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
+        if (T_ver >= 1 && T_ver <= kMaxVerify) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
         if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((d_ms + h_ms) / (double) n_draft);
         ++prof_rounds;
         return next_anchor;
+    }
+
+    static TreeDesc build_fore_tree(int len_a, int len_b, const int32_t* cand_a, const int32_t* cand_b,
+                                    int32_t anchor_tok, int32_t out_toks[kMaxVerify]) {
+        TreeDesc td{};
+        for (int i = 0; i < 8; ++i) {
+            td.parent[i] = -1;
+            td.depth[i] = 0;
+            for (int d = 0; d < 8; ++d) td.anc_at_depth[i][d] = -1;
+        }
+        out_toks[0] = anchor_tok;
+        td.parent[0] = -1;
+        td.depth[0] = 0;
+        for (int k = 0; k < len_a; ++k) {
+            const int node = 1 + k;
+            out_toks[node] = cand_a[k + 1];
+            td.parent[node] = (int8_t) (node - 1);
+            td.depth[node] = (int8_t) (k + 1);
+        }
+        td.branch_start = (int8_t) (1 + len_a);
+        for (int k = 0; k < len_b; ++k) {
+            const int node = (int) td.branch_start + k;
+            out_toks[node] = cand_b[k + 1];
+            td.parent[node] = (k == 0) ? 0 : (int8_t) (node - 1);
+            td.depth[node] = (int8_t) (k + 1);
+        }
+        td.n = 1 + len_a + len_b;
+        td.max_depth = std::max(len_a, len_b);
+        for (int t = 0; t < td.n; ++t) {
+            int cur = t;
+            for (int d = (int) td.depth[t]; d >= 0; --d) {
+                td.anc_at_depth[t][d] = (int8_t) cur;
+                cur = (cur >= 0) ? (int) td.parent[cur] : -1;
+            }
+        }
+        return td;
+    }
+
+    void forward_tree(const int32_t* toks, const TreeDesc& td, bool compute_logits) {
+        wait_async_gdn();
+        wait_embd_dma();
+        const int T = td.n;
+        const int N = m->n_embd;
+        for (int t = 0; t < T; ++t) m->dequant_embd(toks[t], h_embd_pin + (size_t) t * N);
+        CK(cudaMemcpyAsync(x, h_embd_pin, (size_t) T * N * 4, cudaMemcpyHostToDevice, st));
+        mark_embd_dma();
+        const int32_t p0_val = (int32_t) pos;
+        CK(cudaMemcpyAsync(d_pos, &p0_val, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_tree_desc, &td, sizeof(TreeDesc), cudaMemcpyHostToDevice, st));
+
+        const bool is_long_idx = ((pos + td.max_depth) / kQsaBlock > kQsaTopBlocks);
+        const bool can_graph = !do_profile_detail && use_cuda_graph && compute_logits &&
+                               (T <= kMaxVerify) && (T <= gemm_t);
+        if (can_graph) {
+            cudaGraphExec_t& slot = is_long_idx ? graph_ver_tree_long[T] : graph_ver_tree[T];
+            if (!slot) {
+                cudaGraph_t g = nullptr;
+                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                run_forward_body(T, pos, compute_logits, true, true, td.max_depth);
+                CK(cudaStreamEndCapture(st, &g));
+                CK(cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0));
+                CK(cudaGraphDestroy(g));
+            }
+            CK(cudaGraphLaunch(slot, st));
+            ++graph_hits_ver;
+        } else {
+            if (compute_logits && T <= kMaxVerify) ++graph_misses;
+            run_forward_body(T, pos, compute_logits, true, true, td.max_depth);
+            if (do_profile_detail) {
+                prof_flush(prof_ver_bms);
+                ++prof_ver_calls;
+            }
+        }
+        for (int k = 0; k < 3; ++k) {
+            CK(cudaMemcpyAsync(ver_n_sel[k], d_ver_n_sel[k], (size_t) T * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, st));
+        }
+    }
+
+    void commit_verify_tree(const TreePath& path) {
+        bool contiguous = true;
+        for (int k = 0; k < path.n_kept; ++k) {
+            if (path.node[k] != k) { contiguous = false; break; }
+        }
+        const int C = m->ssm_conv_channels, HK = m->ssm_k_heads, HV = m->ssm_v_heads;
+        CK(cudaEventRecord(ev_ver_done, st));
+        CK(cudaStreamWaitEvent(st_gdn, ev_ver_done, 0));
+        for (int i = 0; i < m->n_gdn; ++i) {
+            const Layer* lp = nullptr;
+            for (const auto& L : m->layers) {
+                if (!L.is_qsa && L.gdn_idx == i) { lp = &L; break; }
+            }
+            k_conv_seq_indexed<<<C / 128, 128, 0, st_gdn>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, path);
+            k_gdn_seq_indexed<<<HV, dim3(128, 4), 0, st_gdn>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], HK, HV, path);
+        }
+        CK(cudaEventRecord(ev_gdn_done, st_gdn));
+        gdn_async_pending = true;
+
+        const int HKV = m->n_head_kv;
+        const int pos0 = pos;
+        for (const auto& L : m->layers) {
+            if (!L.is_qsa) continue;
+            const int qi = L.qsa_idx;
+            if (m->is_mla && !contiguous) {
+                k_mla_kv_compact_tree<<<1, 256, 0, st>>>(
+                    mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
+                    pos0, ctx, HKV, mla_kv_q8, mla_krope_q8, L.mla_rank, path);
+            }
+            if (m->is_mla) {
+                k_qsa_v2_idx_commit_tree<<<1, kQsaIdxDim, 0, st>>>(
+                    idx_stage[qi], idx_k_pre[qi], pos0, path);
+                k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, path.n_kept,
+                    m->n_rot, m->rope_base, m->eps);
+            }
+        }
+
+        const int row = path.node[path.n_kept - 1];
+        CK(cudaMemcpyAsync(d_last_h, x + (size_t) row * m->n_embd, (size_t) m->n_embd * 4, cudaMemcpyDeviceToDevice, st));
+        for (int k = 0; k < 3; ++k) {
+            CK(cudaMemcpyAsync(snap_top_blocks[k], ver_top_blocks[k] + (size_t) row * kQsaTopBlocks,
+                               (size_t) kQsaTopBlocks * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+            snap_n_sel[k] = ver_n_sel[k][row];
+        }
+        pos += path.n_kept;
+    }
+
+    // Run single-step blk.64 MTP prediction at pos0 using d_anchor_emb & d_last_h (populates kc_mtp[pos0 - 1]).
+    void mtp_step1(int pos0, bool top2_mode, bool do_sp, bool sampled, int32_t* qrows_dst,
+                   int32_t* tok1_out, float* p1_out, int32_t* tok2_out, float* p2_out,
+                   double* mtp_ms_out = nullptr, double* hd_ms_out = nullptr) {
+        const int N = m->n_embd, FF = m->n_ff, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
+        const auto& M = m->mtp;
+        const auto t0 = Clock::now();
+        CK(cudaMemcpyAsync(d_mtp_emb, d_anchor_emb, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        const int32_t mtp_p = (int32_t) (pos0 - 1);
+        CK(cudaMemcpyAsync(d_pos, &mtp_p, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        k_mtp_eh_concat_rms<<<dim3(2, 1), kThreads, 0, st>>>(
+            d_mtp_emb, d_last_h, M.enorm, M.hnorm, d_mtp_cat, N, m->eps);
+        mm(M.eh_proj, d_mtp_cat, d_mtp_x, 1);
+
+        k_rms<<<1, kThreads, 0, st>>>(d_mtp_x, M.attn_norm, h, N, m->eps);
+        prep(h, N, 1);
+        apply(M.wq, qg, 1);
+        apply(M.wk, kx, 1);
+        apply(M.wv, vx, 1);
+        k_attn_prep_mtp_quant<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
+            qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
+            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps,
+            true, false, mtp_k_fmt, mtp_v_fmt);
+        launch_mtp_flash_decode_part(
+            q, kc_mtp, vc_mtp, mtp_pacc, mtp_pm, mtp_pl, d_pos,
+            H, HKV, HD, ctx, 1.0f / sqrtf((float) HD), mtp_k_fmt, mtp_v_fmt, st);
+        k_mtp_dense_attn_merge_f16<<<H, HD, 0, st>>>(
+            mtp_pacc, mtp_pm, mtp_pl, gate, att, kMtpAttnSplits);
+        mm(M.wo, att, y, 1);
+
+        k_add_rms<<<1, kThreads, 0, st>>>(d_mtp_x, y, M.post_norm, h, N, m->eps);
+        prep(h, N, 1);
+        apply(M.ffn_gate, ff_g, 1);
+        apply(M.ffn_up, ff_u, 1);
+        K::native_swiglu_quantize_q8_1(ff_g, ff_u, q8, FF, 1, st);
+        q8_il_cols = 0;
+        apply(M.ffn_down, y, 1);
+        k_add<<<grid1(N), kThreads, 0, st>>>(d_mtp_x, y, N);
+        if (do_profile) CK(cudaStreamSynchronize(st));
+        const auto t1 = Clock::now();
+
+        k_rms<<<1, kThreads, 0, st>>>(d_mtp_x, M.shared_head_norm, h, N, m->eps);
+        const bool use_dh = fore_mtp_shortlist && (m->draft_head.d != nullptr);
+        const Mat& dhead = use_dh ? m->draft_head : m->lm_head;
+        const int dv = use_dh ? m->draft_head.n_out : m->vocab_size;
+        mm_head(dhead, h, logits, 1);
+
+        int32_t t1_id = 0, t2_id = 0;
+        float pr1 = 1.0f, pr2 = 0.0f;
+        if (top2_mode) {
+            k_argmax_top2_part<<<kArgmaxSplits, kThreads, 0, st>>>(
+                logits, d_am_pmax, d_am_pidx, d_am_pmax2, d_am_pidx2, dv);
+            k_argmax_top2_merge<<<1, 64, 0, st>>>(
+                d_am_pmax, d_am_pidx, d_am_pmax2, d_am_pidx2, d_pick, d_am_max, d_pick2, d_am_max2);
+            k_softmax_sum_part<<<kArgmaxSplits, kThreads, 0, st>>>(logits, d_am_max, d_am_pmax, dv);
+            k_softmax_top2_prob_merge<<<1, 64, 0, st>>>(d_am_pmax, d_am_max, d_am_max2, d_prob, d_prob2);
+            CK(cudaMemcpyAsync(&t1_id, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(&t2_id, d_pick2, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(&pr1, d_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(&pr2, d_prob2, sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            if (use_dh) {
+                if (t1_id >= 0 && t1_id < dv) t1_id = m->draft_d2t[(size_t) t1_id];
+                if (t2_id >= 0 && t2_id < dv) t2_id = m->draft_d2t[(size_t) t2_id];
+            }
+        } else {
+            draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, 0, &t1_id, &pr1, qrows_dst, true);
+            CK(cudaStreamSynchronize(st));
+            if (!do_sp && use_dh && t1_id >= 0 && t1_id < dv) t1_id = m->draft_d2t[(size_t) t1_id];
+        }
+        const auto t2 = Clock::now();
+        if (mtp_ms_out) *mtp_ms_out += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (hd_ms_out)  *hd_ms_out  += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        if (tok1_out) *tok1_out = t1_id;
+        if (p1_out)   *p1_out   = pr1;
+        if (tok2_out) *tok2_out = t2_id;
+        if (p2_out)   *p2_out   = pr2;
+    }
+
+    int32_t fore_round(DFly2Runtime& df, int32_t anchor_tok, std::vector<int32_t>& out_tokens,
+                       int& n_accept_out, int* n_draft_out = nullptr,
+                       const SampleParams* sp = nullptr, uint64_t seed = 0,
+                       const int32_t* pen_tail = nullptr, int64_t pen_tail_n = 0,
+                       int max_drafts_cap = -1) {
+        const int N = m->n_embd;
+        const bool do_sp = (sp != nullptr && sp->active());
+        const bool sampled = (do_sp && sp->is_sampled());
+        const int pos0 = pos;
+        const int cap_ctx = std::max(0, ctx - pos0 - 1);
+        const int eff_cap = std::clamp(
+            (max_drafts_cap >= 0) ? std::min({max_drafts, max_drafts_cap, cap_ctx}) : std::min(max_drafts, cap_ctx),
+            0, kMaxVerify - 1);
+
+        if (do_sp && eff_cap > 0) {
+            prepare_spec_sampling(*sp, seed, pos0, anchor_tok, pen_tail, pen_tail_n);
+        }
+
+        // Wait for async GDN commit & stage dedicated d_anchor_emb + d_tok_emb (d_last_h read by DFly2/MTP).
+        wait_async_gdn();
+        wait_embd_dma();
+        m->dequant_embd(anchor_tok, h_embd_pin);
+        CK(cudaMemcpyAsync(d_anchor_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_tok_emb, d_anchor_emb, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        mark_embd_dma();
+
+        uint8_t* c_p[3] = {mla_c_kv[12], mla_c_kv[13], mla_c_kv[14]};
+        uint8_t* kr_p[3] = {mla_k_rope[12], mla_k_rope[13], mla_k_rope[14]};
+        float* ir_p[3]  = {mla_k_inv_rms[12], mla_k_inv_rms[13], mla_k_inv_rms[14]};
+        const __half* wkb_p[3] = {m->layers[51].w_kb_f16, m->layers[55].w_kb_f16, m->layers[59].w_kb_f16};
+        const __half* wvb_p[3] = {m->layers[51].w_vb_f16, m->layers[55].w_vb_f16, m->layers[59].w_vb_f16};
+        const int paired_ranks[3] = {m->layers[51].mla_rank, m->layers[55].mla_rank, m->layers[59].mla_rank};
+
+        const bool use_dh = (m->draft_head.d != nullptr);
+        const Mat& dhead = use_dh ? m->draft_head : m->lm_head;
+        const int dv = use_dh ? m->draft_head.n_out : m->vocab_size;
+
+        int32_t cand_a[kMaxVerify] = {};
+        int32_t cand_b[kMaxVerify] = {};
+        cand_a[0] = anchor_tok;
+        cand_b[0] = anchor_tok;
+        int len_a = 0, len_b = 0;
+
+        double bb_ms = 0.0, c_ms = 0.0, h_ms = 0.0, mtp_ms = 0.0;
+        int slots_run = 0;
+        bool mtp_ran = false;
+
+        if (eff_cap > 0 && fore_mode == 1) {
+            // Mode 1b: MTP-1 replaces slot 1, DFly2 completes s=2..eff_cap (optionally visible-prefix backbone).
+            int32_t c1 = 0;
+            float p_c1 = 1.0f;
+            mtp_step1(pos0, false, do_sp, sampled, d_spec_qrows, &c1, &p_c1, nullptr, nullptr, &mtp_ms, &h_ms);
+            mtp_ran = true;
+            cand_a[1] = c1;
+            len_a = 1;
+
+            const bool stop1 = (draft_thresh > 0.0f && !sampled && (double) p_c1 < std::min((double) draft_thresh, 0.25));
+            const int eff_b_cap = std::min(eff_cap, kDfly2Gamma);
+            if (!stop1 && eff_b_cap >= 2) {
+                CK(cudaEventRecord(ev_df_bb0, st));
+                if (fore_vis) {
+                    load_tok_emb_dev(c1, d_vis_c1_emb, h_embd_pin + N);
+                    df.forward_backbone_mla_vis(blas, st, d_anchor_emb, d_vis_c1_emb, d_last_h,
+                                                c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                                snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                } else {
+                    df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                            snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                }
+                CK(cudaEventRecord(ev_df_bb1, st));
+
+                const double p_slot1 = sampled
+                    ? std::max((double) p_c1, std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92))
+                    : (double) p_c1;
+                double surv = p_slot1, exp_acc = p_slot1;
+                for (int s = 2; s <= eff_b_cap; ++s) {
+                    load_tok_emb_dev(cand_a[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
+                    CK(cudaEventRecord(ev_df_sl0, st));
+                    const float* dh = df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                                         m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
+                                                         snap_top_blocks[2], snap_n_sel[2], pos0, ctx, mla_kv_q8, mla_krope_q8);
+                    CK(cudaEventRecord(ev_df_sl1, st));
+                    k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+                    mm_head(dhead, h, logits, 1);
+                    int32_t d_tok = 0;
+                    float d_p = 1.0f;
+                    draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p, d_spec_qrows);
+                    CK(cudaStreamSynchronize(st));
+                    float sl_f = 0.0f, hd_f = 0.0f;
+                    CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+                    CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+                    c_ms += (double) sl_f;
+                    h_ms += (double) hd_f;
+                    ++slots_run;
+                    if (s == 2) {
+                        float bb_f = 0.0f;
+                        CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                        bb_ms += (double) bb_f;
+                    }
+                    if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+                    if (should_stop_after_draft_slot(s, (double) d_p, surv, exp_acc, true, sampled)) break;
+                    cand_a[s] = d_tok;
+                    len_a = s;
+                }
+            }
+        } else if (eff_cap > 0 && fore_mode == 3) {
+            // Mode 2a-mtp: MTP-1 top-2 fork + DFly2 completion (PR #8 literal 2-branch hybrid tree).
+            int32_t m_tok1 = 0, m_tok2 = 0;
+            float m_p1 = 0.0f, m_p2 = 0.0f;
+            mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
+            mtp_ran = true;
+
+            cand_a[1] = m_tok1;
+            len_a = 1;
+            const bool do_fork = (m_p1 < fore_fork_p1) && (m_p2 >= fore_fork_p2) &&
+                                 (m_tok2 >= 0) && (m_tok2 != m_tok1) && (eff_cap >= 1);
+            const bool stop1 = !do_fork && (draft_thresh > 0.0f && !sampled &&
+                                            (double) m_p1 < std::min((double) draft_thresh, 0.25));
+            const int max_a = do_fork ? std::min(eff_cap, 4) : std::min(eff_cap, kDfly2Gamma);
+
+            if ((!stop1 && max_a >= 2) || (do_fork && !fore_vis && std::min({eff_cap, kDfly2Gamma, kMaxVerify - 2}) >= 2)) {
+                CK(cudaEventRecord(ev_df_bb0, st));
+                if (fore_vis) {
+                    load_tok_emb_dev(m_tok1, d_vis_c1_emb, h_embd_pin + N);
+                    df.forward_backbone_mla_vis(blas, st, d_anchor_emb, d_vis_c1_emb, d_last_h,
+                                                c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                                snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                } else {
+                    df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                            snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                }
+                CK(cudaEventRecord(ev_df_bb1, st));
+
+                if (!stop1 && max_a >= 2) {
+                    if (do_sp) {
+                        CK(cudaMemcpyAsync(d_spec_ring + kSpecHistCap, &m_tok1, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                    }
+                    const double emp = std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92);
+                    const double p_slot1 = sampled ? std::max((double) m_p1, emp) : (double) m_p1;
+                    double surv_a = p_slot1, exp_a = p_slot1;
+                    for (int s = 2; s <= max_a; ++s) {
+                        load_tok_emb_dev(cand_a[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
+                        CK(cudaEventRecord(ev_df_sl0, st));
+                        const float* dh = df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                                             m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
+                                                             snap_top_blocks[2], snap_n_sel[2], pos0, ctx, mla_kv_q8, mla_krope_q8);
+                        CK(cudaEventRecord(ev_df_sl1, st));
+                        k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+                        mm_head(dhead, h, logits, 1);
+                        int32_t d_tok = 0;
+                        float d_p = 1.0f;
+                        draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p, d_spec_qrows);
+                        CK(cudaStreamSynchronize(st));
+                        float sl_f = 0.0f, hd_f = 0.0f;
+                        CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+                        CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+                        c_ms += (double) sl_f;
+                        h_ms += (double) hd_f;
+                        ++slots_run;
+                        if (s == 2) {
+                            float bb_f = 0.0f;
+                            CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                            bb_ms += (double) bb_f;
+                        }
+                        if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+                        if (should_stop_after_draft_slot(s, (double) d_p, surv_a, exp_a, true, sampled)) break;
+                        cand_a[s] = d_tok;
+                        len_a = s;
+                    }
+                } else {
+                    CK(cudaStreamSynchronize(st));
+                    float bb_f = 0.0f;
+                    CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                    bb_ms += (double) bb_f;
+                }
+            }
+
+            if (do_fork && (kMaxVerify - 1 - len_a) >= 1) {
+                cand_b[1] = m_tok2;
+                len_b = 1;
+                const int max_b = std::min({eff_cap, kDfly2Gamma, kMaxVerify - 1 - len_a});
+                if (max_b >= 2) {
+                    if (do_sp) {
+                        CK(cudaMemcpyAsync(d_spec_ring + kSpecHistCap, &m_tok2, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                    }
+                    if (fore_vis) {
+                        CK(cudaEventRecord(ev_df_bb0, st));
+                        load_tok_emb_dev(m_tok2, d_vis_c1_emb, h_embd_pin + N);
+                        df.forward_backbone_mla_vis(blas, st, d_anchor_emb, d_vis_c1_emb, d_last_h,
+                                                    c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                                    snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                        CK(cudaEventRecord(ev_df_bb1, st));
+                        CK(cudaStreamSynchronize(st));
+                        float bb_f = 0.0f;
+                        CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                        bb_ms += (double) bb_f;
+                    }
+                    const double emp = std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92);
+                    const double p_slot1 = sampled ? std::max((double) m_p2, emp) : (double) m_p2;
+                    double surv_b = p_slot1, exp_b = p_slot1;
+                    for (int s = 2; s <= max_b; ++s) {
+                        load_tok_emb_dev(cand_b[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
+                        CK(cudaEventRecord(ev_df_sl0, st));
+                        const float* dh = df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                                             m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
+                                                             snap_top_blocks[2], snap_n_sel[2], pos0, ctx, mla_kv_q8, mla_krope_q8);
+                        CK(cudaEventRecord(ev_df_sl1, st));
+                        k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+                        mm_head(dhead, h, logits, 1);
+                        int32_t d_tok = 0;
+                        float d_p = 1.0f;
+                        draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p, d_spec_qrows_b);
+                        CK(cudaStreamSynchronize(st));
+                        float sl_f = 0.0f, hd_f = 0.0f;
+                        CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+                        CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+                        c_ms += (double) sl_f;
+                        h_ms += (double) hd_f;
+                        ++slots_run;
+                        if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+                        if (should_stop_after_draft_slot(s, (double) d_p, surv_b, exp_b, fore_vis, sampled)) break;
+                        cand_b[s] = d_tok;
+                        len_b = s;
+                    }
+                }
+            }
+        } else if (eff_cap > 0) {
+            // Mode 1a (fore_mode == 0) or Mode 2a (fore_mode == 2): DFly2 drafts Branch A first.
+            CK(cudaEventRecord(ev_df_bb0, st));
+            df.forward_backbone_mla(blas, st, d_tok_emb, d_last_h, c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                    snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+            CK(cudaEventRecord(ev_df_bb1, st));
+
+            double surv_a = 1.0, exp_a = 0.0;
+            bool want_fork = false;
+            int max_a = std::min(eff_cap, kDfly2Gamma);
+            for (int s = 1; s <= max_a; ++s) {
+                if (s > 1) load_tok_emb_dev(cand_a[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
+                CK(cudaEventRecord(ev_df_sl0, st));
+                const float* dh = df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                                     m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
+                                                     snap_top_blocks[2], snap_n_sel[2], pos0, ctx, mla_kv_q8, mla_krope_q8);
+                CK(cudaEventRecord(ev_df_sl1, st));
+                k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+                mm_head(dhead, h, logits, 1);
+                int32_t d_tok = 0;
+                float d_p = 1.0f;
+                const bool need_p1 = (fore_mode == 2 && s == 1);
+                draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p, d_spec_qrows, need_p1);
+                CK(cudaStreamSynchronize(st));
+                float sl_f = 0.0f, hd_f = 0.0f;
+                CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+                CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+                c_ms += (double) sl_f;
+                h_ms += (double) hd_f;
+                ++slots_run;
+                if (s == 1) {
+                    float bb_f = 0.0f;
+                    CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                    bb_ms += (double) bb_f;
+                }
+                if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+
+                if (fore_mode == 2 && s == 1) {
+                    want_fork = ((double) d_p < (double) fore_fork_p1) && (eff_cap >= 1);
+                    if (want_fork) {
+                        max_a = std::min(eff_cap, 4); // reserve up to 3 nodes for Branch B (1+4+3 <= 8)
+                        cand_a[1] = d_tok;
+                        len_a = 1;
+                        // Record slot-1 confidence without aborting root A_1.
+                        const double emp = std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92);
+                        const double p_slot = sampled ? std::max((double) d_p, emp) : (double) d_p;
+                        surv_a = p_slot;
+                        exp_a = p_slot;
+                        continue;
+                    }
+                }
+                if (should_stop_after_draft_slot(s, (double) d_p, surv_a, exp_a, true, sampled)) break;
+                cand_a[s] = d_tok;
+                len_a = s;
+            }
+
+            if (fore_mode == 2 && want_fork && len_a >= 1 && (kMaxVerify - 1 - len_a) >= 1) {
+                int32_t m_tok1 = 0, m_tok2 = 0;
+                float m_p1 = 0.0f, m_p2 = 0.0f;
+                mtp_step1(pos0, true, false, false, nullptr, &m_tok1, &m_p1, &m_tok2, &m_p2, &mtp_ms, &h_ms);
+                mtp_ran = true;
+
+                const int32_t b1 = (m_tok1 != cand_a[1]) ? m_tok1 : m_tok2;
+                const float p_b1 = (m_tok1 != cand_a[1]) ? m_p1 : m_p2;
+                const int max_b = std::min({eff_cap, kDfly2Gamma, kMaxVerify - 1 - len_a});
+                if (max_b >= 1 && b1 >= 0 && b1 != cand_a[1] && p_b1 >= fore_fork_p2) {
+                    cand_b[1] = b1;
+                    len_b = 1;
+                    if (max_b >= 2) {
+                        if (do_sp) {
+                            CK(cudaMemcpyAsync(d_spec_ring + kSpecHistCap, &b1, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                        }
+                        if (fore_vis) {
+                            CK(cudaEventRecord(ev_df_bb0, st));
+                            load_tok_emb_dev(b1, d_vis_c1_emb, h_embd_pin + N);
+                            df.forward_backbone_mla_vis(blas, st, d_anchor_emb, d_vis_c1_emb, d_last_h,
+                                                        c_p, kr_p, ir_p, wkb_p, wvb_p, paired_ranks,
+                                                        snap_top_blocks, snap_n_sel, pos0, ctx, mla_kv_q8, mla_krope_q8);
+                            CK(cudaEventRecord(ev_df_bb1, st));
+                            CK(cudaStreamSynchronize(st));
+                            float bb_f = 0.0f;
+                            CK(cudaEventElapsedTime(&bb_f, ev_df_bb0, ev_df_bb1));
+                            bb_ms += (double) bb_f;
+                        }
+                        const double p_slot1 = sampled
+                            ? std::max((double) p_b1, std::clamp(sample_alpha_num / std::max(1e-3, sample_alpha_den), 0.15, 0.92))
+                            : (double) p_b1;
+                        double surv_b = p_slot1, exp_b = p_slot1;
+                        for (int s = 2; s <= max_b; ++s) {
+                            load_tok_emb_dev(cand_b[s - 1], d_tok_emb, h_embd_pin + (size_t) s * N);
+                            CK(cudaEventRecord(ev_df_sl0, st));
+                            const float* dh = df.refine_slot_mla(blas, st, s, d_tok_emb, mla_c_kv[14], mla_k_rope[14], mla_k_inv_rms[14],
+                                                                 m->layers[59].w_kb_f16, m->layers[59].w_vb_f16, m->layers[59].mla_rank,
+                                                                 snap_top_blocks[2], snap_n_sel[2], pos0, ctx, mla_kv_q8, mla_krope_q8);
+                            CK(cudaEventRecord(ev_df_sl1, st));
+                            k_rms<<<1, kThreads, 0, st>>>(dh, m->out_norm, h, N, m->eps);
+                            mm_head(dhead, h, logits, 1);
+                            int32_t d_tok = 0;
+                            float d_p = 1.0f;
+                            draft_slot_pick(dv, use_dh, do_sp, sampled, pos0, s - 1, &d_tok, &d_p, d_spec_qrows_b);
+                            CK(cudaStreamSynchronize(st));
+                            float sl_f = 0.0f, hd_f = 0.0f;
+                            CK(cudaEventElapsedTime(&sl_f, ev_df_sl0, ev_df_sl1));
+                            CK(cudaEventElapsedTime(&hd_f, ev_df_sl1, ev_df_hd1));
+                            c_ms += (double) sl_f;
+                            h_ms += (double) hd_f;
+                            ++slots_run;
+                            if (!do_sp && use_dh && d_tok >= 0 && d_tok < dv) d_tok = m->draft_d2t[(size_t) d_tok];
+                            if (should_stop_after_draft_slot(s, (double) d_p, surv_b, exp_b, fore_vis, sampled)) break;
+                            cand_b[s] = d_tok;
+                            len_b = s;
+                        }
+                    }
+                }
+            }
+        }
+
+        const int n_draft = len_a + len_b;
+        total_drafted += n_draft;
+        int32_t next_anchor = 0;
+        int n_acc = 0;
+        int win_branch = -1; // -1=miss, 0=A, 1=B
+        TreePath win_path{};
+        int32_t win_cand[kMaxVerify] = {};
+        const bool use_tree_ver = (len_b > 0) || (len_a > 0 && fore_mode <= 1) || (fore_mode == 3 && sampled && len_a > 0);
+
+        const auto tv0 = Clock::now();
+        int T_ver = 1;
+        if (!use_tree_ver) {
+            T_ver = 1 + len_a;
+            forward_tokens(cand_a, T_ver, true, true);
+            int32_t target_picks[kMaxVerify] = {};
+            verify_sample_picks(cand_a, T_ver, len_a, pos0, do_sp, sampled, sp, seed, pen_tail, pen_tail_n, target_picks);
+            while (n_acc < len_a && target_picks[n_acc] == cand_a[n_acc + 1]) {
+                out_tokens.push_back(cand_a[n_acc + 1]);
+                ++n_acc;
+            }
+            next_anchor = target_picks[n_acc];
+            out_tokens.push_back(next_anchor);
+            if (n_acc > 0) {
+                win_branch = 0;
+                for (int k = 0; k <= n_acc; ++k) win_cand[k] = cand_a[k];
+            }
+            win_path.n_kept = 1 + n_acc;
+            for (int k = 0; k < win_path.n_kept; ++k) win_path.node[k] = k;
+        } else {
+            int32_t tree_toks[kMaxVerify] = {};
+            TreeDesc td = build_fore_tree(len_a, len_b, cand_a, cand_b, anchor_tok, tree_toks);
+            T_ver = td.n;
+            forward_tree(tree_toks, td, true);
+
+            if (!do_sp) {
+                int32_t target_picks[kMaxVerify] = {};
+                CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) td.n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                if (len_a > 0 && target_picks[0] == cand_a[1]) {
+                    win_branch = 0;
+                    win_path.node[0] = 0;
+                    for (int k = 0; k < len_a && target_picks[k] == cand_a[k + 1]; ++k) {
+                        out_tokens.push_back(cand_a[k + 1]);
+                        win_path.node[k + 1] = 1 + k;
+                        ++n_acc;
+                    }
+                    next_anchor = target_picks[n_acc];
+                    win_path.n_kept = 1 + n_acc;
+                    for (int k = 0; k <= n_acc; ++k) win_cand[k] = cand_a[k];
+                } else if (len_b > 0 && target_picks[0] == cand_b[1]) {
+                    win_branch = 1;
+                    win_path.node[0] = 0;
+                    win_path.node[1] = (int32_t) td.branch_start;
+                    out_tokens.push_back(cand_b[1]);
+                    n_acc = 1;
+                    for (int k = 1; k < len_b; ++k) {
+                        const int node_prev = (int) td.branch_start + k - 1;
+                        if (target_picks[node_prev] == cand_b[k + 1]) {
+                            out_tokens.push_back(cand_b[k + 1]);
+                            win_path.node[k + 1] = (int32_t) (td.branch_start + k);
+                            ++n_acc;
+                        } else {
+                            break;
+                        }
+                    }
+                    const int last_node = (int) td.branch_start + n_acc - 1;
+                    next_anchor = target_picks[last_node];
+                    win_path.n_kept = 1 + n_acc;
+                    for (int k = 0; k <= n_acc; ++k) win_cand[k] = cand_b[k];
+                } else {
+                    win_branch = -1;
+                    n_acc = 0;
+                    next_anchor = target_picks[0];
+                    win_path.node[0] = 0;
+                    win_path.n_kept = 1;
+                }
+                out_tokens.push_back(next_anchor);
+            } else if (len_b == 0 && (!sampled || fore_mode <= 1)) {
+                // Single-branch in tree buffer (`1a`/`1b`): nodes 0..len_a are contiguous [0 .. len_a].
+                int32_t target_picks[kMaxVerify] = {};
+                verify_sample_picks(cand_a, td.n, len_a, pos0, true, sampled, sp, seed, pen_tail, pen_tail_n, target_picks);
+                while (n_acc < len_a && target_picks[n_acc] == cand_a[n_acc + 1]) {
+                    out_tokens.push_back(cand_a[n_acc + 1]);
+                    ++n_acc;
+                }
+                next_anchor = target_picks[n_acc];
+                out_tokens.push_back(next_anchor);
+                if (n_acc > 0) {
+                    win_branch = 0;
+                    for (int k = 0; k <= n_acc; ++k) win_cand[k] = cand_a[k];
+                }
+                win_path.n_kept = 1 + n_acc;
+                for (int k = 0; k < win_path.n_kept; ++k) win_path.node[k] = k;
+            } else {
+                // Two-stage Appendix A.5 tree verify: exact P_target root draw y_0, then coupled branch rows.
+                const int V = m->vocab_size;
+                const K::SamplerParams ksp_root = to_kernel_sampler(*sp, seed, (uint64_t) pos0);
+                const int h_pen = ksp_root.penalty_last_n;
+                if (h_pen > 0) {
+                    K::penalty_rows(pen_tail, pen_tail_n, &anchor_tok, 1, h_pen, h_spec_hist_buf.data());
+                    CK(cudaMemcpyAsync(d_spec_hist, h_spec_hist_buf.data(), (size_t) h_pen * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, st));
+                }
+                K::sample_tokens(logits, 1, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen, ksp_root, d_pick, st);
+                int32_t y0 = 0;
+                CK(cudaMemcpyAsync(&y0, d_pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+
+                const bool hit_a = (len_a > 0 && y0 == cand_a[1]);
+                const bool hit_b = (!hit_a && len_b > 0 && y0 == cand_b[1]);
+                if (!hit_a && !hit_b) {
+                    win_branch = -1;
+                    n_acc = 0;
+                    next_anchor = y0;
+                    win_path.node[0] = 0;
+                    win_path.n_kept = 1;
+                    out_tokens.push_back(next_anchor);
+                } else {
+                    win_branch = hit_a ? 0 : 1;
+                    const int win_off = hit_a ? 1 : (int) td.branch_start;
+                    const int win_len = hit_a ? len_a : len_b;
+                    const int32_t* br_cand = hit_a ? cand_a : cand_b;
+                    const int32_t* br_qrows = hit_a ? d_spec_qrows : d_spec_qrows_b;
+
+                    int32_t br_with_anchor[kMaxVerify + 1];
+                    br_with_anchor[0] = anchor_tok;
+                    for (int k = 1; k <= win_len; ++k) br_with_anchor[k] = br_cand[k];
+
+                    const K::SamplerParams ksp_br = to_kernel_sampler(*sp, seed, (uint64_t) (pos0 + 1));
+                    if (h_pen > 0) {
+                        K::penalty_rows(pen_tail, pen_tail_n, br_with_anchor, 1 + win_len, h_pen, h_spec_hist_buf.data());
+                        CK(cudaMemcpyAsync(d_spec_hist, h_spec_hist_buf.data() + h_pen,
+                                           (size_t) win_len * h_pen * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                    }
+                    const float* br_logits = logits + (size_t) win_off * V;
+                    if (sampled && win_len > 1) {
+                        CK(cudaMemcpyAsync(d_spec_dtok, br_cand + 2, (size_t) (win_len - 1) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                        const bool ok_spec = K::sample_tokens_spec(
+                            br_logits, win_len, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen,
+                            ksp_br, d_spec_dtok, br_qrows + strata::core::kSpecQStride, win_len - 1,
+                            d_pick + 1, st);
+                        if (!ok_spec) {
+                            K::sample_tokens(br_logits, win_len, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen,
+                                             ksp_br, d_pick + 1, st);
+                        }
+                    } else {
+                        K::sample_tokens(br_logits, win_len, V, h_pen > 0 ? d_spec_hist : nullptr, h_pen,
+                                         ksp_br, d_pick + 1, st);
+                    }
+                    int32_t br_picks[kMaxVerify] = {};
+                    CK(cudaMemcpyAsync(br_picks, d_pick + 1, (size_t) win_len * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+
+                    out_tokens.push_back(y0);
+                    win_path.node[0] = 0;
+                    win_path.node[1] = win_off;
+                    n_acc = 1;
+                    for (int k = 1; k < win_len; ++k) {
+                        if (br_picks[k - 1] == br_cand[k + 1]) {
+                            out_tokens.push_back(br_picks[k - 1]);
+                            win_path.node[k + 1] = win_off + k;
+                            ++n_acc;
+                        } else {
+                            break;
+                        }
+                    }
+                    next_anchor = br_picks[n_acc - 1];
+                    out_tokens.push_back(next_anchor);
+                    win_path.n_kept = 1 + n_acc;
+                    for (int k = 0; k <= n_acc; ++k) win_cand[k] = br_cand[k];
+                }
+            }
+        }
+        const auto tv1 = Clock::now();
+
+        n_accept_out = n_acc;
+        if (n_draft_out) *n_draft_out = n_draft;
+        const int alpha_denom = (win_branch == 1) ? len_b : std::max(len_a, len_b);
+        update_spec_alpha(sampled, alpha_denom, n_acc);
+        if (len_b > 0) {
+            ++fore_forks;
+            if (win_branch == 0) ++fore_a_hits;
+            else if (win_branch == 1) { ++fore_b_hits; fore_b_bonus_toks += n_acc; }
+            else ++fore_misses;
+        }
+
+        const auto tm0 = Clock::now();
+        // Gather exact target hidden states BEFORE commit overwrites d_last_h, then update MTP KV cleanly after commit.
+        int mtp_kv_n = 0;
+        int32_t mtp_kv_toks[kMaxVerify] = {};
+        int mtp_kv_p0 = pos0;
+        if (m->mtp.loaded && (fore_mode != 0 || mtp_ran)) {
+            if (!mtp_ran && pos0 >= 1) {
+                CK(cudaMemcpyAsync(d_mtp_h_save, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                mtp_kv_toks[0] = anchor_tok;
+                for (int k = 0; k < n_acc; ++k) {
+                    CK(cudaMemcpyAsync(d_mtp_h_save + (size_t) (1 + k) * N, x + (size_t) win_path.node[k] * N,
+                                       (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                    mtp_kv_toks[1 + k] = win_cand[1 + k];
+                }
+                mtp_kv_n = 1 + n_acc;
+                mtp_kv_p0 = pos0 - 1;
+            } else if (mtp_ran && n_acc >= 1) {
+                for (int k = 0; k < n_acc; ++k) {
+                    CK(cudaMemcpyAsync(d_mtp_h_save + (size_t) k * N, x + (size_t) win_path.node[k] * N,
+                                       (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                    mtp_kv_toks[k] = win_cand[1 + k];
+                }
+                mtp_kv_n = n_acc;
+                mtp_kv_p0 = pos0;
+            }
+        }
+
+        if (!use_tree_ver) {
+            commit_verify(n_acc + 1);
+        } else {
+            commit_verify_tree(win_path);
+        }
+        if (mtp_kv_n > 0) {
+            mtp_kv_only(mtp_kv_toks, d_mtp_h_save, mtp_kv_n, mtp_kv_p0);
+        }
+        if (do_profile) CK(cudaStreamSynchronize(st));
+        const auto tm1 = Clock::now();
+
+        prof_bb_ms += bb_ms;
+        prof_corr_ms += c_ms;
+        prof_head_ms += h_ms;
+        prof_fore_mtp_ms += mtp_ms;
+        const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        prof_ver_ms += ver_cur;
+        prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+        if (T_ver >= 1 && T_ver <= kMaxVerify) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
+        if (bb_ms > 0.0) ema_bb_ms = 0.8 * ema_bb_ms + 0.2 * bb_ms;
+        if (slots_run > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) slots_run);
+        ++prof_rounds;
+        return next_anchor;
+    }
+
+    bool run_fore_self_test() {
+        if (!m->is_mla || !m->mtp.loaded) {
+            std::fprintf(stderr, "fore-self-test: requires MLA + MTP model\n");
+            return false;
+        }
+        const int V = m->vocab_size;
+        const int N = m->n_embd;
+        std::vector<float> h_refA((size_t) 5 * V), h_refB((size_t) 4 * V), h_got((size_t) 8 * V);
+        std::vector<int32_t> p_ref(8), p_got(8);
+        std::vector<uint8_t> ckpt(state_blob_bytes());
+
+        auto check_logits_row = [&](const float* ref, const float* got, int row_ref, int row_got,
+                                    const char* tag, double max_tol) -> bool {
+            const float* r = ref + (size_t) row_ref * V;
+            const float* g = got + (size_t) row_got * V;
+            double mx = 0.0;
+            int ar = 0, ag = 0;
+            float vr = r[0], vg = g[0];
+            for (int v = 0; v < V; ++v) {
+                const double d = std::fabs((double) r[v] - (double) g[v]);
+                if (d > mx) mx = d;
+                if (r[v] > vr) { vr = r[v]; ar = v; }
+                if (g[v] > vg) { vg = g[v]; ag = v; }
+            }
+            if (ar != ag || mx > max_tol) {
+                std::fprintf(stderr, "fore-self-test FAIL [%s] row(%d vs %d): argmax=%d vs %d max_diff=%.6f (tol=%.6f)\n",
+                             tag, row_ref, row_got, ar, ag, mx, max_tol);
+                return false;
+            }
+            return true;
+        };
+
+        const int32_t cand_a[5] = {9707, 320, 499, 1024, 2048};
+        const int32_t cand_b[4] = {9707, 456, 789, 1357};
+        const int bases[2] = {64, 2046};
+
+        for (int b_idx = 0; b_idx < 2; ++b_idx) {
+            const int base_pos = bases[b_idx];
+            reset();
+            std::vector<int32_t> p((size_t) base_pos);
+            for (int i = 0; i < base_pos; ++i) p[(size_t) i] = 1000 + (i % 199);
+            int32_t cur_tok = prefill_and_sample(p);
+
+            for (int ph = 0; ph < 4; ++ph) {
+                const int pos0 = pos;
+                save_state_blob(ckpt.data(), pos0);
+
+                // G2a: 5-node linear tree vs 5-tok linear forward_tokens
+                int32_t toks5[5] = {cur_tok, cand_a[1], cand_a[2], cand_a[3], cand_a[4]};
+                forward_tokens(toks5, 5, true, true);
+                CK(cudaMemcpyAsync(h_refA.data(), logits, (size_t) 5 * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(p_ref.data(), d_pick, (size_t) 5 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+
+                int32_t tree5_toks[kMaxVerify] = {};
+                TreeDesc td5 = build_fore_tree(4, 0, toks5, cand_b, cur_tok, tree5_toks);
+                forward_tree(tree5_toks, td5, true);
+                CK(cudaMemcpyAsync(h_got.data(), logits, (size_t) 5 * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(p_got.data(), d_pick, (size_t) 5 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+
+                for (int r = 0; r < 5; ++r) {
+                    if (p_ref[r] != p_got[r] || !check_logits_row(h_refA.data(), h_got.data(), r, r, "G2a", 0.05)) {
+                        return false;
+                    }
+                }
+
+                // G2b: 8-node A/B tree vs linear A & linear B + swapped B/A order symmetry
+                int32_t toks4[4] = {cur_tok, cand_b[1], cand_b[2], cand_b[3]};
+                forward_tokens(toks4, 4, true, true);
+                CK(cudaMemcpyAsync(h_refB.data(), logits, (size_t) 4 * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+
+                int32_t toksAB[kMaxVerify] = {};
+                TreeDesc tdAB = build_fore_tree(4, 3, toks5, toks4, cur_tok, toksAB);
+                forward_tree(toksAB, tdAB, true);
+                CK(cudaMemcpyAsync(h_got.data(), logits, (size_t) 8 * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int r = 0; r < 5; ++r) {
+                    if (!check_logits_row(h_refA.data(), h_got.data(), r, r, "G2b-A", 0.05)) return false;
+                }
+                if (!check_logits_row(h_refB.data(), h_got.data(), 0, 0, "G2b-B0", 0.05)) return false;
+                for (int r = 1; r < 4; ++r) {
+                    if (!check_logits_row(h_refB.data(), h_got.data(), r, 4 + r, "G2b-B", 0.05)) return false;
+                }
+
+                std::vector<float> h_ba((size_t) 8 * V);
+                int32_t toksBA[kMaxVerify] = {};
+                TreeDesc tdBA = build_fore_tree(3, 4, toks4, toks5, cur_tok, toksBA);
+                forward_tree(toksBA, tdBA, true);
+                CK(cudaMemcpyAsync(h_ba.data(), logits, (size_t) 8 * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int r = 0; r < 4; ++r) {
+                    const int ab_idx = (r == 0) ? 0 : (4 + r);
+                    if (!check_logits_row(h_got.data(), h_ba.data(), ab_idx, r, "G2b-swapB", 0.05)) return false;
+                }
+                for (int r = 1; r < 5; ++r) {
+                    if (!check_logits_row(h_got.data(), h_ba.data(), r, 3 + r, "G2b-swapA", 0.05)) return false;
+                }
+
+                // G2c: Branch B commit ({0, 5, 6}, 3 toks) vs plain sequential decode_one x 3 + 16 plain steps + MTP-1
+                restore_state_blob(ckpt.data(), pos0);
+                TreeDesc tdB = tdAB;
+                forward_tree(toksAB, tdB, true);
+                // Stage d_mtp_h_save for committed [cur_tok, B1, B2] BEFORE commit overwrites d_last_h
+                CK(cudaMemcpyAsync(d_mtp_h_save, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(d_mtp_h_save + N, x + 0, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(d_mtp_h_save + 2 * N, x + (size_t) 5 * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                TreePath pathB = {{0, 5, 6, 0, 0, 0, 0, 0}, 3};
+                commit_verify_tree(pathB);
+                int32_t b_seq[3] = {cur_tok, cand_b[1], cand_b[2]};
+                mtp_kv_only(b_seq, d_mtp_h_save, 3, pos0 - 1);
+
+                int32_t probe_tok = 9707;
+                wait_embd_dma();
+                m->dequant_embd(probe_tok, h_embd_pin);
+                CK(cudaMemcpyAsync(d_anchor_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+                mark_embd_dma();
+                int32_t tree_m1 = 0, tree_m2 = 0;
+                mtp_step1(pos, true, false, false, nullptr, &tree_m1, nullptr, &tree_m2, nullptr);
+                std::vector<int32_t> tree16(16);
+                std::vector<float> tree_l0((size_t) V);
+                int32_t tcur = probe_tok;
+                for (int s = 0; s < 16; ++s) {
+                    tcur = decode_one(tcur);
+                    if (s == 0) {
+                        CK(cudaMemcpyAsync(tree_l0.data(), logits, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                        CK(cudaStreamSynchronize(st));
+                    }
+                    tree16[(size_t) s] = tcur;
+                }
+
+                // Plain reference from the same checkpoint
+                restore_state_blob(ckpt.data(), pos0);
+                CK(cudaMemcpyAsync(d_mtp_h_save, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                decode_one(cur_tok);
+                CK(cudaMemcpyAsync(d_mtp_h_save + N, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                decode_one(cand_b[1]);
+                CK(cudaMemcpyAsync(d_mtp_h_save + 2 * N, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                decode_one(cand_b[2]);
+                mtp_kv_only(b_seq, d_mtp_h_save, 3, pos0 - 1);
+
+                wait_embd_dma();
+                m->dequant_embd(probe_tok, h_embd_pin);
+                CK(cudaMemcpyAsync(d_anchor_emb, h_embd_pin, (size_t) N * 4, cudaMemcpyHostToDevice, st));
+                mark_embd_dma();
+                int32_t ref_m1 = 0, ref_m2 = 0;
+                mtp_step1(pos, true, false, false, nullptr, &ref_m1, nullptr, &ref_m2, nullptr);
+                std::vector<int32_t> ref16(16);
+                std::vector<float> ref_l0((size_t) V);
+                tcur = probe_tok;
+                for (int s = 0; s < 16; ++s) {
+                    tcur = decode_one(tcur);
+                    if (s == 0) {
+                        CK(cudaMemcpyAsync(ref_l0.data(), logits, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                        CK(cudaStreamSynchronize(st));
+                    }
+                    ref16[(size_t) s] = tcur;
+                }
+                if (!check_logits_row(ref_l0.data(), tree_l0.data(), 0, 0, "G2c-l0", 0.05)) return false;
+                for (int s = 0; s < 16; ++s) {
+                    if (ref16[(size_t) s] != tree16[(size_t) s]) {
+                        std::fprintf(stderr, "fore-self-test FAIL [G2c-16] pos0=%d step=%d ref=%d vs tree=%d\n",
+                                     pos0, s, ref16[(size_t) s], tree16[(size_t) s]);
+                        return false;
+                    }
+                }
+                if (ref_m1 != tree_m1 || ref_m2 != tree_m2) {
+                    std::fprintf(stderr, "fore-self-test FAIL [G2c-mtp] pos0=%d ref=(%d,%d) tree=(%d,%d)\n",
+                                 pos0, ref_m1, ref_m2, tree_m1, tree_m2);
+                    return false;
+                }
+
+                // Restore checkpoint and advance 1 token to next phase pos0 + 1
+                restore_state_blob(ckpt.data(), pos0);
+                CK(cudaMemcpyAsync(d_mtp_h_save, d_last_h, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+                const int32_t adv_next = decode_one(cur_tok);
+                mtp_kv_only(&cur_tok, d_mtp_h_save, 1, pos0 - 1);
+                cur_tok = adv_next;
+                std::printf("PASS pos0=%d (mod4=%d long=%d): G2a=5/5 G2b=8/8+swap G2c=16/16+mtp(%d,%d)\n",
+                            pos0, pos0 % 4, ((pos0 + 4) / kQsaBlock > kQsaTopBlocks) ? 1 : 0, tree_m1, tree_m2);
+            }
+        }
+        std::printf("FORE_SELF_TEST PASS (all 8 phases across pos 64..67 & 2046..2049)\n");
+        return true;
     }
 };
 
@@ -2329,6 +3416,13 @@ int run(int argc, char** argv) {
     bool use_hmma = false;
     bool adaptive_spec = true;
     bool use_mtp = false;
+    bool use_fore = false;
+    int fore_mode = 2; // 0=1a, 1=1b, 2=2a
+    bool fore_vis = false;
+    bool fore_mtp_shortlist = false;
+    float fore_fork_p1 = 0.65f;
+    float fore_fork_p2 = 0.15f;
+    bool fore_self_test = false;
     int mtp_k_fmt = kMtpKvQ8_0;
     int mtp_v_fmt = kMtpKvQ8_0;
     int dfly2_qmode = 0; // 0=FP16, 8=Q8_0, 2=Q4_0, 12=Q4_K
@@ -2356,6 +3450,21 @@ int run(int argc, char** argv) {
         else if (a == "--mla-krope-q8") mla_krope_q8 = true;
         else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
         else if (a == "--mtp") use_mtp = true;
+        else if (a == "--fore") { use_fore = true; use_mtp = true; }
+        else if (a == "--fore-mode") {
+            use_fore = true; use_mtp = true;
+            std::string fm = need();
+            if (fm == "1a" || fm == "0") fore_mode = 0;
+            else if (fm == "1b" || fm == "1") fore_mode = 1;
+            else if (fm == "2a" || fm == "2") fore_mode = 2;
+            else if (fm == "2a-mtp" || fm == "3") fore_mode = 3;
+            else { std::fprintf(stderr, "invalid --fore-mode %s (use 1a|1b|2a|2a-mtp)\n", fm.c_str()); return 1; }
+        }
+        else if (a == "--fore-vis") { use_fore = true; use_mtp = true; fore_vis = true; }
+        else if (a == "--fore-mtp-shortlist") { use_fore = true; use_mtp = true; fore_mtp_shortlist = true; }
+        else if (a == "--fore-fork-p1") { use_fore = true; use_mtp = true; fore_fork_p1 = std::stof(need()); }
+        else if (a == "--fore-fork-p2") { use_fore = true; use_mtp = true; fore_fork_p2 = std::stof(need()); }
+        else if (a == "--fore-self-test") { use_fore = true; use_mtp = true; fore_self_test = true; }
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--mtp-kv-q8") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ8_0; }
         else if (a == "--mtp-kv-k8v4") { mtp_k_fmt = kMtpKvQ8_0; mtp_v_fmt = kMtpKvQ4_0; }
@@ -2415,6 +3524,11 @@ int run(int argc, char** argv) {
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.do_profile_detail = do_profile_detail;
     eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
+    eng.fore_mode = fore_mode;
+    eng.fore_vis = fore_vis;
+    eng.fore_mtp_shortlist = fore_mtp_shortlist;
+    eng.fore_fork_p1 = fore_fork_p1;
+    eng.fore_fork_p2 = fore_fork_p2;
     if (!chunk_explicit && ctx >= 524288 && chunk > 512) {
         std::fprintf(stderr, "strata-qsa27b: auto-clamping --chunk %d -> 512 for ctx=%d\n", chunk, ctx);
         chunk = 512;
@@ -2434,6 +3548,10 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }
+    }
+
+    if (fore_self_test) {
+        return eng.run_fore_self_test() ? 0 : 1;
     }
 
     if (bench_pp > 0 || bench_tg > 0) {
@@ -2646,7 +3764,45 @@ int run(int argc, char** argv) {
                     const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
                     return do_sample ? eng.decode_one_sampled(tok, sp, req_seed, ptail, pn) : eng.decode_one(tok);
                 };
-                if (use_mtp && model.mtp.loaded) {
+                if (use_fore && model.mtp.loaded && dfly2.loaded) {
+                    while (emitted < limit) {
+                        const int rem_draft = std::max(0, limit - emitted - 1);
+                        if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
+                            const auto tp0 = Clock::now();
+                            const int32_t prev_tok = next_tok;
+                            const int prev_pos = eng.pos;
+                            CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4,
+                                               cudaMemcpyDeviceToDevice, eng.st));
+                            next_tok = run_plain_step(prev_tok);
+                            live_tokens.push_back(prev_tok);
+                            eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                            const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                            if (rem_draft > 0) bo.record_plain(pms);
+                            if (!emit_tok(next_tok)) break;
+                            continue;
+                        }
+                        const auto tr0 = Clock::now();
+                        const int32_t anchor = next_tok;
+                        tmp_gen.clear();
+                        int n_acc = 0, n_dr = 0;
+                        const int32_t* ptail = live_tokens.data() + pen_base;
+                        const int64_t pn = (int64_t) (live_tokens.size() - pen_base);
+                        next_tok = eng.fore_round(dfly2, anchor, tmp_gen, n_acc, &n_dr, sp_ptr, req_seed, ptail, pn, rem_draft);
+                        const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+                        req_draft_accepted += n_acc;
+                        req_draft_offered += n_dr;
+                        if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+                        live_tokens.push_back(anchor);
+                        for (int k = 0; k < n_acc && k < (int) tmp_gen.size(); ++k) {
+                            live_tokens.push_back(tmp_gen[k]);
+                        }
+                        bool cont = true;
+                        for (int32_t t : tmp_gen) {
+                            if (!emit_tok(t)) { cont = false; break; }
+                        }
+                        if (!cont) break;
+                    }
+                } else if (use_mtp && model.mtp.loaded) {
                     while (emitted < limit) {
                         const int rem_draft = std::max(0, limit - emitted - 1);
                         if (rem_draft == 0 || (eng.adaptive_spec && bo.plain_rem > 0)) {
@@ -2771,7 +3927,64 @@ int run(int argc, char** argv) {
         return cli_sample ? eng.decode_one_sampled(tok, cli_sp, cli_seed, ptail, pn) : eng.decode_one(tok);
     };
 
-    if (use_mtp && model.mtp.loaded) {
+    if (use_fore && model.mtp.loaded && dfly2.loaded) {
+        int rounds = 0;
+        int total_accept = 0;
+        SpecBackoff bo;
+        while ((int) gen.size() < n_gen) {
+            if (eng.adaptive_spec && bo.plain_rem > 0) {
+                const auto tp0 = Clock::now();
+                const int32_t prev_tok = next_tok;
+                const int prev_pos = eng.pos;
+                CK(cudaMemcpyAsync(eng.d_mtp_h_save, eng.d_last_h, (size_t) model.n_embd * 4, cudaMemcpyDeviceToDevice, eng.st));
+                next_tok = run_cli_plain(prev_tok);
+                cli_hist.push_back(prev_tok);
+                eng.mtp_kv_only(&prev_tok, eng.d_mtp_h_save, 1, prev_pos - 1);
+                const double pms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+                bo.record_plain(pms);
+                gen.push_back(next_tok);
+                continue;
+            }
+            const auto tr0 = Clock::now();
+            const int32_t anchor = next_tok;
+            const size_t prev_sz = gen.size();
+            int n_acc = 0;
+            const int32_t* ptail = cli_hist.data() + cli_pen_base;
+            const int64_t pn = (int64_t) (cli_hist.size() - cli_pen_base);
+            next_tok = eng.fore_round(dfly2, anchor, gen, n_acc, nullptr, cli_sp_ptr, cli_seed, ptail, pn,
+                                      std::max(0, ctx - eng.pos - 1));
+            const double rms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            cli_hist.push_back(anchor);
+            for (int k = 0; k < n_acc && (prev_sz + (size_t) k) < gen.size(); ++k) {
+                cli_hist.push_back(gen[prev_sz + (size_t) k]);
+            }
+            ++rounds;
+            total_accept += n_acc;
+            if (eng.adaptive_spec) bo.record_spec(rms, 1 + n_acc, eng.ema_ver_ms[1]);
+        }
+        if (bo.plain_fallback_toks > 0) {
+            std::fprintf(stderr, "strata-qsa27b: FoRE adaptive back-off ran %d plain tokens (plain_ema=%.2f ms/tok)\n",
+                         bo.plain_fallback_toks, bo.plain_ms_tok);
+        }
+        if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
+        const double tg_ms = std::chrono::duration<double>(Clock::now() - t1).count() * 1e3;
+        const double mean_tau = rounds > 0 ? (double) (total_accept + rounds) / rounds : 1.0;
+        const char* mode_s = (eng.fore_mode == 0) ? "1a" : ((eng.fore_mode == 1) ? "1b" : ((eng.fore_mode == 2) ? "2a" : "2a-mtp"));
+        if (eng.do_profile && eng.prof_rounds > 0) {
+            const double R = (double) eng.prof_rounds;
+            std::fprintf(stderr,
+                         "PROFILE/FoRE-round(%s%s): bb=%.2f ms | mtp1=%.2f ms | corr=%.2f ms | head=%.2f ms | verify=%.2f ms | commit=%.2f ms | sum=%.2f ms\n",
+                         mode_s, eng.fore_vis ? "+vis" : "",
+                         eng.prof_bb_ms/R, eng.prof_fore_mtp_ms/R, eng.prof_corr_ms/R, eng.prof_head_ms/R,
+                         eng.prof_ver_ms/R, eng.prof_com_ms/R,
+                         (eng.prof_bb_ms + eng.prof_fore_mtp_ms + eng.prof_corr_ms + eng.prof_head_ms + eng.prof_ver_ms + eng.prof_com_ms)/R);
+        }
+        std::printf("prompt=%zu (%.1f ms) | FoRE(%s%s) gen=%zu (%.1f ms, %.2f tok/s) | rounds=%d accepted=%d/%d mean_tau=%.3f forks=%d a_hits=%d b_hits=%d misses=%d b_bonus=%d\n",
+                    prompt.size(), pp_ms, mode_s, eng.fore_vis ? "+vis" : "", gen.size(), tg_ms,
+                    (gen.size() > 1) ? ((double) (gen.size() - 1) / (tg_ms * 1e-3)) : 0.0,
+                    rounds, total_accept, eng.total_drafted, mean_tau,
+                    eng.fore_forks, eng.fore_a_hits, eng.fore_b_hits, eng.fore_misses, eng.fore_b_bonus_toks);
+    } else if (use_mtp && model.mtp.loaded) {
         int rounds = 0;
         int total_accept = 0;
         SpecBackoff bo;
