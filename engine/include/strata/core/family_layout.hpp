@@ -32,6 +32,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     err = strata::check_architecture(meta);
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
+    if (family == strata::ModelFamily::GigaChat4 || family == strata::ModelFamily::Qwen35) {
+        // their own engines read their shapes; ModelGeometry's defaults (Flash-Next's) would fill in what they lack
+        err = std::string(strata::model_family_title(family)) + " (architecture '" + strata::model_family_arch(family) +
+              "') has no geometry or layout table here";
+        return false;
+    }
     const std::string p = std::string(strata::model_family_arch(family)) + ".";
     g = ModelGeometry{};
     g.family = family;

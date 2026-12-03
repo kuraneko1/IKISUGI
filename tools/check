@@ -12,6 +12,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   host-test       app/host: npm test (a per-test timeout, so a hang fails one test instead of the run)
   host-build      app/host: npm run build
   snapshot        pytest terminal/tests/snapshot (the config snapshot of the four entry points; needs Node 24)
+  model-boundaries  tools/check_model_boundaries.py: the model addition rules (docs/MODEL_ADDITION_RULES.md): family includes, kernel purity, dispatch registry
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
@@ -47,7 +48,7 @@ NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300}
+            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "model-boundaries": 300, "docs": 300}
 STEPS = list(TIMEOUTS)
 
 
@@ -396,6 +397,20 @@ def step_npm(name, script, args=()):
     return run
 
 
+def step_boundaries(ctx):
+    """The model addition rules (docs/MODEL_ADDITION_RULES.md): reads the sources and the CMake files, needs no tools but Python."""
+    r = Result("model-boundaries")
+    log = ctx.scratch.path("model-boundaries.log")
+    rc, r.seconds = run_cmd([sys.executable, os.path.join(ROOT, "tools", "check_model_boundaries.py")], ROOT, ctx.scratch.env(),
+                            ctx.timeout("model-boundaries"), log)
+    if rc == 0:
+        r.passed = 1
+    else:
+        r.failures = [l for l in tail(log, 200) if l.startswith("FAIL ")]
+        r.failed = len(r.failures) or 1
+    return finish(r, rc, rc is None, log)
+
+
 def step_docs(ctx):
     """The documentation checks that need no tools but Python: links, release manifest, capability table, bench index, settings register, the vendored ggml manifest."""
     r = Result("docs")
@@ -434,6 +449,7 @@ STEP_FUNCS = {
     "host-test": step_npm("host-test", "test"),
     "host-build": step_npm("host-build", "build"),
     "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
+    "model-boundaries": step_boundaries,
     "docs": step_docs,
 }
 
@@ -474,7 +490,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.list:
         for s in STEPS:
-            print("%-15s timeout %ds" % (s, TIMEOUTS[s]))
+            print("%-17s timeout %ds" % (s, TIMEOUTS[s]))
         return 0
     want = [s.strip() for s in a.only.split(",")] if a.only else list(STEPS)
     for s in want + [x.strip() for x in (a.skip or "").split(",") if x.strip()]:

@@ -640,6 +640,104 @@ inline ModelFamily model_family(const GgufFile& g) {
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
 
+// ---- the variant of a family (ModelVariant): what `general.architecture` does not say.
+
+/// The part of a layer tensor's name after "blk.N.", empty for any other name.
+inline std::string block_tensor_suffix(const std::string& name) {
+    if (name.compare(0, 4, "blk.") != 0) return {};
+    size_t i = 4;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+    if (i == 4 || i >= name.size() || name[i] != '.') return {};
+    return name.substr(i + 1);
+}
+
+/// The variant of the model whose metadata is `meta` and whose tensors are in `shards` (all of them), in `out`.
+/// Returns "" or why the file has none: an architecture Strata does not know, or a file whose metadata and tensors
+/// contradict each other (it would be mis-run, or fail after the GPU allocations).
+///
+/// For qwen35 the keys and the tensors of the published files decide, which agree with each other:
+///   Dense   no indexer key or tensor, attn_k / attn_v on the attention layers
+///   QSA     qwen35.attention.indexer.* and blk.N.indexer.* (either is enough: the engine has defaults for the keys)
+///   MLA     as QSA, plus qwen35.attention.mla_kv_lora_rank > 0 and blk.N.attn_kv_a_mqa / attn_k_b / attn_v_b / attn_k_rope
+/// A file with no layer tensor at all (metadata only) is classified by its keys.
+inline std::string classify_model_variant(const GgufFile& meta, const std::vector<const GgufFile*>& shards,
+                                          ModelVariant& out) {
+    out = ModelVariant::Default;
+    const MetaValue* arch = meta.get("general.architecture");
+    if (!arch) return "missing general.architecture";
+    const ModelFamily family = model_family(meta);
+    if (family == ModelFamily::Unknown) return "architecture '" + arch->s + "' is not a model family Strata knows";
+    if (family != ModelFamily::Qwen35) return {};   // the other families have one variant each
+
+    const std::string p = std::string(model_family_arch(family)) + ".attention.";
+    std::string err;
+    auto positive = [&](const char* key) -> uint64_t {   // 0 when absent; a value that is not a count is an error
+        const MetaValue* v = meta.get(p + key);
+        if (!v) return 0;
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL ||
+            (int64_t) v->u < 0) {
+            if (err.empty()) err = p + key + " is not a count";
+            return 0;
+        }
+        return v->u;
+    };
+    const uint64_t idx_heads = positive("indexer.head_count"), idx_key = positive("indexer.key_length");
+    const uint64_t mla_rank = positive("mla_kv_lora_rank");
+    if (!err.empty()) return err;
+    const bool indexer_key = idx_heads > 0 || idx_key > 0;
+
+    bool blocks = false;
+    std::string indexer_tensor, mla_tensor;   // the first of each, for the messages
+    for (const GgufFile* g : shards)
+        for (const TensorInfo& t : g->tensors()) {
+            const std::string s = block_tensor_suffix(t.name);
+            if (s.empty()) continue;
+            blocks = true;
+            if (indexer_tensor.empty() && s.compare(0, 8, "indexer.") == 0) indexer_tensor = t.name;
+            if (mla_tensor.empty() && (s == "attn_kv_a_mqa.weight" || s == "attn_k_b.weight" ||
+                                       s == "attn_v_b.weight" || s == "attn_k_rope.weight"))
+                mla_tensor = t.name;
+        }
+    if (blocks && indexer_key && indexer_tensor.empty())
+        return p + "indexer.* is set, but the file has no blk.N.indexer.* tensor";
+    if (mla_rank > 0 && !indexer_key && indexer_tensor.empty())
+        return p + "mla_kv_lora_rank = " + std::to_string(mla_rank) +
+               ", but the file has no sparse indexer (" + p + "indexer.*, blk.N.indexer.*): MLA runs on top of QSA only";
+    if (blocks && mla_rank > 0 && mla_tensor.empty())
+        return p + "mla_kv_lora_rank = " + std::to_string(mla_rank) +
+               ", but the file has no blk.N.attn_kv_a_mqa / attn_k_b / attn_v_b / attn_k_rope tensor";
+    if (mla_rank == 0 && !mla_tensor.empty())
+        return "the file has " + mla_tensor + " (MLA), but " + p + "mla_kv_lora_rank is missing or 0";
+
+    out = mla_rank > 0                                    ? ModelVariant::Qwen35QsaMla
+          : indexer_key || !indexer_tensor.empty()        ? ModelVariant::Qwen35Qsa
+                                                          : ModelVariant::Qwen35Dense;
+    return {};
+}
+
+/// The variant of a whole model (every shard); throws std::runtime_error with the reason when it has none.
+inline ModelVariant model_variant(const GgufModel& m) {
+    std::vector<const GgufFile*> shards;
+    for (size_t i = 0; i < m.size(); ++i) shards.push_back(&m.shard(i));
+    ModelVariant v = ModelVariant::Default;
+    const std::string err = classify_model_variant(m.meta(), shards, v);
+    if (!err.empty()) throw std::runtime_error(m.meta().path() + ": " + err);
+    return v;
+}
+
+/// The same for a model in one file.  A shard of a split model is refused when its family has variants: the tensors
+/// that tell them apart may be in another shard (open the model with GgufModel::open).
+inline ModelVariant model_variant(const GgufFile& g) {
+    const MetaValue* count = g.get("split.count");
+    if (count && count->u > 1 && model_family(g) == ModelFamily::Qwen35)
+        throw std::runtime_error(g.path() + ": a shard of a split model (split.count " + std::to_string(count->u) +
+                                 "): its variant is read from every shard, with GgufModel::open");
+    ModelVariant v = ModelVariant::Default;
+    const std::string err = classify_model_variant(g, {&g}, v);
+    if (!err.empty()) throw std::runtime_error(g.path() + ": " + err);
+    return v;
+}
+
 /// Qwen3.6-35B-A3B's guard: every key the geometry is read from must be present (core::geometry_from_gguf),
 /// and the few that the layer pattern depends on must have the values the model has.
 inline std::string check_architecture_qwen35moe(const GgufFile& g) {
@@ -860,12 +958,66 @@ inline std::string check_architecture_inkling2(const GgufFile& g) {
     return {};
 }
 
+/// The integer / float keys an engine reads must be in the file: a missing one would be replaced by that engine's
+/// compiled default, which is another model's value.  "" or the first that is absent or not a number.
+inline std::string missing_number(const GgufFile& g, const char* const* keys, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const MetaValue* v = g.get(keys[i]);
+        if (!v) return std::string("missing ") + keys[i];
+        if (!v->is_num()) return std::string(keys[i]) + " is not a number";
+    }
+    return {};
+}
+
+/// GigaChat 4's guard (src/gigachat4): every key its engine sizes the model from.
+inline std::string check_architecture_gigachat4(const GgufFile& g) {
+    static const char* const keys[] = {
+        "gigachat4.block_count", "gigachat4.nextn_predict_layers", "gigachat4.embedding_length",
+        "gigachat4.attention.head_count", "gigachat4.attention.head_count_kv", "gigachat4.attention.q_lora_rank",
+        "gigachat4.attention.kv_lora_rank", "gigachat4.attention.key_length_mla",
+        "gigachat4.attention.value_length_mla", "gigachat4.rope.dimension_count",
+        "gigachat4.leading_dense_block_count", "gigachat4.expert_count", "gigachat4.expert_used_count",
+        "gigachat4.expert_feed_forward_length", "gigachat4.expert_shared_feed_forward_length",
+        "gigachat4.norm_gate_rank", "gigachat4.vocab_size", "gigachat4.ssm.conv_kernel", "gigachat4.ssm.state_size",
+        "gigachat4.ssm.group_count", "gigachat4.ssm.time_step_rank", "gigachat4.ssm.inner_size",
+        "gigachat4.attention.indexer.head_count", "gigachat4.attention.indexer.key_length",
+        "gigachat4.attention.indexer.top_k",
+    };
+    std::string err = missing_number(g, keys, sizeof keys / sizeof *keys);
+    if (!err.empty()) return err;
+    if (g.get("gigachat4.nextn_predict_layers")->u >= g.get("gigachat4.block_count")->u)
+        return "gigachat4.nextn_predict_layers is not smaller than gigachat4.block_count";
+    return {};
+}
+
+/// Qwen3.8-27B's guard (qwen35), the keys every variant shares; the variant is `model_variant`'s business.
+inline std::string check_architecture_qwen35(const GgufFile& g) {
+    static const char* const keys[] = {
+        "qwen35.block_count", "qwen35.nextn_predict_layers", "qwen35.embedding_length", "qwen35.feed_forward_length",
+        "qwen35.attention.head_count", "qwen35.attention.head_count_kv", "qwen35.attention.key_length",
+        "qwen35.attention.value_length", "qwen35.attention.layer_norm_rms_epsilon", "qwen35.rope.dimension_count",
+        "qwen35.rope.freq_base", "qwen35.full_attention_interval", "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size",
+        "qwen35.ssm.group_count", "qwen35.ssm.time_step_rank", "qwen35.ssm.inner_size",
+    };
+    std::string err = missing_number(g, keys, sizeof keys / sizeof *keys);
+    if (!err.empty()) return err;
+    const uint64_t blocks = g.get("qwen35.block_count")->u, mtp = g.get("qwen35.nextn_predict_layers")->u;
+    const uint64_t interval = g.get("qwen35.full_attention_interval")->u;
+    if (mtp >= blocks) return "qwen35.nextn_predict_layers is not smaller than qwen35.block_count";
+    if (interval < 2) return "qwen35.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+    if ((blocks - mtp) % interval != 0)
+        return "qwen35.block_count - nextn_predict_layers is not a multiple of qwen35.full_attention_interval";
+    return {};
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
+    if (family == ModelFamily::GigaChat4) return check_architecture_gigachat4(f);
+    if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

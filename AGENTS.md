@@ -63,8 +63,29 @@ documented in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md). Those wrappers e
 released app. Do not tell an app user to find a `.bat` file.
 Source setup does not make an unsupported model or backend compatible. Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools.
 
+## Model Addition Rules (Mandatory)
+
+Read **[docs/MODEL_ADDITION_RULES.md](docs/MODEL_ADDITION_RULES.md)** before you add, split or change a model (a family,
+a variant or an adapter). These are not negotiable:
+
+1. **One identification point, fail fast.** A model is classified once, before any GPU allocation, in
+   `engine/include/strata/artifact/model_family.hpp` + `gguf_reader.hpp`, from GGUF metadata and tensor names. Unknown or
+   contradictory files are refused. No hardcoded metadata prefix without an architecture check. THE FAMILY SWITCH
+   (`engine/src/program/generate.cpp`) and `strata --families` stay in step.
+2. **Kernels do not know models.** No `is_mla`, `is_dense`, `ModelFamily`, ... in a `__global__` / `*_kernels.cuh` template
+   or function parameter, or in a kernel body.
+3. **Separate families (Pattern A).** Own directory, static library and `strata-<family>` binary per architecture and per
+   attention mechanism; zero cross-family `#include`; shared trunk code in `engine/src/<trunk>_common/`. No `if (is_mla)`
+   scattered over layer loops, KV allocation, prefill or decode. An adapter that is off costs nothing.
+4. **Existing models do not regress.** No new branch in their hot paths. A shared edit needs measured parity
+   (`cos >= 0.9999`, equal greedy tokens) and 0 bytes of register spill on every affected model.
+5. **Done** means every item of the rules' checklist, with what was not run named.
+6. **Enforced.** `python tools/check_model_boundaries.py` passes ([tools/check_model_boundaries.py](tools/check_model_boundaries.py);
+   also `python tools/check --only model-boundaries`). `LEGACY_DISPATCH_ALLOWLIST` only shrinks.
+
 ## Working on the code
 
+- Adding or changing a model: the [Model addition rules](docs/MODEL_ADDITION_RULES.md) above come first.
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
   the [paper](docs/paper/Strata-Paper.pdf).
 - The Terminal: [docs/TERMINAL.md](docs/TERMINAL.md) and [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md). The app,

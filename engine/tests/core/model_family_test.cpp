@@ -5,10 +5,13 @@
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
-//     and (qwen35moe) a tensor the table does not name are refused, naming the tensor.
+//     and (qwen35moe) a tensor the table does not name are refused, naming the tensor;
+//   * gigachat4 and qwen35 (docs/MODEL_ADDITION_RULES.md, rule 1): recognised, guarded by their own keys, refused by the
+//     paths that do not run them; qwen35's variants (Dense, QSA, QSA-MLA) from the keys and tensor names of the real
+//     files, in one file and over shards, and a file that contradicts itself refused with the reason.
 //
-// `model_family_test --real SHARD`: the same view of a real model (headers only): family, geometry, the kernels'
-// verdict and the layout check over every shard.
+// `model_family_test --real SHARD`: the same view of a real model (headers only): family and variant, geometry, the
+// kernels' verdict and the layout check over every shard.
 #include "gguf_fixture.hpp"
 
 #include "strata/core/family_layout.hpp"
@@ -16,7 +19,11 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -149,6 +156,123 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     return {};
 }
 
+// ---- the families with engines of their own.  Keys and values as the real files say: Qwen3.8-27B-UD-Q4_K_M (dense),
+// its QSA v2 transplant and the QSA-MLA one; GigaChat4-37B-A4B-Q4_K_M.
+std::vector<Kv> qwen35_metadata() {
+    const std::string p = "qwen35.";
+    return {fixture::str("general.architecture", "qwen35"),
+            fixture::u32(p + "block_count", 65),
+            fixture::u32(p + "embedding_length", 5120),
+            fixture::u32(p + "feed_forward_length", 17408),
+            fixture::u32(p + "attention.head_count", 24),
+            fixture::u32(p + "attention.head_count_kv", 4),
+            fixture::f32(p + "rope.freq_base", 1e7f),
+            fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-6f),
+            fixture::u32(p + "attention.key_length", 256),
+            fixture::u32(p + "attention.value_length", 256),
+            fixture::u32(p + "nextn_predict_layers", 1),
+            fixture::u32(p + "ssm.conv_kernel", 4),
+            fixture::u32(p + "ssm.state_size", 128),
+            fixture::u32(p + "ssm.group_count", 16),
+            fixture::u32(p + "ssm.time_step_rank", 48),
+            fixture::u32(p + "ssm.inner_size", 6144),
+            fixture::u32(p + "full_attention_interval", 4),
+            fixture::u32(p + "rope.dimension_count", 64)};
+}
+std::vector<Kv> with_indexer(std::vector<Kv> kv) {
+    kv.push_back(fixture::u32("qwen35.attention.indexer.head_count", 4));
+    kv.push_back(fixture::u32("qwen35.attention.indexer.key_length", 128));
+    kv.push_back(fixture::u32("qwen35.attention.indexer.top_k", 2048));
+    return kv;
+}
+std::vector<Kv> with_mla(std::vector<Kv> kv, uint64_t rank = 512) {
+    kv.push_back(fixture::u32("qwen35.attention.mla_kv_lora_rank", rank));
+    kv.push_back(fixture::u32("qwen35.attention.mla_num_rope_heads", 4));
+    return kv;
+}
+std::vector<Kv> gigachat4_metadata() {
+    const std::string p = "gigachat4.";
+    std::vector<Kv> kv = {fixture::str("general.architecture", "gigachat4")};
+    const std::vector<std::pair<const char*, uint64_t>> keys = {
+        {"block_count", 33}, {"nextn_predict_layers", 1}, {"embedding_length", 2560}, {"attention.head_count", 32},
+        {"attention.head_count_kv", 1}, {"attention.q_lora_rank", 1536}, {"attention.kv_lora_rank", 512},
+        {"attention.key_length_mla", 192}, {"attention.value_length_mla", 128}, {"rope.dimension_count", 64},
+        {"leading_dense_block_count", 1}, {"expert_count", 192}, {"expert_used_count", 8},
+        {"expert_feed_forward_length", 768}, {"expert_shared_feed_forward_length", 768}, {"norm_gate_rank", 16},
+        {"vocab_size", 128256}, {"ssm.conv_kernel", 4}, {"ssm.state_size", 128}, {"ssm.group_count", 16},
+        {"ssm.time_step_rank", 32}, {"ssm.inner_size", 4096}, {"attention.indexer.head_count", 64},
+        {"attention.indexer.key_length", 128}, {"attention.indexer.top_k", 2048}};
+    for (const auto& k : keys) kv.push_back(fixture::u32(p + k.first, k.second));
+    return kv;
+}
+std::vector<Kv> without(std::vector<Kv> kv, const std::string& key) {
+    for (auto it = kv.begin(); it != kv.end(); ++it)
+        if (it->key == key) { kv.erase(it); break; }
+    return kv;
+}
+
+/// Layer tensors by name: one GDN layer, one attention layer, the MTP block (which keeps attn_k / attn_v in every variant).
+std::vector<Tensor> named(const std::vector<std::string>& names) {
+    std::vector<Tensor> ts;
+    uint8_t seed = 1;
+    for (const auto& n : names) ts.push_back({n, {8, 2}, F32, seed++});
+    return ts;
+}
+const std::vector<std::string> kTrunk = {"token_embd.weight", "blk.0.attn_qkv.weight", "blk.0.ssm_conv1d.weight",
+                                         "blk.3.attn_q.weight", "blk.3.attn_output.weight", "blk.64.attn_k.weight",
+                                         "blk.64.attn_v.weight", "blk.64.nextn.eh_proj.weight"};
+const std::vector<std::string> kDenseKv = {"blk.3.attn_k.weight", "blk.3.attn_v.weight"};
+const std::vector<std::string> kIndexer = {"blk.3.indexer.q_proj.weight", "blk.3.indexer.k_proj.weight",
+                                           "blk.3.indexer.q_norm.weight", "blk.3.indexer.k_norm.weight",
+                                           "blk.3.indexer.k_norm.pre_weight"};
+const std::vector<std::string> kMla = {"blk.3.attn_kv_a_mqa.weight", "blk.3.attn_k_b.weight", "blk.3.attn_v_b.weight",
+                                       "blk.3.attn_k_rope.weight"};
+std::vector<Tensor> tensors(std::initializer_list<std::vector<std::string>> groups) {
+    std::vector<std::string> all;
+    for (const auto& g : groups) all.insert(all.end(), g.begin(), g.end());
+    return named(all);
+}
+
+/// "<variant name>", or "refused: <why>": the same answer from the file and from the one-shard model.
+std::string variant_of(const fs::path& dir, const std::vector<Kv>& kv, const std::vector<Tensor>& ts) {
+    static int n = 0;
+    const fs::path p = dir / ("v" + std::to_string(n++) + ".gguf");
+    fixture::write(p, kv, ts);
+    auto name = [](auto&& f) -> std::string {
+        try {
+            return strata::model_variant_name(f());
+        } catch (const std::runtime_error& e) {
+            return std::string("refused: ") + e.what();
+        }
+    };
+    const std::string a = name([&] { return strata::model_variant(strata::GgufFile(p.string())); });
+    const std::string b = name([&] { return strata::model_variant(strata::GgufModel({p.string()})); });
+    return a == b ? a : "the file says '" + a + "', the model '" + b + "'";
+}
+std::string variant_of_shards(const fs::path& dir, const std::vector<Kv>& kv, const std::vector<Tensor>& first,
+                              const std::vector<Tensor>& second, std::string* alone = nullptr) {
+    static int n = 0;
+    const std::string stem = "s" + std::to_string(n++);
+    const fs::path a = dir / (stem + "-00001-of-00002.gguf"), b = dir / (stem + "-00002-of-00002.gguf");
+    std::vector<Kv> meta = kv;
+    for (const auto& k : fixture::split_keys(0, 2, first.size() + second.size())) meta.push_back(k);
+    fixture::write(a, meta, first);
+    fixture::write(b, fixture::split_keys(1, 2, first.size() + second.size()), second);
+    if (alone) {
+        try {
+            *alone = strata::model_variant_name(strata::model_variant(strata::GgufFile(a.string())));
+        } catch (const std::runtime_error& e) {
+            *alone = std::string("refused: ") + e.what();
+        }
+    }
+    try {
+        return strata::model_variant_name(strata::model_variant(strata::GgufModel::open(b.string())));
+    } catch (const std::runtime_error& e) {
+        return std::string("refused: ") + e.what();
+    }
+}
+bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
 int real_model(const std::string& any) {
     try {
         const strata::GgufModel m = strata::GgufModel::open(any);
@@ -158,6 +282,15 @@ int real_model(const std::string& any) {
                     strata::check_engine_architecture(m.meta()).empty() ? "runs"
                                                                          : strata::check_engine_architecture(m.meta()).c_str());
         if (!arch.empty()) return 1;
+        const strata::ModelFamily family = strata::model_family(m.meta());
+        const strata::ModelVariant variant = strata::model_variant(m);   // throws: refused, below
+        std::printf("  identified: family %s (%s), variant %s (%s)\n", strata::model_family_arch(family),
+                    strata::model_family_title(family), strata::model_variant_name(variant),
+                    strata::model_variant_title(variant));
+        if (family == strata::ModelFamily::GigaChat4 || family == strata::ModelFamily::Qwen35) {
+            std::printf("  layout: not checked here, the family's own engine reads its tensors\n");
+            return 0;
+        }
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -286,6 +419,134 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+    }
+    {
+        // the families with engines of their own: names, guards, and the paths that refuse them
+        using strata::ModelFamily;
+        bool round = true;
+        for (const ModelFamily f : {ModelFamily::Qwen4Exp, ModelFamily::Qwen35Moe, ModelFamily::Inkling2,
+                                    ModelFamily::GigaChat4, ModelFamily::Qwen35})
+            round = round && strata::model_family_from_arch(strata::model_family_arch(f)) == f &&
+                    std::string(strata::model_family_title(f)) != "an unknown model";
+        check(round, "every family's architecture string leads back to it, and it has a title");
+        check(strata::model_family_from_arch("qwen3") == ModelFamily::Unknown &&
+                  strata::model_family_from_arch("qwen35x") == ModelFamily::Unknown &&
+                  strata::model_family_from_arch("gigachat") == ModelFamily::Unknown &&
+                  strata::model_family_from_arch("") == ModelFamily::Unknown,
+              "a near miss of an architecture name is unknown");
+        check(strata::model_family_runs(ModelFamily::Qwen4Exp) && !strata::model_family_runs(ModelFamily::GigaChat4) &&
+                  !strata::model_family_runs(ModelFamily::Qwen35),
+              "Flash-Next's path still runs qwen4exp only");
+        const fs::path gp = d.path / "giga.gguf", qp = d.path / "q35.gguf";
+        fixture::write(gp, gigachat4_metadata(), {});
+        fixture::write(qp, qwen35_metadata(), {});
+        const strata::GgufFile gc(gp.string()), q(qp.string());
+        check(strata::model_family(gc) == ModelFamily::GigaChat4 && strata::model_family(q) == ModelFamily::Qwen35,
+              "model_family: gigachat4, qwen35");
+        check(strata::check_architecture(gc).empty() && strata::check_architecture(q).empty(),
+              "the architecture guard accepts gigachat4 and qwen35 with the real files' keys");
+        const std::string ge = strata::check_engine_architecture(gc), qe = strata::check_engine_architecture(q);
+        check(has(ge, "GigaChat4") && has(ge, "does not run it") && has(qe, "Qwen3.8-27B") && has(qe, "does not run it"),
+              "the engine guard refuses both by name: engines of their own");
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        check(!geometry_of(qp, g, k, err) && has(err, "qwen35") && !geometry_of(gp, g, k, err) && has(err, "gigachat4"),
+              "geometry_from_gguf refuses both: no Flash-Next default fills in their shapes");
+        for (const char* key : {"qwen35.nextn_predict_layers", "qwen35.ssm.time_step_rank", "qwen35.rope.freq_base"}) {
+            const fs::path mp = d.path / "q35-miss.gguf";
+            fixture::write(mp, without(qwen35_metadata(), key), {});
+            check(strata::check_architecture(strata::GgufFile(mp.string())) == std::string("missing ") + key,
+                  std::string("a qwen35 file without ") + key + " is refused, naming the key");
+        }
+        {
+            const fs::path mp = d.path / "giga-miss.gguf";
+            fixture::write(mp, without(gigachat4_metadata(), "gigachat4.attention.kv_lora_rank"), {});
+            check(strata::check_architecture(strata::GgufFile(mp.string())) == "missing gigachat4.attention.kv_lora_rank",
+                  "a gigachat4 file without attention.kv_lora_rank is refused, naming the key");
+            const fs::path bp = d.path / "q35-blocks.gguf";
+            std::vector<Kv> kv = without(qwen35_metadata(), "qwen35.block_count");
+            kv.push_back(fixture::u32("qwen35.block_count", 64));
+            fixture::write(bp, kv, {});
+            check(has(strata::check_architecture(strata::GgufFile(bp.string())), "full_attention_interval"),
+                  "a qwen35 layer count that is not whole GDN / attention groups is refused");
+        }
+    }
+    {
+        // qwen35's variants
+        using strata::ModelVariant;
+        std::set<std::string> names, titles;
+        for (const ModelVariant v : {ModelVariant::Default, ModelVariant::Qwen35Dense, ModelVariant::Qwen35Qsa,
+                                     ModelVariant::Qwen35QsaMla}) {
+            names.insert(strata::model_variant_name(v));
+            titles.insert(strata::model_variant_title(v));
+        }
+        check(names.size() == 4 && titles.size() == 4, "every variant has a name and a title of its own");
+        const std::vector<Kv> dense = qwen35_metadata(), qsa = with_indexer(dense), mla = with_mla(qsa);
+        const fs::path& dir = d.path;
+        std::string v = variant_of(dir, dense, tensors({kTrunk, kDenseKv}));
+        check(v == "qwen35-dense", "Dense: no indexer, attn_k / attn_v (" + v + ")");
+        v = variant_of(dir, qsa, tensors({kTrunk, kDenseKv, kIndexer}));
+        check(v == "qwen35-qsa", "QSA: the indexer's keys and tensors (" + v + ")");
+        v = variant_of(dir, mla, tensors({kTrunk, kIndexer, kMla}));
+        check(v == "qwen35-qsa-mla", "QSA-MLA: a KV rank and the latent projections on top (" + v + ")");
+        v = variant_of(dir, dense, tensors({kTrunk, kDenseKv, kIndexer}));
+        check(v == "qwen35-qsa", "QSA by its tensors alone (" + v + ")");
+        v = variant_of(dir, dense, {});
+        check(v == "qwen35-dense", "metadata only: Dense (" + v + ")");
+        v = variant_of(dir, qsa, {});
+        check(v == "qwen35-qsa", "metadata only: QSA by its keys (" + v + ")");
+        v = variant_of(dir, mla, {});
+        check(v == "qwen35-qsa-mla", "metadata only: QSA-MLA by its keys (" + v + ")");
+        v = variant_of(dir, with_mla(dense, 0), tensors({kTrunk, kDenseKv}));
+        check(v == "qwen35-dense", "a KV rank of 0 is not MLA (" + v + ")");
+        v = variant_of(dir, dense, tensors({kTrunk, kDenseKv, {"mtp.blk.3.indexer.q_proj.weight", "blk.indexer.x", "blk.3x.indexer.y",
+                                                               "indexer.q_proj.weight", "blk.3.attn_k_bias.weight"}}));
+        check(v == "qwen35-dense", "only a whole blk.N.indexer. / MLA name counts (" + v + ")");
+
+        // a file that contradicts itself: refused with the reason, not classified by one half of it
+        v = variant_of(dir, with_mla(dense), tensors({kTrunk, kMla}));
+        check(has(v, "refused: ") && has(v, "mla_kv_lora_rank = 512") && has(v, "no sparse indexer"),
+              "MLA without an indexer is refused");
+        v = variant_of(dir, with_mla(dense), {});
+        check(has(v, "refused: ") && has(v, "no sparse indexer"), "also by its keys alone");
+        v = variant_of(dir, mla, tensors({kTrunk, kDenseKv, kIndexer}));
+        check(has(v, "refused: ") && has(v, "no blk.N.attn_kv_a_mqa"), "an MLA rank without its tensors is refused");
+        v = variant_of(dir, qsa, tensors({kTrunk, kIndexer, kMla}));
+        check(has(v, "refused: ") && has(v, "blk.3.attn_kv_a_mqa.weight") && has(v, "missing or 0"),
+              "MLA tensors without the rank are refused, naming one");
+        v = variant_of(dir, qsa, tensors({kTrunk, kDenseKv}));
+        check(has(v, "refused: ") && has(v, "no blk.N.indexer.* tensor"), "indexer keys without its tensors are refused");
+        std::vector<Kv> text = qsa;
+        text.push_back(fixture::str("qwen35.attention.mla_kv_lora_rank", "512"));
+        v = variant_of(dir, text, {});
+        check(has(v, "refused: ") && has(v, "mla_kv_lora_rank is not a count"), "a rank that is not a count is refused");
+
+        // the other families have one variant; an architecture Strata does not know has none
+        v = variant_of(dir, gigachat4_metadata(), tensors({kTrunk, kIndexer, kMla}));
+        check(v == "default", "GigaChat4's own MLA and indexer tensors are not a qwen35 variant (" + v + ")");
+        v = variant_of(dir, metadata("qwen4exp", kFlashNext, 8), tensors({kIndexer}));
+        check(v == "default", "Flash-Next's indexer is not a qwen35 variant (" + v + ")");
+        v = variant_of(dir, metadata("qwen35moe", kQwen36, 8), {});
+        check(v == "default", "qwen35moe is not qwen35 (" + v + ")");
+        v = variant_of(dir, {fixture::str("general.architecture", "llama")}, tensors({kIndexer}));
+        check(has(v, "refused: ") && has(v, "'llama'"), "an unknown architecture has no variant, whatever its tensors");
+        v = variant_of(dir, {fixture::u32("qwen35.block_count", 65)}, {});
+        check(has(v, "refused: ") && has(v, "missing general.architecture"), "nor has a file without one");
+
+        // a split model: the metadata in shard 1, the tensors that tell the variants apart in shard 2
+        std::string alone;
+        v = variant_of_shards(dir, dense, {}, tensors({kTrunk, kDenseKv, kIndexer}), &alone);
+        check(v == "qwen35-qsa", "split: the indexer tensors of shard 2 count (" + v + ")");
+        check(has(alone, "refused: ") && has(alone, "split.count 2"), "split: one shard alone is not classified");
+        v = variant_of_shards(dir, mla, tensors({kTrunk}), tensors({kIndexer, kMla}));
+        check(v == "qwen35-qsa-mla", "split: QSA-MLA (" + v + ")");
+        v = variant_of_shards(dir, dense, tensors({kTrunk}), tensors({kDenseKv}));
+        check(v == "qwen35-dense", "split: Dense (" + v + ")");
+        v = variant_of_shards(dir, qsa, tensors({kTrunk}), tensors({kMla, kIndexer}));
+        check(has(v, "refused: ") && has(v, "missing or 0"), "split: a contradiction across shards is refused");
+        v = variant_of_shards(dir, metadata("qwen4exp", kFlashNext, 8), {}, tensors({kIndexer}), &alone);
+        check(v == "default" && alone == "default", "split: one shard is enough for a family of one variant");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
