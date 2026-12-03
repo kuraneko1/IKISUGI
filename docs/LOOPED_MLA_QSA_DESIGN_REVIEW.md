@@ -432,4 +432,4 @@ Phase B4 は `max_ctx=2048` 密領域・`T=1` 単一パス前提で作られて�
 
 ## 12. ネイティブ CUDA 適応学習（`strata-loop-train`）設計書
 
-Stage 1 適応学習（`EC-MLA` + `Stop-Guard` + `L39` パス収縮 MSE）の PyTorch 非使用ネイティブ CUDA 実装設計書を [STRATA_LOOP_TRAIN_DESIGN.md](STRATA_LOOP_TRAIN_DESIGN.md) にまとめた（2×V100 ライブ FIFO 蒸留、`ckpt_200.safetensors` 完全互換 `62.85M` パラメータ、GDN 16-step BF16 チェックポイント BPTT、Sparse MLA 窓限定逆伝播、`Gemm::dequant_to_f16` 再利用、`MODEL_ADDITION_RULES.md` 準拠）。
+Stage 1 適応学習（`EC-MLA` + 確率加重非対称 `Stop-Guard` + `L39` パス収縮 MSE）の PyTorch 非使用ネイティブ CUDA 実装設計書を [STRATA_LOOP_TRAIN_DESIGN.md](STRATA_LOOP_TRAIN_DESIGN.md)（Rev 2）にまとめた。なお Section 10.4 で候補に挙げていた `</think>` 基準（`T=1` vs 同一 `T`）については、Step 0b / Section 11 の主指標と整合させるため **同一 `T` 非圧縮 `QSA-GQA (ω=0)` 教師** に統一し、`T=3`/`T=2` 切替は T ブロック方式（教師無改造）、GDN 逆伝播は実走 `k_gdn_wy_*` 随伴、Backward GEMM は行ごと 2 べき指数スケール付 FP16 HMMA + FP32 累積、実装時は純粋分離コミット 0（Rule 4 検証）＋ `T0-a..e` 段階ゲートを通す設計としている。
