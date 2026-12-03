@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -277,6 +278,36 @@ public:
     void reset_spec_alpha() { sample_alpha_num = 3.0; sample_alpha_den = 5.0; }
     void reset_spec_stats();
 
+    // ---- teacher-forced native evaluation (TEACH / SCORE)
+    struct EvalTeachStats {
+        int n_scored = 0;
+        double nll_mean = 0.0;
+        double tgt_acc = 0.0;
+        double spec_logp_mean = 0.0;
+        double eval_ms = 0.0;
+    };
+    struct EvalScoreStats {
+        int n_scored = 0;
+        double fkl_mean = 0.0;
+        double rkl_mean = 0.0;
+        double top1_agree = 0.0;
+        double nll_s_mean = 0.0;
+        double nll_t_mean = 0.0;
+        double d_spec_mean = 0.0;
+        double abs_d_spec_mean = 0.0;
+        double tgt_acc_s = 0.0;
+        double eval_ms = 0.0;
+        std::vector<double> pass_rel_l2;
+        std::vector<double> pass_cos;
+    };
+    std::function<void(int pass, const float* d_x, int T, int N)> on_core_pass_exit;
+    bool eval_teach(const int32_t* toks, int n_toks, int eval_start, int special_id,
+                    const std::string& logp_path, const std::string& pass_h_path,
+                    EvalTeachStats& out, std::string& err);
+    bool eval_score(const int32_t* toks, int n_toks, int eval_start, int special_id,
+                    const std::string& teacher_logp_path, const std::string& teacher_pass_h_path,
+                    EvalScoreStats& out, std::string& err);
+
     // ---- checkpoints
     size_t state_blob_bytes() const;
     void save_state_blob(uint8_t* dst, int cur_pos);
@@ -314,6 +345,14 @@ private:
     cudaEvent_t ev_embd_dma = nullptr;
     bool gdn_async_pending = false;
     bool embd_dma_pending = false;
+
+    void ensure_eval_buffers();
+    float* eval_lp_s = nullptr;
+    float* eval_lp_t = nullptr;
+    int32_t* eval_targets = nullptr;
+    float* eval_metrics = nullptr;
+    __half* eval_h16 = nullptr;
+    std::vector<float> eval_host_lp;
 
     std::vector<void*> allocs;
 };

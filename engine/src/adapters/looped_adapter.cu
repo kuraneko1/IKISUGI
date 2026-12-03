@@ -1188,6 +1188,7 @@ void LoopedPlan::run_layers(Engine& e, const ForwardArgs& a) {
     e.add_residual(T);
     keep(m_prev, e.x);
     if (ad.cd_ref_first) keep(m0, e.x);
+    if (e.on_core_pass_exit) e.on_core_pass_exit(0, e.x, T, N);
 
     // 3. Extra core passes p = 1..LT-1
     for (int pass = 1; pass < LT; ++pass) {
@@ -1203,6 +1204,7 @@ void LoopedPlan::run_layers(Engine& e, const ForwardArgs& a) {
         }
         e.add_residual(T);
         keep(m_prev, e.x);
+        if (e.on_core_pass_exit) e.on_core_pass_exit(pass, e.x, T, N);
     }
 
     // 4. LoopCD-Hidden extrapolation (x already holds m_prev when omega == 0)

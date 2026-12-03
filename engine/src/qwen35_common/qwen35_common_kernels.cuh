@@ -1314,4 +1314,124 @@ __global__ void k_gather_embd_q8_0(const uint8_t* __restrict__ table_q8, int row
     dst[(b << 5) + i] = d * (float) q;
 }
 
+// ---- Row-wise full-vocab log-softmax and double-precision KL evaluation ----
+
+__device__ __forceinline__ void d_block_argmax(float v, int idx, float* sm, int* si, float& out_max, int& out_idx) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    if (lane == 0) { sm[warp] = v; si[warp] = idx; }
+    __syncthreads();
+    const int nwarps = blockDim.x >> 5;
+    float wv = (threadIdx.x < nwarps) ? sm[threadIdx.x] : -1e38f;
+    int wi = (threadIdx.x < nwarps) ? si[threadIdx.x] : 0x7fffffff;
+    if (warp == 0) {
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { sm[0] = wv; si[0] = wi; }
+    }
+    __syncthreads();
+    out_max = sm[0];
+    out_idx = si[0];
+    __syncthreads();
+}
+
+__device__ __forceinline__ double d_block_sum_f64(double v, double* sh) {
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    const double res = sh[0];
+    __syncthreads();
+    return res;
+}
+
+__global__ void k_log_softmax_f32(const float* __restrict__ logits, float* __restrict__ logp,
+                                  int32_t* __restrict__ top1_out, int V) {
+    __shared__ float sm[32];
+    __shared__ int si[32];
+    __shared__ double sd[kThreads];
+    const int row = blockIdx.x;
+    const size_t base = (size_t) row * (size_t) V;
+
+    float mt = -1e38f;
+    int it = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float v = logits[base + (size_t) i];
+        if (v > mt) { mt = v; it = i; }
+    }
+    float rmax = 0.0f;
+    int rtop = 0;
+    d_block_argmax(mt, it, sm, si, rmax, rtop);
+    if (threadIdx.x == 0 && top1_out) top1_out[row] = (int32_t) rtop;
+
+    double sexp = 0.0;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        sexp += exp((double) logits[base + (size_t) i] - (double) rmax);
+    }
+    const double tot = d_block_sum_f64(sexp, sd);
+    const float lse = (float) ((double) rmax + log(tot > 0.0 ? tot : 1e-30));
+
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        logp[base + (size_t) i] = logits[base + (size_t) i] - lse;
+    }
+}
+
+__global__ void k_eval_kl_f32(const float* __restrict__ lp_t, const float* __restrict__ lp_s,
+                              const int32_t* __restrict__ targets, int V, int special_id,
+                              float* __restrict__ out_metrics) {
+    __shared__ float sm[32];
+    __shared__ int si[32];
+    __shared__ double sd[kThreads];
+    const int row = blockIdx.x;
+    const size_t base = (size_t) row * (size_t) V;
+
+    double fkl = 0.0;
+    double rkl = 0.0;
+    float mt = -1e38f, ms = -1e38f;
+    int it = 0x7fffffff, is = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float lt = lp_t[base + (size_t) i];
+        const float ls = lp_s[base + (size_t) i];
+        if (lt > mt) { mt = lt; it = i; }
+        if (ls > ms) { ms = ls; is = i; }
+        const double dlt = (double) lt;
+        const double dls = (double) ls;
+        const double pt = exp(dlt);
+        const double ps = exp(dls);
+        if (pt > 0.0) fkl += pt * (dlt - dls);
+        if (ps > 0.0) rkl += ps * (dls - dlt);
+    }
+    const double fkl_sum = d_block_sum_f64(fkl, sd);
+    const double rkl_sum = d_block_sum_f64(rkl, sd);
+    float max_t = 0.0f, max_s = 0.0f;
+    int top_t = 0, top_s = 0;
+    d_block_argmax(mt, it, sm, si, max_t, top_t);
+    d_block_argmax(ms, is, sm, si, max_s, top_s);
+    (void) max_t;
+    (void) max_s;
+
+    if (threadIdx.x == 0) {
+        const int tgt = (int) targets[row];
+        float* m = out_metrics + (size_t) row * 8;
+        m[0] = (float) fkl_sum;
+        m[1] = (float) rkl_sum;
+        m[2] = (top_t == top_s) ? 1.0f : 0.0f;
+        m[3] = (tgt >= 0 && tgt < V) ? -lp_s[base + (size_t) tgt] : 0.0f;
+        m[4] = (tgt >= 0 && tgt < V) ? -lp_t[base + (size_t) tgt] : 0.0f;
+        m[5] = (special_id >= 0 && special_id < V) ? lp_s[base + (size_t) special_id] : 0.0f;
+        m[6] = (special_id >= 0 && special_id < V) ? lp_t[base + (size_t) special_id] : 0.0f;
+        m[7] = (top_s == tgt) ? 1.0f : 0.0f;
+    }
+}
+
 }  // namespace strata::qwen35_common

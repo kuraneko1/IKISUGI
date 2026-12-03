@@ -410,6 +410,54 @@ int run_serve(TrunkEngine& eng, const SpecMode* spec, const std::string& info) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
+        if (line.rfind("TEACH ", 0) == 0 || line.rfind("SCORE ", 0) == 0) {
+            const bool is_teach = (line[0] == 'T');
+            std::istringstream iss(line);
+            std::string cmd_kw, lp_path, ph_path;
+            int eval_start = 0, spec_id = -1;
+            iss >> cmd_kw >> eval_start >> spec_id >> lp_path >> ph_path;
+            if (!iss || lp_path.empty() || ph_path.empty()) {
+                std::printf("ERR usage: %s <eval_start> <special_id> <logp_path> <pass_h_path> <toks...>\n", cmd_kw.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<int32_t> etoks;
+            std::string tok;
+            while (iss >> tok) {
+                std::stringstream ss(tok);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    if (!item.empty()) etoks.push_back(std::atoi(item.c_str()));
+                }
+            }
+            live_tokens.clear();
+            snaps.clear();
+            std::string eerr;
+            if (is_teach) {
+                TrunkEngine::EvalTeachStats st_out;
+                if (!eng.eval_teach(etoks.data(), (int) etoks.size(), eval_start, spec_id, lp_path, ph_path, st_out, eerr)) {
+                    std::printf("ERR %s\n", eerr.c_str());
+                } else {
+                    std::printf("EVDONE %d %.6f %.6f %.6f %.2f\n",
+                                st_out.n_scored, st_out.nll_mean, st_out.tgt_acc, st_out.spec_logp_mean, st_out.eval_ms);
+                }
+            } else {
+                TrunkEngine::EvalScoreStats st_out;
+                if (!eng.eval_score(etoks.data(), (int) etoks.size(), eval_start, spec_id, lp_path, ph_path, st_out, eerr)) {
+                    std::printf("ERR %s\n", eerr.c_str());
+                } else {
+                    std::printf("EVSCORE %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.2f\n",
+                                st_out.n_scored, st_out.fkl_mean, st_out.rkl_mean, st_out.top1_agree,
+                                st_out.nll_s_mean, st_out.nll_t_mean, st_out.d_spec_mean, st_out.abs_d_spec_mean,
+                                st_out.tgt_acc_s, st_out.eval_ms);
+                    for (size_t p = 0; p < st_out.pass_rel_l2.size(); ++p) {
+                        std::printf("PASS %zu %.6f %.6f\n", p, st_out.pass_rel_l2[p], st_out.pass_cos[p]);
+                    }
+                }
+            }
+            std::fflush(stdout);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0 && line != "GEN") {
             std::printf("ERR unsupported command\n");
             std::fflush(stdout);

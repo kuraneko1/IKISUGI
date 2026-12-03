@@ -27,5 +27,10 @@ void gemv_f32(cudaStream_t st, const float* W, const float* x, float* y, int n_i
 void attn_prep_f16(cudaStream_t st, const float* qg, const float* kx, const float* vx, const float* q_norm, const float* k_norm,
                    float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot, const int32_t* d_pos,
                    int T, int ctx, float rope_base, float eps);
+/// Row-wise exact log-softmax [rows, vocab] + optional top1 index per row.
+void log_softmax_f32(cudaStream_t st, const float* logits, float* logp, int32_t* top1_out, int rows, int vocab);
+/// Row-wise exact forward/reverse KL, top1 agreement, target NLLs, and special_id log-probs (8 floats/row).
+void eval_kl_f32(cudaStream_t st, const float* lp_t, const float* lp_s, const int32_t* targets, int rows, int vocab,
+                 int special_id, float* out_metrics);
 
 }  // namespace strata::qwen35_common::ops

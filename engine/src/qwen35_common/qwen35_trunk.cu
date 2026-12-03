@@ -9,10 +9,16 @@
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace strata::qwen35_common {
 
@@ -49,6 +55,13 @@ void attn_prep_f16(cudaStream_t st, const float* qg, const float* kx, const floa
                    int T, int ctx, float rope_base, float eps) {
     k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
         qg, kx, vx, q_norm, k_norm, q, gate, kc, vc, H, HKV, HD, n_rot, d_pos, ctx, rope_base, eps, true);
+}
+void log_softmax_f32(cudaStream_t st, const float* logits, float* logp, int32_t* top1_out, int rows, int vocab) {
+    k_log_softmax_f32<<<rows, kThreads, 0, st>>>(logits, logp, top1_out, vocab);
+}
+void eval_kl_f32(cudaStream_t st, const float* lp_t, const float* lp_s, const int32_t* targets, int rows, int vocab,
+                 int special_id, float* out_metrics) {
+    k_eval_kl_f32<<<rows, kThreads, 0, st>>>(lp_t, lp_s, targets, vocab, special_id, out_metrics);
 }
 
 }  // namespace ops
@@ -1142,6 +1155,321 @@ void TrunkEngine::restore_state_blob(const uint8_t* src, int new_pos) {
     reset_spec_stats();
     CK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
     CK(cudaStreamSynchronize(st));
+}
+
+// ---- teacher-forced native CUDA evaluation (TEACH / SCORE)
+
+namespace {
+
+static constexpr int32_t kPassHMagic = 0x484C3339;  // "HL39"
+
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { close_now(); }
+    void close_now() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+};
+
+struct PassExitGuard {
+    TrunkEngine& eng;
+    explicit PassExitGuard(TrunkEngine& e) : eng(e) {}
+    ~PassExitGuard() { eng.on_core_pass_exit = nullptr; }
+};
+
+int open_eval_write(const std::string& path, std::string& err) {
+    struct stat st{};
+    const bool is_fifo = (::stat(path.c_str(), &st) == 0 && S_ISFIFO(st.st_mode));
+    const int flags = is_fifo ? O_WRONLY : (O_WRONLY | O_CREAT | O_TRUNC);
+    const int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0) err = "open write failed for " + path + ": " + std::strerror(errno);
+    return fd;
+}
+
+int open_eval_read(const std::string& path, std::string& err) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) err = "open read failed for " + path + ": " + std::strerror(errno);
+    return fd;
+}
+
+bool write_exact(int fd, const void* buf, size_t bytes, std::string& err) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t sent = 0;
+    while (sent < bytes) {
+        const ssize_t w = ::write(fd, p + sent, bytes - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            err = std::string("write_exact failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (w == 0) {
+            err = "write_exact wrote 0 bytes";
+            return false;
+        }
+        sent += (size_t) w;
+    }
+    return true;
+}
+
+bool read_exact(int fd, void* buf, size_t bytes, std::string& err) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < bytes) {
+        const ssize_t r = ::read(fd, p + got, bytes - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            err = std::string("read_exact failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (r == 0) {
+            err = "unexpected EOF in read_exact (got " + std::to_string(got) + " / " + std::to_string(bytes) + ")";
+            return false;
+        }
+        got += (size_t) r;
+    }
+    return true;
+}
+
+template <typename OnBatch>
+bool run_eval_loop(TrunkEngine& eng, const int32_t* toks, int n_toks, int eval_start,
+                   const std::string& pass_h_path, __half* eval_h16,
+                   std::vector<std::vector<__half>>& host_pass_h, OnBatch&& on_batch, std::string& err) {
+    if (n_toks < 2) { err = "need at least 2 tokens"; return false; }
+    if (n_toks > eng.ctx) { err = "n_toks exceeds ctx"; return false; }
+    if (eval_start < 0 || eval_start >= n_toks - 1) { err = "invalid eval_start"; return false; }
+    const bool want_pass_h = (pass_h_path != "-");
+    if (want_pass_h && !eng.multi_pass()) {
+        err = "pass_h requires multi-pass loop adapter (--loop-passes >= 2)";
+        return false;
+    }
+
+    eng.reset();
+    if (eval_start > 0) {
+        eng.prefill_silent(toks, eval_start, 0, nullptr);
+    }
+
+    PassExitGuard cb_guard(eng);
+    if (want_pass_h) {
+        const int n_scored = n_toks - 1 - eval_start;
+        eng.on_core_pass_exit = [&](int pass, const float* d_x, int nt, int N) {
+            if ((int) host_pass_h.size() <= pass) host_pass_h.resize((size_t) pass + 1);
+            std::vector<__half>& dst = host_pass_h[(size_t) pass];
+            if (dst.empty()) dst.reserve((size_t) n_scored * (size_t) N);
+            const size_t elems = (size_t) nt * (size_t) N;
+            k_to_f16<<<grid1((int64_t) elems), kThreads, 0, eng.st>>>(d_x, eval_h16, (int64_t) elems);
+            const size_t old_sz = dst.size();
+            dst.resize(old_sz + elems);
+            CK(cudaMemcpyAsync(dst.data() + old_sz, eval_h16, elems * sizeof(__half), cudaMemcpyDeviceToHost, eng.st));
+            CK(cudaStreamSynchronize(eng.st));
+        };
+    }
+
+    const int N = eng.m->n_embd;
+    const int V = eng.m->vocab_size;
+    for (int cur = eval_start; cur < n_toks - 1;) {
+        const int nt = std::min(eng.max_chunk, (n_toks - 1) - cur);
+        eng.forward_tokens(toks + cur, nt, /*compute_logits=*/false, /*verify=*/false, /*single_pass=*/false);
+        for (int off = 0; off < nt; off += TrunkEngine::kMaxVerify) {
+            const int B = std::min(TrunkEngine::kMaxVerify, nt - off);
+            k_rms<<<B, kThreads, 0, eng.st>>>(eng.x + (size_t) off * (size_t) N, eng.m->out_norm, eng.h, N, eng.m->eps);
+            eng.mm_head(eng.m->lm_head, eng.h, eng.logits, B);
+            if (!on_batch(cur + off, B, V)) return false;
+        }
+        cur += nt;
+    }
+    return true;
+}
+
+}  // namespace
+
+void TrunkEngine::ensure_eval_buffers() {
+    if (eval_lp_s) return;
+    static const bool sig_ignored = ([]() { std::signal(SIGPIPE, SIG_IGN); return true; })();
+    (void) sig_ignored;
+    eval_lp_s    = (float*) dalloc((size_t) kMaxVerify * (size_t) m->vocab_size * sizeof(float));
+    eval_lp_t    = (float*) dalloc((size_t) kMaxVerify * (size_t) m->vocab_size * sizeof(float));
+    eval_targets = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
+    eval_metrics = (float*) dalloc((size_t) kMaxVerify * 8 * sizeof(float));
+    eval_h16     = (__half*) dalloc((size_t) std::max(max_chunk, kMaxVerify) * (size_t) m->n_embd * sizeof(__half));
+    eval_host_lp.resize((size_t) kMaxVerify * (size_t) m->vocab_size);
+}
+
+bool TrunkEngine::eval_teach(const int32_t* toks, int n_toks, int eval_start, int special_id,
+                             const std::string& logp_path, const std::string& pass_h_path,
+                             EvalTeachStats& out, std::string& err) {
+    out = EvalTeachStats{};
+    ensure_eval_buffers();
+
+    FdGuard lp_fd;
+    if (logp_path != "-") {
+        lp_fd.fd = open_eval_write(logp_path, err);
+        if (lp_fd.fd < 0) return false;
+    }
+
+    const int n_scored = n_toks - 1 - eval_start;
+    std::vector<std::vector<__half>> host_pass_h;
+    std::vector<int32_t> h_pick((size_t) kMaxVerify);
+    double nll_sum = 0.0, spec_sum = 0.0;
+    int hits = 0;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = run_eval_loop(
+        *this, toks, n_toks, eval_start, pass_h_path, eval_h16, host_pass_h,
+        [&](int pos0, int B, int V) -> bool {
+            ops::log_softmax_f32(st, logits, eval_lp_s, d_pick, B, V);
+            CK(cudaMemcpyAsync(eval_host_lp.data(), eval_lp_s, (size_t) B * (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(h_pick.data(), d_pick, (size_t) B * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CK(cudaStreamSynchronize(st));
+            if (lp_fd.fd >= 0 && !write_exact(lp_fd.fd, eval_host_lp.data(), (size_t) B * (size_t) V * sizeof(float), err)) {
+                return false;
+            }
+            for (int r = 0; r < B; ++r) {
+                const int tgt = (int) toks[pos0 + r + 1];
+                const float* row = eval_host_lp.data() + (size_t) r * (size_t) V;
+                if (tgt >= 0 && tgt < V) nll_sum += -(double) row[tgt];
+                if ((int) h_pick[(size_t) r] == tgt) ++hits;
+                if (special_id >= 0 && special_id < V) spec_sum += (double) row[special_id];
+            }
+            return true;
+        },
+        err);
+    lp_fd.close_now();
+    if (!ok) return false;
+
+    if (pass_h_path != "-") {
+        FdGuard ph_fd;
+        ph_fd.fd = open_eval_write(pass_h_path, err);
+        if (ph_fd.fd < 0) return false;
+        const int32_t hdr[4] = {kPassHMagic, (int32_t) host_pass_h.size(), n_scored, m->n_embd};
+        if (!write_exact(ph_fd.fd, hdr, sizeof(hdr), err)) return false;
+        for (size_t p = 0; p < host_pass_h.size(); ++p) {
+            const size_t expected = (size_t) n_scored * (size_t) m->n_embd;
+            if (host_pass_h[p].size() != expected) {
+                err = "pass_h row count mismatch";
+                return false;
+            }
+            if (!write_exact(ph_fd.fd, host_pass_h[p].data(), expected * sizeof(__half), err)) return false;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out.n_scored = n_scored;
+    out.nll_mean = nll_sum / (double) n_scored;
+    out.tgt_acc = (double) hits / (double) n_scored;
+    out.spec_logp_mean = spec_sum / (double) n_scored;
+    out.eval_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
+}
+
+bool TrunkEngine::eval_score(const int32_t* toks, int n_toks, int eval_start, int special_id,
+                             const std::string& teacher_logp_path, const std::string& teacher_pass_h_path,
+                             EvalScoreStats& out, std::string& err) {
+    out = EvalScoreStats{};
+    ensure_eval_buffers();
+
+    FdGuard lp_fd;
+    if (teacher_logp_path != "-") {
+        lp_fd.fd = open_eval_read(teacher_logp_path, err);
+        if (lp_fd.fd < 0) return false;
+    }
+
+    const int n_scored = n_toks - 1 - eval_start;
+    std::vector<std::vector<__half>> host_pass_h;
+    std::vector<float> h_met((size_t) kMaxVerify * 8);
+    std::vector<int32_t> h_pick((size_t) kMaxVerify);
+    double fkl_sum = 0.0, rkl_sum = 0.0, top1_sum = 0.0;
+    double nll_s_sum = 0.0, nll_t_sum = 0.0, dspec_sum = 0.0, abs_dspec_sum = 0.0, tgt_hit_sum = 0.0;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = run_eval_loop(
+        *this, toks, n_toks, eval_start, teacher_pass_h_path, eval_h16, host_pass_h,
+        [&](int pos0, int B, int V) -> bool {
+            ops::log_softmax_f32(st, logits, eval_lp_s, d_pick, B, V);
+            if (lp_fd.fd >= 0) {
+                if (!read_exact(lp_fd.fd, eval_host_lp.data(), (size_t) B * (size_t) V * sizeof(float), err)) {
+                    return false;
+                }
+                CK(cudaMemcpyAsync(eval_lp_t, eval_host_lp.data(), (size_t) B * (size_t) V * sizeof(float), cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(eval_targets, toks + pos0 + 1, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                ops::eval_kl_f32(st, eval_lp_t, eval_lp_s, eval_targets, B, V, special_id, eval_metrics);
+                CK(cudaMemcpyAsync(h_met.data(), eval_metrics, (size_t) B * 8 * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int r = 0; r < B; ++r) {
+                    const float* mr = h_met.data() + (size_t) r * 8;
+                    fkl_sum += (double) mr[0];
+                    rkl_sum += (double) mr[1];
+                    top1_sum += (double) mr[2];
+                    nll_s_sum += (double) mr[3];
+                    nll_t_sum += (double) mr[4];
+                    const double ds = (double) mr[5] - (double) mr[6];
+                    dspec_sum += ds;
+                    abs_dspec_sum += std::fabs(ds);
+                    tgt_hit_sum += (double) mr[7];
+                }
+            } else {
+                CK(cudaMemcpyAsync(eval_host_lp.data(), eval_lp_s, (size_t) B * (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(h_pick.data(), d_pick, (size_t) B * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                for (int r = 0; r < B; ++r) {
+                    const int tgt = (int) toks[pos0 + r + 1];
+                    const float* row = eval_host_lp.data() + (size_t) r * (size_t) V;
+                    if (tgt >= 0 && tgt < V) nll_s_sum += -(double) row[tgt];
+                    if ((int) h_pick[(size_t) r] == tgt) tgt_hit_sum += 1.0;
+                }
+            }
+            return true;
+        },
+        err);
+    lp_fd.close_now();
+    if (!ok) return false;
+
+    if (teacher_pass_h_path != "-") {
+        FdGuard ph_fd;
+        ph_fd.fd = open_eval_read(teacher_pass_h_path, err);
+        if (ph_fd.fd < 0) return false;
+        int32_t hdr[4] = {};
+        if (!read_exact(ph_fd.fd, hdr, sizeof(hdr), err)) return false;
+        if (hdr[0] != kPassHMagic || hdr[1] < 1 || hdr[2] != n_scored || hdr[3] != m->n_embd) {
+            err = "teacher pass_h header mismatch";
+            return false;
+        }
+        const size_t elems = (size_t) n_scored * (size_t) m->n_embd;
+        std::vector<__half> buf_t(elems);
+        for (int p = 0; p < hdr[1]; ++p) {
+            if (!read_exact(ph_fd.fd, buf_t.data(), elems * sizeof(__half), err)) return false;
+            if ((size_t) p >= host_pass_h.size()) continue;
+            const std::vector<__half>& buf_s = host_pass_h[(size_t) p];
+            double num = 0.0, den_t = 0.0, den_s = 0.0, dot = 0.0;
+            for (size_t i = 0; i < elems; ++i) {
+                const double vt = (double) __half2float(buf_t[i]);
+                const double vs = (double) __half2float(buf_s[i]);
+                const double d = vs - vt;
+                num += d * d;
+                den_t += vt * vt;
+                den_s += vs * vs;
+                dot += vs * vt;
+            }
+            out.pass_rel_l2.push_back(std::sqrt(num / std::max(1e-12, den_t)));
+            const double norm = std::sqrt(den_s) * std::sqrt(den_t);
+            out.pass_cos.push_back(norm > 1e-12 ? (dot / norm) : 0.0);
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out.n_scored = n_scored;
+    out.fkl_mean = fkl_sum / (double) n_scored;
+    out.rkl_mean = rkl_sum / (double) n_scored;
+    out.top1_agree = top1_sum / (double) n_scored;
+    out.nll_s_mean = nll_s_sum / (double) n_scored;
+    out.nll_t_mean = nll_t_sum / (double) n_scored;
+    out.d_spec_mean = dspec_sum / (double) n_scored;
+    out.abs_d_spec_mean = abs_dspec_sum / (double) n_scored;
+    out.tgt_acc_s = tgt_hit_sum / (double) n_scored;
+    out.eval_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return true;
 }
 
 }  // namespace strata::qwen35_common
