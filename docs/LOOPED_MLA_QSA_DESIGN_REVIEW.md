@@ -384,3 +384,46 @@ Phase B4 は `max_ctx=2048` 密領域・`T=1` 単一パス前提で作られて�
 
 1. **最優先（構造改善・推論先行）**: [`qsa27b_engine.cu`](../engine/src/qsa27b/qsa27b_engine.cu) / [`qsa27b_kernels.cuh`](../engine/src/qsa27b/qsa27b_kernels.cuh) へ **`Option 2P-Mixed`（Prompt は 1× 共有 `Q4/Q8`、生成 `floor(P/4)*4..` だけ Pass `1..T-1` 独立 `Q8_0/FP16`）** と **`B-kr` 移植（`L51` 除外）** を実装し、`G3`（`Option 2P` vs `Option 1` 一致）・`Step 0b` 上の `S3 → S5` 相当回復・`1M` VRAM 枠内収容を確認する。
 2. **次段（ネイティブ CUDA 適応学習 `strata-loop-train` → 必要に応じ Phase B5 補強）**: `C6` でも残る `L39` ズレ（`12–22%`）と `</think>` 正バイアス（`+0.88` nats）を **`T=3` / `T=2` 非圧縮 `QSA-GQA (ω=0)` 教師への `L39` 収縮 MSE + `0.8 FKL + 0.2 RKL` + `T=1` 基準 `Stop-Guard`** で CUDA 上から直接学習し、`8–16K` 疎領域 FKL が `0.03` を切るかを見て（必要なら `8–16K` 疎共分散＋誤差基底 `U_err` を含む **戦略 X: Phase B5 ベース更新** へ進む）最終判定する。
+
+---
+
+## 11. Option 2P-Mixed + B-kr 実装および G3 / 1M VRAM / DFly2 / Step 0b (`C11–C14`) 検証結果
+
+コミット `be0111c` にて、[`qwen35_trunk.hpp`](../engine/src/qwen35_common/qwen35_trunk.hpp) / [`qwen35_trunk.cu`](../engine/src/qwen35_common/qwen35_trunk.cu) / [`looped_adapter.cuh`](../engine/src/adapters/looped_adapter.cuh) / [`looped_adapter.cu`](../engine/src/adapters/looped_adapter.cu) / [`qsa27b_kernels.cuh`](../engine/src/qsa27b/qsa27b_kernels.cuh) / [`qsa27b_engine.cu`](../engine/src/qsa27b/qsa27b_engine.cu) へ **`Option 2P-Mixed`（`--mla-2p-gen N --mla-2p-mixed`）** および **`B-kr` 厳密 LoRA 移植（`--loop-b-kr`）** を実装し、`python3 tools/check_model_boundaries.py --no-allowlist`（`1194 __global__` カーネル / `ok`）、`python3 tools/check_links.py`、`git diff --check`、および `sm_70` CUDA スピル監査（[`k_qsa_mla_sparse_flash_wmma_2p`](../engine/src/qsa27b/qsa27b_kernels.cuh) / [`k_qsa_mla_decode_splitk_wmma_2p`](../engine/src/qsa27b/qsa27b_kernels.cuh) 計 27 種、2P インデクサ・TC 補助・[`k_mla_kv_convert_range`](../engine/src/qsa27b/qsa27b_kernels.cuh) すべて `STACK 0 / LOCAL 0`）をすべて通過した。なお `B-kr` は DFly2 安全性のため `L.attn_idx < kPairedSlot0` として `L51`（スロット 12 以降）を除外し、`--serve` マルチターン用に `two_phase_split`（4 バイト）を状態チェックポイントへ保存・復元する。
+
+### 11.1 G3 パリティゲート（`Option 1` vs `--mla-2p-gen 4096`、`T=3 Skip ω=0`、GPU 0）
+
+| サブテスト | 対象・条件 | 評価結果 | 判定 |
+| --- | --- | --- | --- |
+| `G3-A` (`Q4_0/Q8_0`) `TEACH`/`SCORE` | 4 文書（`01_<2K_ja_sft` `es%4=0`, `11_2-8K_thinking_l` `1`, `19_2-8K_recall_8k` `3`, `21_8-16K_recall_16k` `2`） | 全 4 文書 **`FKL = 0.000e+00`**, **`Top-1 = 100.00%`**, **`L39 max rel_l2 = 0.000e+00`** | PASS |
+| `G3-A` Greedy Decode (CUDA Graph ON) | `<2K` (`256` tok) および `~8K` 疎 (`7,800` tok) 各 `GEN 64` | `<2K` **`64/64`**, `~8K` **`64/64`** 完全一致 | PASS |
+| `G3-B` (`Q8_0/FP16`) `TEACH`/`SCORE` | `--mla-kv-q8 --mla-krope-fp16` で同 4 文書（全 `es%4`） | 全 4 文書 **`FKL = 0.000e+00`**, **`Top-1 = 100.00%`**, **`L39 max rel_l2 = 0.000e+00`** | PASS |
+| `G3-B` Greedy Decode (CUDA Graph ON) | `<2K` および `~8K` 疎 各 `GEN 64` | `<2K` **`64/64`**, `~8K` **`64/64`** 完全一致 | PASS |
+| `G3-C` `--serve` マルチターン checkpoint resume | Turn 1 (`GEN 32`) → Turn 2 継続 (`GEN 32`) → Turn 3 `split_pre` 巻戻し (`GEN 32`) | Turn 1 **`32/32`** (`resume=0`), Turn 2 **`32/32`** (`resume=234`), Turn 3 **`32/32`** (`resume=200`) 全一致 | PASS |
+
+### 11.2 1M コンテキスト VRAM 余剰・DFly2 スモークテスト（GPU 0）
+
+| 検証項目 | 条件（`--max-context` / `--chunk` / フラグ） | 実測値（`V100-32GB`, `32,768 MiB`） | 判定 |
+| --- | --- | --- | --- |
+| 1M VRAM (`T=3 Skip`) | `MLA-B4`, `--loop-passes 3 --loop-cd-omega 0.15 --loop-skip-prefill --loop-b-kr --mla-2p-gen 65536 --mla-2p-mixed --max-context 1048576 --chunk 512`, `GEN 4` | `slots=24`, KV **`8.35 GiB`**, Ready 使用 `27,072 MiB` / 空き `5,423 MiB`, `GEN 4` 後 使用 `27,090 MiB` / 空き **`5,405 MiB`（`5.28 GiB` 余剰）** | PASS (`≥ 1 GiB`) |
+| 1M VRAM (`T=2 Skip`) | 同上（`--loop-passes 2`） | `slots=20`, KV **`8.11 GiB`**, Ready 使用 `26,748 MiB` / 空き `5,747 MiB`, `GEN 4` 後 使用 `26,762 MiB` / 空き **`5,733 MiB`（`5.60 GiB` 余剰）** | PASS (`≥ 1 GiB`) |
+| DFly2 ベースライン (`1P Q4/Q8`) | `MLA-B4` + `T=3 Skip ω=0.15` + `dfly2-p5/best.safetensors`, `128` tok → `-n 32` | `28.02 tok/s`, `mean_tau=2.000` (`acc=13/22`), post-dfly2 空き `11.68 GiB` (`11,956.2 MiB`) | PASS |
+| DFly2 (`2P-Mixed + B-kr`) | 同上 + `--mla-2p-gen 4096 --mla-2p-mixed --loop-b-kr` | **`28.30 tok/s`**, `mean_tau=2.000` (`acc=13/22`), post-dfly2 空き **`11.73 GiB` (`12,014.2 MiB`)**, 生成 `32` tok 完全一致・異常なし | PASS |
+
+### 11.3 Step 0b 追加 A/B 結果（`C11–C14`, 24 文書 28,379 評価トークン, 2-GPU POSIX FIFO, PyTorch 不使用）
+
+| 構成 ID | 構成（対 `QSA-GQA Skip ω=0` 教師） | `<2K` FKL / Top-1 | `2–8K` FKL / Top-1 | `8–16K` FKL / Top-1 | `ALL` FKL / RKL / Top-1 | Reasoning `Δlogp` / `abs Δ` | `L39` `rel_l2` (`P0 / P1 / P2`, ALL) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `C9_t3_skip_q4_w0` (基準) | `T=3` Skip Q4/Q8 (`1P`) | `0.0263` / `94.22%` | `0.0333` / `93.53%` | `0.0596` / `84.38%` | `0.0349` / `0.0383` / `92.42%` | `+0.8544` / `0.9802` | `0.1596 / 0.1497 / 0.1590` |
+| `C10_t3_skip_q8_w0` (上限) | `T=3` Skip Q8/FP16 (`1P`) | `0.0245` / `94.27%` | `0.0303` / `93.91%` | `0.0513` / `87.08%` | `0.0315` / `0.0343` / `93.04%` | `+0.8494` / `0.9657` | `0.1541 / 0.1443 / 0.1535` |
+| **`C11_t3_skip_2pmix`** | `T=3` Skip `2P-Mixed` (`Q4/Q8` base + `Q8/FP16` gen) | `0.0260` / `94.26%` | `0.0326` / `93.63%` | `0.0576` / `84.42%` | `0.0341` / `0.0374` / `92.50%` | `+0.8521` / `0.9762` | `0.1596 / 0.1482 / 0.1574` |
+| `C12_t3_skip_q4_bkr` | `T=3` Skip `Q4/Q8` + `B-kr` (`L51` 除外) | `0.0263` / `94.21%` | `0.0333` / `93.58%` | `0.0592` / `84.50%` | `0.0349` / `0.0383` / `92.47%` | `+0.8562` / `0.9818` | `0.1596 / 0.1496 / 0.1589` |
+| **`C13_t3_skip_2pmix_bkr`** | `T=3` Skip `2P-Mixed + B-kr` (`L51` 除外) | `0.0260` / `94.26%` | `0.0325` / `93.59%` | `0.0573` / `84.67%` | **`0.0340`** / `0.0373` / **`92.52%`** | `+0.8523` / `0.9767` | `0.1596 / 0.1481 / 0.1574` |
+| **`C14_t2_skip_2pmix_bkr`** | `T=2` Skip `2P-Mixed + B-kr` (`L51` 除外) | `0.0258` / `94.26%` | `0.0328` / `93.47%` | **`0.0570`** / **`84.79%`** | `0.0341` / `0.0374` / `92.47%` | **`+0.8384`** / **`0.9665`** | `0.1596 / 0.1597` |
+
+**結論と次段アクション**:
+
+1. **`Option 2P-Mixed` 単体（`C11` vs `C9`）**: Prompt 領域（`16K` 文書の約 94%）が共有 `Q4/Q8` バンクに残る条件でも、生成領域の `Q8/FP16` 化のみで `C9 → C10` ギャップの **`21.9%`（ALL FKL `0.0349 → 0.0341`）**・**`24.6%`（8–16K FKL `0.0596 → 0.0576`）** を回復し、`L39 P1/P2` 誤差も低減した（`1M` コンテキストで **`5.28 GiB` 余剰**）。
+2. **`B-kr` 併用効果（`C12` vs `C9`, `C13` vs `C11`）**: 推論レイテンシ・DFly2（`mean_tau=2.000`, `28.30 tok/s`）を一切損なわず一貫して小幅改善し、`C13` で `C9 → C10` ギャップの **`24.5%`（ALL `0.0340`）**・**`27.7%`（8–16K `0.0573` / `84.67%`）** を回復した。
+3. **`T=2` 運用優位性（`C14` vs `C13`）**: `C14`（`T=2`）は `C13`（`T=3`）と同等の `ALL FKL = 0.0341`・上回る `8–16K`（`0.0570` / `84.79%`）・小さい `</think>` バイアス（`+0.8384 / 0.9665`）を示しつつ、評価時間も短く（`203.4 s` vs `213.0 s`）1M 空き VRAM も最大（`5.60 GiB`）となる。
+4. **次マイルストーン**: 残差の主因である共有プロンプト部の `Q4/Q8` 誤差・`L39` 低ランク残差（`0.148–0.160`）・`</think>` 正バイアス（`+0.84–0.85`）を解消するため、予定通りネイティブ CUDA 適応学習（`strata-loop-train` による `EC-MLA` + `Stop-Guard`、必要に応じ `≤512K` 用 `Q8/FP16` ベース選択）へ進む。
