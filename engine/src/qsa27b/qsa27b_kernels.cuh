@@ -31,6 +31,14 @@ static constexpr int kQsaAttnSplits = 8;    // Split-K partitions for sparse att
 static constexpr int kMlaDecSplits = 32;        // Split-K partitions for Shared-KV WMMA decode/verify/DFly2 MLA
 static constexpr int kIdxScoreDecodeCTAs = 160; // Fixed persistent grid (2 CTAs/SM x 80 SMs) for long-context decode/verify
 
+struct TwoPhaseKvDesc {
+    const uint8_t* base_c_kv;
+    const uint8_t* base_k_rope;
+    const float*   base_k_inv_rms;
+    const int32_t* d_split_pos;
+    int            gen_cap;
+};
+
 // Milestone 9: Tensor Core Dense Causal Prefill Attention helpers (Volta HMMA.884 via cuBLAS)
 __global__ void k_attn_tc_pack_q(const float* __restrict__ q, __half* __restrict__ q_tc,
                                  int T, int H, int HKV, int HD) {
@@ -115,8 +123,10 @@ __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half
     k_pre_cache[(size_t) (pos & (kQsaIdxPreRing - 1)) * kQsaIdxDim + i] = __float2half(v * r * pre_w[i]);
 }
 
+template <bool TWO_PHASE = false>
 __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
-                                    const int32_t* d_pos, int T, int max_blks, int n_rot, float rope_base, float eps) {
+                                    const int32_t* d_pos, int T, int max_blks, int n_rot, float rope_base, float eps,
+                                    const int32_t* d_split_pos = nullptr, int gen_blks = 0) {
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
     const int p0 = *d_pos;
@@ -124,7 +134,12 @@ __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_no
     const int n_blks = (p0 + T) / kQsaBlock - blk0;
     if ((int) blockIdx.x >= n_blks) return;
     const int b = blk0 + blockIdx.x;
-    if (b < 0 || b >= max_blks) return;
+    const int lb = TWO_PHASE ? (b - ((*d_split_pos) >> 2)) : b;
+    if (TWO_PHASE) {
+        if (lb < 0 || lb >= gen_blks || b >= max_blks) return;
+    } else {
+        if (b < 0 || b >= max_blks) return;
+    }
     const int tid = threadIdx.x;
     float v = 0.0f;
     for (int j = 0; j < kQsaBlock; ++j) {
@@ -144,14 +159,20 @@ __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_no
         sincosf(theta, &sn, &cs);
         out_v = tid < half ? buf[tid] * cs - buf[tid + half] * sn : buf[tid - half] * sn + buf[tid] * cs;
     }
-    idx_pooled[(size_t) b * kQsaIdxDim + tid] = __float2half(out_v);
+    idx_pooled[(size_t) (TWO_PHASE ? lb : b) * kQsaIdxDim + tid] = __float2half(out_v);
 }
 
+template <bool TWO_PHASE = false>
 __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
-                                int blk0, int n_blks, int n_rot, float rope_base, float eps) {
+                                int blk0, int n_blks, int n_rot, float rope_base, float eps,
+                                const int32_t* d_split_pos = nullptr, int gen_blks = 0) {
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
     const int b = blk0 + blockIdx.x;
+    const int lb = TWO_PHASE ? (b - ((*d_split_pos) >> 2)) : b;
+    if constexpr (TWO_PHASE) {
+        if (lb < 0 || lb >= gen_blks) return;
+    }
     const int i = threadIdx.x;
     const int p0 = b * kQsaBlock;
     float acc = 0.0f;
@@ -173,7 +194,7 @@ __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w
         sincosf(theta, &sn, &cs);
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
-    idx_pooled[(size_t) b * kQsaIdxDim + i] = __float2half(v);
+    idx_pooled[(size_t) (TWO_PHASE ? lb : b) * kQsaIdxDim + i] = __float2half(v);
 }
 
 __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float* q_out,
@@ -201,8 +222,10 @@ __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float
     q_out[((size_t) t * kQsaIdxHeads + h) * kQsaIdxDim + i] = v;
 }
 
+template <bool TWO_PHASE = false>
 __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, float* scores,
-                               const int32_t* d_pos, int max_blks) {
+                               const int32_t* d_pos, int max_blks,
+                               const __half* idx_base = nullptr, const int32_t* d_split_pos = nullptr, int gen_blks = 0) {
     const int pos0 = *d_pos;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int b = blockIdx.x * 8 + warp;
@@ -214,7 +237,12 @@ __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, flo
         if (lane == 0) scores[(size_t) t * max_blks + b] = -1e30f;
         return;
     }
+    const int split_blk = TWO_PHASE ? ((*d_split_pos) >> 2) : 0;
     const __half* kb = idx_pooled + (size_t) b * kQsaIdxDim;
+    if constexpr (TWO_PHASE) {
+        if (b < split_blk) kb = idx_base + (size_t) b * kQsaIdxDim;
+        else               kb = idx_pooled + (size_t) min(max(0, b - split_blk), max(0, gen_blks - 1)) * kQsaIdxDim;
+    }
     const float* qt = q_idx + (size_t) t * kQsaIdxHeads * kQsaIdxDim;
     float total = 0.0f;
 #pragma unroll
@@ -233,12 +261,16 @@ __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, flo
 
 // Volta HMMA.884 Tiled Indexer Scoring for Prefill (T_tile=16 x B_tile=64, 34.8 KB static SMEM -> 2 CTAs/SM)
 // Reuses idx_pooled across 16 query tokens (16x HBM bandwidth reduction) + causal early tile skip!
+template <bool TWO_PHASE = false>
 __global__ void __launch_bounds__(256, 2)
 k_qsa_v2_score_wmma(const float* __restrict__ q_idx,
-                    const __half* __restrict__ idx_pooled,
-                    float* __restrict__ scores,
-                    const int32_t* __restrict__ d_pos,
-                    int T, int max_blks) {
+                         const __half* __restrict__ idx_pooled,
+                         float* __restrict__ scores,
+                         const int32_t* __restrict__ d_pos,
+                         int T, int max_blks,
+                         const __half* __restrict__ idx_base = nullptr,
+                         const int32_t* __restrict__ d_split_pos = nullptr,
+                         int gen_blks = 0) {
     using namespace nvcuda;
     __shared__ __align__(16) char smem[64 * 136 * 2 + 64 * 136 * 2];
     __half* sh_q = reinterpret_cast<__half*>(smem);
@@ -280,13 +312,22 @@ k_qsa_v2_score_wmma(const float* __restrict__ q_idx,
     }
 
     // Load K[b_base..+63, 0..127] (int4 = 8 halfs) into sh_k[64][136]
+    const int split_blk = TWO_PHASE ? ((*d_split_pos) >> 2) : 0;
     for (int idx = tid; idx < 64 * 16; idx += 256) {
         const int row = idx >> 4;
         const int col = (idx & 15) * 8;
         const int b = b_base + row;
         int4 v = make_int4(0, 0, 0, 0);
-        if (b < max_blks) {
-            v = __ldg(reinterpret_cast<const int4*>(idx_pooled + (size_t) b * kQsaIdxDim + col));
+        if constexpr (!TWO_PHASE) {
+            if (b < max_blks) {
+                v = __ldg(reinterpret_cast<const int4*>(idx_pooled + (size_t) b * kQsaIdxDim + col));
+            }
+        } else {
+            if (b < split_blk) {
+                v = __ldg(reinterpret_cast<const int4*>(idx_base + (size_t) b * kQsaIdxDim + col));
+            } else if (b < max_blks && (b - split_blk) < gen_blks) {
+                v = __ldg(reinterpret_cast<const int4*>(idx_pooled + (size_t) (b - split_blk) * kQsaIdxDim + col));
+            }
         }
         *reinterpret_cast<int4*>(sh_k + row * 136 + col) = v;
     }
@@ -338,12 +379,16 @@ k_qsa_v2_score_wmma(const float* __restrict__ q_idx,
 
 // Fixed-grid persistent Indexer scoring for T <= 8 decode/verify across arbitrary context lengths (100% CUDA-Graph safe).
 // Reads idx_pooled[b] once per block across all t = 0..T-1 with bit-identical FMA/shuffle math independent of T.
+template <bool TWO_PHASE = false>
 __global__ void __launch_bounds__(256, 2)
 k_qsa_v2_score_decode(const float* __restrict__ q_idx,
                       const __half* __restrict__ idx_pooled,
                       float* __restrict__ scores,
                       const int32_t* __restrict__ d_pos,
-                      int T, int max_blks) {
+                      int T, int max_blks,
+                      const __half* __restrict__ idx_base = nullptr,
+                      const int32_t* __restrict__ d_split_pos = nullptr,
+                      int gen_blks = 0) {
     __shared__ float sh_q[8][kQsaIdxHeads][kQsaIdxDim];
     const int tid = threadIdx.x;
     const int n4 = (T * kQsaIdxHeads * kQsaIdxDim) >> 2;
@@ -361,8 +406,14 @@ k_qsa_v2_score_decode(const float* __restrict__ q_idx,
     const int g_warp = blockIdx.x * 8 + warp_id;
     const int n_warps = gridDim.x * 8;
 
+    const int split_blk = TWO_PHASE ? ((*d_split_pos) >> 2) : 0;
     for (int b = g_warp; b < max_comp; b += n_warps) {
-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(idx_pooled + (size_t) b * kQsaIdxDim + lane * 4));
+        const __half* src_b = idx_pooled + (size_t) b * kQsaIdxDim;
+        if constexpr (TWO_PHASE) {
+            if (b < split_blk) src_b = idx_base + (size_t) b * kQsaIdxDim;
+            else               src_b = idx_pooled + (size_t) min(b - split_blk, max(0, gen_blks - 1)) * kQsaIdxDim;
+        }
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src_b + lane * 4));
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
         for (int t = 0; t < T; ++t) {
@@ -707,6 +758,7 @@ __global__ void k_qsa_v2_q_prep_tree(const float* __restrict__ q_raw, const floa
     q_out[((size_t) t * kQsaIdxHeads + h) * kQsaIdxDim + i] = v;
 }
 
+template <bool TWO_PHASE = false>
 __global__ void __launch_bounds__(256, 2)
 k_qsa_v2_score_decode_tree(const float* __restrict__ q_idx,
                            const __half* __restrict__ idx_pooled,
@@ -714,7 +766,10 @@ k_qsa_v2_score_decode_tree(const float* __restrict__ q_idx,
                            float* __restrict__ scores,
                            const int32_t* __restrict__ d_pos,
                            const TreeDesc* __restrict__ td,
-                           int T, int max_blks) {
+                           int T, int max_blks,
+                           const __half* __restrict__ idx_base = nullptr,
+                           const int32_t* __restrict__ d_split_pos = nullptr,
+                           int gen_blks = 0) {
     __shared__ float sh_q[8][kQsaIdxHeads][kQsaIdxDim];
     const int tid = threadIdx.x;
     const int n4 = (T * kQsaIdxHeads * kQsaIdxDim) >> 2;
@@ -734,10 +789,16 @@ k_qsa_v2_score_decode_tree(const float* __restrict__ q_idx,
     const int g_warp = blockIdx.x * 8 + warp_id;
     const int n_warps = gridDim.x * 8;
 
+    const int split_blk = TWO_PHASE ? ((*d_split_pos) >> 2) : 0;
     for (int b = g_warp; b < max_comp; b += n_warps) {
         float2 f0 = make_float2(0.0f, 0.0f), f1 = make_float2(0.0f, 0.0f);
         if (b < b_star) {
-            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(idx_pooled + (size_t) b * kQsaIdxDim + lane * 4));
+            const __half* src_b = idx_pooled + (size_t) b * kQsaIdxDim;
+            if constexpr (TWO_PHASE) {
+                if (b < split_blk) src_b = idx_base + (size_t) b * kQsaIdxDim;
+                else               src_b = idx_pooled + (size_t) min(b - split_blk, max(0, gen_blks - 1)) * kQsaIdxDim;
+            }
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src_b + lane * 4));
             f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
             f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
         }
@@ -1722,16 +1783,19 @@ k_mla_small_bmm(const __half* __restrict__ A,
 //  - Quantizes c_raw [T, mla_rank] -> Q4_0 or Q8_0 into mla_c_kv
 //  - Computes exact pre-quant FP32 inv_rms[g] from (kr_raw[t,g,:64], u_raw[g,t,:192]) -> mla_k_inv_rms
 //  - Applies k_norm[:64] + RoPE to kr_raw -> F16/Q8_0 into mla_k_rope [HKV, ctx, 64]
+template <bool TWO_PHASE = false>
 __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __restrict__ kr_raw,
                                const float* __restrict__ u_raw, const float* __restrict__ kw,
                                uint8_t* __restrict__ c_kv_cache, uint8_t* __restrict__ k_rope_cache,
                                float* __restrict__ k_inv_rms_cache,
                                const int32_t* __restrict__ d_pos, int T, int ctx, int HKV, int HD, int n_rot,
-                               float base, float eps, bool use_q8, bool krope_q8, int mla_rank) {
+                               float base, float eps, bool use_q8, bool krope_q8, int mla_rank,
+                               const int32_t* __restrict__ d_split_pos = nullptr) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
-    if (pos >= ctx) return;
+    const int wpos = TWO_PHASE ? (pos - *d_split_pos) : pos;
+    if (wpos < 0 || wpos >= ctx) return;
 
     const int tid = threadIdx.x;   // 0..mla_rank-1
     const int warp = tid >> 5;
@@ -1758,7 +1822,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         int q = (int) floorf(x * inv_d + 8.5f);
         q = q < 0 ? 0 : (q > 15 ? 15 : q);
         const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
-        uint8_t* dst = c_kv_cache + (size_t) pos * q4_row_bytes + (size_t) warp * 18;
+        uint8_t* dst = c_kv_cache + (size_t) wpos * q4_row_bytes + (size_t) warp * 18;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1777,7 +1841,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
         int q = (int) rintf(x * inv_d);
         q = q < -128 ? -128 : (q > 127 ? 127 : q);
-        uint8_t* dst = c_kv_cache + (size_t) pos * q8_row_bytes + (size_t) warp * 34;
+        uint8_t* dst = c_kv_cache + (size_t) wpos * q8_row_bytes + (size_t) warp * 34;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1805,7 +1869,7 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
         if (lane == 0) {
-            k_inv_rms_cache[(size_t) g * ctx + pos] = rsqrtf(ss / (float) HD + eps);
+            k_inv_rms_cache[(size_t) g * ctx + wpos] = rsqrtf(ss / (float) HD + eps);
         }
 
         // Apply effective k_norm[:64] (already +1.0 in GGUF!) + RoPE (half = 32 == warp size!)
@@ -1817,11 +1881,11 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         const float kr0 = g0 * cs - g1 * sn;
         const float kr1 = g0 * sn + g1 * cs;
         if (!krope_q8) {
-            __half* kr_dst = reinterpret_cast<__half*>(k_rope_cache) + ((size_t) g * ctx + pos) * n_rot;
+            __half* kr_dst = reinterpret_cast<__half*>(k_rope_cache) + ((size_t) g * ctx + wpos) * n_rot;
             kr_dst[lane]      = __float2half(kr0);
             kr_dst[lane + 32] = __float2half(kr1);
         } else {
-            uint8_t* kr_row = k_rope_cache + ((size_t) g * ctx + pos) * kMlaKRopeQ8RowBytes;
+            uint8_t* kr_row = k_rope_cache + ((size_t) g * ctx + wpos) * kMlaKRopeQ8RowBytes;
             float am0 = fabsf(kr0);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, o));
@@ -1851,17 +1915,20 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
 }
 
 // FoRE Tree MLA KV write: stores at physical slot (pos0 + t) while applying RoPE at logical depth (pos0 + td->depth[t])
+template <bool TWO_PHASE = false>
 __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float* __restrict__ kr_raw,
                                      const float* __restrict__ u_raw, const float* __restrict__ kw,
                                      uint8_t* __restrict__ c_kv_cache, uint8_t* __restrict__ k_rope_cache,
                                      float* __restrict__ k_inv_rms_cache,
                                      const int32_t* __restrict__ d_pos, const TreeDesc* __restrict__ td,
                                      int T, int ctx, int HKV, int HD, int n_rot,
-                                     float base, float eps, bool use_q8, bool krope_q8, int mla_rank) {
+                                     float base, float eps, bool use_q8, bool krope_q8, int mla_rank,
+                                     const int32_t* __restrict__ d_split_pos = nullptr) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
-    if (pos >= ctx) return;
+    const int wpos = TWO_PHASE ? (pos - *d_split_pos) : pos;
+    if (wpos < 0 || wpos >= ctx) return;
     const int rope_pos = pos0 + (int) td->depth[t];
 
     const int tid = threadIdx.x;
@@ -1887,7 +1954,7 @@ __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float
         int q = (int) floorf(x * inv_d + 8.5f);
         q = q < 0 ? 0 : (q > 15 ? 15 : q);
         const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
-        uint8_t* dst = c_kv_cache + (size_t) pos * q4_row_bytes + (size_t) warp * 18;
+        uint8_t* dst = c_kv_cache + (size_t) wpos * q4_row_bytes + (size_t) warp * 18;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1905,7 +1972,7 @@ __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float
         const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
         int q = (int) rintf(x * inv_d);
         q = q < -128 ? -128 : (q > 127 ? 127 : q);
-        uint8_t* dst = c_kv_cache + (size_t) pos * q8_row_bytes + (size_t) warp * 34;
+        uint8_t* dst = c_kv_cache + (size_t) wpos * q8_row_bytes + (size_t) warp * 34;
         if (lane == 0) {
             const uint16_t raw = __half_as_ushort(d_h);
             dst[0] = (uint8_t) (raw & 0xFFu);
@@ -1930,7 +1997,7 @@ __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
         if (lane == 0) {
-            k_inv_rms_cache[(size_t) g * ctx + pos] = rsqrtf(ss / (float) HD + eps);
+            k_inv_rms_cache[(size_t) g * ctx + wpos] = rsqrtf(ss / (float) HD + eps);
         }
 
         const float g0 = r0 * kw[lane];
@@ -1941,11 +2008,11 @@ __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float
         const float kr0 = g0 * cs - g1 * sn;
         const float kr1 = g0 * sn + g1 * cs;
         if (!krope_q8) {
-            __half* kr_dst = reinterpret_cast<__half*>(k_rope_cache) + ((size_t) g * ctx + pos) * n_rot;
+            __half* kr_dst = reinterpret_cast<__half*>(k_rope_cache) + ((size_t) g * ctx + wpos) * n_rot;
             kr_dst[lane]      = __float2half(kr0);
             kr_dst[lane + 32] = __float2half(kr1);
         } else {
-            uint8_t* kr_row = k_rope_cache + ((size_t) g * ctx + pos) * kMlaKRopeQ8RowBytes;
+            uint8_t* kr_row = k_rope_cache + ((size_t) g * ctx + wpos) * kMlaKRopeQ8RowBytes;
             float am0 = fabsf(kr0);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, o));
@@ -1970,6 +2037,119 @@ __global__ void k_mla_kv_write_tree(const float* __restrict__ c_raw, const float
                 kr_row[35] = (uint8_t) (raw >> 8);
             }
             kr_row[36 + lane] = (uint8_t) ((int8_t) q1);
+        }
+    }
+}
+
+__global__ void k_mla_kv_convert_range(
+    uint8_t* __restrict__ dst_c, uint8_t* __restrict__ dst_kr, float* __restrict__ dst_ir,
+    const uint8_t* __restrict__ src_c, const uint8_t* __restrict__ src_kr, const float* __restrict__ src_ir,
+    int dst_p0, int src_p0, int dst_cap, int src_ctx, int HKV, int n_rot,
+    bool dst_kv_q8, bool dst_kr_q8, bool src_kv_q8, bool src_kr_q8, int mla_rank) {
+    const int r = blockIdx.x;
+    const int src_p = src_p0 + r;
+    const int dst_p = dst_p0 + r;
+    if (src_p < 0 || src_p >= src_ctx || dst_p < 0 || dst_p >= dst_cap) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int src_rb = (mla_rank / 32) * (src_kv_q8 ? 34 : 18);
+    const int dst_rb = (mla_rank / 32) * (dst_kv_q8 ? 34 : 18);
+
+    float x;
+    if (!src_kv_q8) {
+        const uint8_t* blk = src_c + (size_t) src_p * src_rb + (size_t) warp * 18;
+        const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+        const uint8_t qb = blk[2 + (lane & 15)];
+        const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+        x = (float) (q - 8) * d;
+    } else {
+        const uint8_t* blk = src_c + (size_t) src_p * src_rb + (size_t) warp * 34;
+        const float d = __half2float(__ushort_as_half((uint16_t) blk[0] | ((uint16_t) blk[1] << 8)));
+        x = (float) ((int8_t) blk[2 + lane]) * d;
+    }
+
+    if (!dst_kv_q8) {
+        float mx = x, amx = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ox = __shfl_xor_sync(0xffffffffu, mx, o);
+            const float oa = __shfl_xor_sync(0xffffffffu, amx, o);
+            if (oa > amx) { amx = oa; mx = ox; }
+        }
+        mx = __shfl_sync(0xffffffffu, mx, 0);
+        const __half d_h = __float2half(mx / -8.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = (int) floorf(x * inv_d + 8.5f);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        const int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        uint8_t* dst = dst_c + (size_t) dst_p * dst_rb + (size_t) warp * 18;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        if (lane < 16) dst[2 + lane] = (uint8_t) ((q & 0xF) | ((q_hi & 0xF) << 4));
+    } else {
+        float amx = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amx = fmaxf(amx, __shfl_xor_sync(0xffffffffu, amx, o));
+        const __half d_h = __float2half(amx / 127.0f);
+        const float d_eff = __half2float(d_h);
+        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+        int q = (int) rintf(x * inv_d);
+        q = q < -128 ? -128 : (q > 127 ? 127 : q);
+        uint8_t* dst = dst_c + (size_t) dst_p * dst_rb + (size_t) warp * 34;
+        if (lane == 0) {
+            const uint16_t raw = __half_as_ushort(d_h);
+            dst[0] = (uint8_t) (raw & 0xFFu);
+            dst[1] = (uint8_t) (raw >> 8);
+        }
+        dst[2 + lane] = (uint8_t) ((int8_t) q);
+    }
+
+    if (warp < HKV) {
+        const int g = warp;
+        if (lane == 0) dst_ir[(size_t) g * dst_cap + dst_p] = src_ir[(size_t) g * src_ctx + src_p];
+        float kr0, kr1;
+        if (!src_kr_q8) {
+            const __half* sp = reinterpret_cast<const __half*>(src_kr) + ((size_t) g * src_ctx + src_p) * n_rot;
+            kr0 = __half2float(sp[lane]);
+            kr1 = __half2float(sp[lane + 32]);
+        } else {
+            const uint8_t* sp = src_kr + ((size_t) g * src_ctx + src_p) * kMlaKRopeQ8RowBytes;
+            const float d0 = __half2float(__ushort_as_half((uint16_t) sp[0] | ((uint16_t) sp[1] << 8)));
+            const float d1 = __half2float(__ushort_as_half((uint16_t) sp[34] | ((uint16_t) sp[35] << 8)));
+            kr0 = (float) ((int8_t) sp[2 + lane]) * d0;
+            kr1 = (float) ((int8_t) sp[36 + lane]) * d1;
+        }
+        if (!dst_kr_q8) {
+            __half* dp = reinterpret_cast<__half*>(dst_kr) + ((size_t) g * dst_cap + dst_p) * n_rot;
+            dp[lane] = __float2half(kr0);
+            dp[lane + 32] = __float2half(kr1);
+        } else {
+            uint8_t* dp = dst_kr + ((size_t) g * dst_cap + dst_p) * kMlaKRopeQ8RowBytes;
+            float am0 = fabsf(kr0), am1 = fabsf(kr1);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, o));
+                am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, o));
+            }
+            const float d0 = am0 / 127.0f, d1 = am1 / 127.0f;
+            const float id0 = (d0 > 0.0f) ? (1.0f / d0) : 0.0f;
+            const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+            const int q0 = max(-127, min(127, __float2int_rn(kr0 * id0)));
+            const int q1 = max(-127, min(127, __float2int_rn(kr1 * id1)));
+            if (lane == 0) {
+                const uint16_t r0 = __half_as_ushort(__float2half(d0));
+                const uint16_t r1 = __half_as_ushort(__float2half(d1));
+                dp[0] = (uint8_t) (r0 & 0xFFu); dp[1] = (uint8_t) (r0 >> 8);
+                dp[34] = (uint8_t) (r1 & 0xFFu); dp[35] = (uint8_t) (r1 >> 8);
+            }
+            dp[2 + lane] = (uint8_t) ((int8_t) q0);
+            dp[36 + lane] = (uint8_t) ((int8_t) q1);
         }
     }
 }
@@ -2011,6 +2191,7 @@ __global__ void __launch_bounds__(256) k_mla_kv_compact_tree(
 
 // Split-K Sparse Absorbed MLA Attention (mla_rank threads = mla_rank/32 warps, 1 warp per Q4_0/Q8_0 block)
 // Zero register spill (1 acc reg/thread), zero 4-byte misalignment, FP32 inv_rms.
+template <bool TWO_PHASE = false>
 __global__ void k_qsa_mla_sparse_attn_part(
     const float* __restrict__ q_rope,         // [T, H, 64]
     const float* __restrict__ q_lat,          // [HKV, G*T, mla_rank]
@@ -2023,7 +2204,8 @@ __global__ void k_qsa_mla_sparse_attn_part(
     float* __restrict__ pm,                   // [H*T*splits]
     float* __restrict__ pl,                   // [H*T*splits]
     const int32_t* __restrict__ d_pos,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank,
+    TwoPhaseKvDesc tp = {}, bool base_use_q8 = false, bool base_krope_q8 = true) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -2044,9 +2226,16 @@ __global__ void k_qsa_mla_sparse_attn_part(
     const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * mla_rank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
-    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
-    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
-    const float* IR_h  = k_inv_rms + (size_t) kvh * ctx;
+    const int split_pos = TWO_PHASE ? *tp.d_split_pos : 0;
+    const int gen_cap = TWO_PHASE ? tp.gen_cap : ctx;
+    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * gen_cap * 64;
+    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * gen_cap * kMlaKRopeQ8RowBytes;
+    const float* IR_h  = k_inv_rms + (size_t) kvh * gen_cap;
+    const __half* B_KR_h_f16 = TWO_PHASE ? (reinterpret_cast<const __half*>(tp.base_k_rope) + (size_t) kvh * ctx * 64) : nullptr;
+    const uint8_t* B_KR_h_q8 = TWO_PHASE ? (tp.base_k_rope + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes) : nullptr;
+    const float* B_IR_h = TWO_PHASE ? (tp.base_k_inv_rms + (size_t) kvh * ctx) : nullptr;
+    const int base_row_bytes = (mla_rank / 32) * (base_use_q8 ? 34 : 18);
+    const int gen_row_bytes  = use_q8 ? q8_row_bytes : q4_row_bytes;
     const int32_t* blks = top_blocks + (size_t) t * top_k;
     const int n_sel = n_sel_arr[t];
 
@@ -2059,16 +2248,22 @@ __global__ void k_qsa_mla_sparse_attn_part(
     float acc = 0.0f;
 
     auto attend_token = [&](int p) {
+        const bool from_base = (TWO_PHASE && p < split_pos);
+        const int lp = (TWO_PHASE && !from_base) ? (p - split_pos) : p;
+        const bool row_q8 = from_base ? base_use_q8 : use_q8;
+        const bool row_kr_q8 = from_base ? base_krope_q8 : krope_q8;
+        const uint8_t* c_ptr = from_base ? tp.base_c_kv : c_kv_cache;
+        const int c_rb = from_base ? base_row_bytes : gen_row_bytes;
         float c_val;
-        if (!use_q8) {
-            const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
+        if (!row_q8) {
+            const uint8_t* blk = c_ptr + (size_t) lp * c_rb + (size_t) warp * 18;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             const uint8_t qb = blk[2 + (lane & 15)];
             const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
             c_val = (float) (q - 8) * d;
         } else {
-            const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
+            const uint8_t* blk = c_ptr + (size_t) lp * c_rb + (size_t) warp * 34;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             c_val = (float) ((int8_t) blk[2 + lane]) * d;
@@ -2076,17 +2271,20 @@ __global__ void k_qsa_mla_sparse_attn_part(
         float term = ql_i * c_val;
         if (i < 64) {
             float kr_val;
-            if (krope_q8) {
-                const uint8_t* krb = KR_h_q8 + (size_t) p * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+            if (row_kr_q8) {
+                const uint8_t* kr_h = from_base ? B_KR_h_q8 : KR_h_q8;
+                const uint8_t* krb = kr_h + (size_t) lp * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
                 const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
                 kr_val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
             } else {
-                kr_val = __half2float(KR_h_f16[(size_t) p * 64 + i]);
+                const __half* kr_h = from_base ? B_KR_h_f16 : KR_h_f16;
+                kr_val = __half2float(kr_h[(size_t) lp * 64 + i]);
             }
             term = fmaf(qr_i, kr_val, term);
         }
         const float dot = block_sum(term, sh);
-        const float score = dot * IR_h[p] * scale;
+        const float ir_val = from_base ? B_IR_h[lp] : IR_h[lp];
+        const float score = dot * ir_val * scale;
         const float m_new = fmaxf(m_max, score);
         const float alpha = __expf(m_max - m_new);
         const float w = __expf(score - m_new);
@@ -2116,6 +2314,7 @@ __global__ void k_qsa_mla_sparse_attn_part(
     }
 }
 
+template <bool TWO_PHASE = false>
 __global__ void k_qsa_mla_sparse_attn_part_tree(
     const float* __restrict__ q_rope,
     const float* __restrict__ q_lat,
@@ -2129,7 +2328,8 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
     float* __restrict__ pl,
     const int32_t* __restrict__ d_pos,
     const TreeDesc* __restrict__ td,
-    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank) {
+    int H, int HKV, int T, int ctx, int top_k, float scale, bool use_q8, bool krope_q8, int mla_rank,
+    TwoPhaseKvDesc tp = {}, bool base_use_q8 = false, bool base_krope_q8 = true) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     const int sp = blockIdx.x;
@@ -2150,9 +2350,16 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
     const float ql_i = q_lat[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * mla_rank + i];
     const float qr_i = (i < 64) ? q_rope[((size_t) t * H + h) * 64 + i] : 0.0f;
 
-    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * ctx * 64;
-    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes;
-    const float* IR_h = k_inv_rms + (size_t) kvh * ctx;
+    const int split_pos = TWO_PHASE ? *tp.d_split_pos : 0;
+    const int gen_cap = TWO_PHASE ? tp.gen_cap : ctx;
+    const __half* KR_h_f16 = reinterpret_cast<const __half*>(k_rope_cache) + (size_t) kvh * gen_cap * 64;
+    const uint8_t* KR_h_q8 = k_rope_cache + (size_t) kvh * gen_cap * kMlaKRopeQ8RowBytes;
+    const float* IR_h = k_inv_rms + (size_t) kvh * gen_cap;
+    const __half* B_KR_h_f16 = TWO_PHASE ? (reinterpret_cast<const __half*>(tp.base_k_rope) + (size_t) kvh * ctx * 64) : nullptr;
+    const uint8_t* B_KR_h_q8 = TWO_PHASE ? (tp.base_k_rope + (size_t) kvh * ctx * kMlaKRopeQ8RowBytes) : nullptr;
+    const float* B_IR_h = TWO_PHASE ? (tp.base_k_inv_rms + (size_t) kvh * ctx) : nullptr;
+    const int base_row_bytes = (mla_rank / 32) * (base_use_q8 ? 34 : 18);
+    const int gen_row_bytes  = use_q8 ? q8_row_bytes : q4_row_bytes;
     const int32_t* blks = top_blocks + (size_t) t * top_k;
     const int n_sel = n_sel_arr[t];
 
@@ -2173,16 +2380,22 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
             p = pos0 + anc;
         }
         if (p < 0 || p >= ctx) return;
+        const bool from_base = (TWO_PHASE && p < split_pos);
+        const int lp = (TWO_PHASE && !from_base) ? (p - split_pos) : p;
+        const bool row_q8 = from_base ? base_use_q8 : use_q8;
+        const bool row_kr_q8 = from_base ? base_krope_q8 : krope_q8;
+        const uint8_t* c_ptr = from_base ? tp.base_c_kv : c_kv_cache;
+        const int c_rb = from_base ? base_row_bytes : gen_row_bytes;
         float c_val;
-        if (!use_q8) {
-            const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
+        if (!row_q8) {
+            const uint8_t* blk = c_ptr + (size_t) lp * c_rb + (size_t) warp * 18;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             const uint8_t qb = blk[2 + (lane & 15)];
             const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
             c_val = (float) (q - 8) * d;
         } else {
-            const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
+            const uint8_t* blk = c_ptr + (size_t) lp * c_rb + (size_t) warp * 34;
             const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(raw));
             c_val = (float) ((int8_t) blk[2 + lane]) * d;
@@ -2190,17 +2403,20 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
         float term = ql_i * c_val;
         if (i < 64) {
             float kr_val;
-            if (krope_q8) {
-                const uint8_t* krb = KR_h_q8 + (size_t) p * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+            if (row_kr_q8) {
+                const uint8_t* kr_h = from_base ? B_KR_h_q8 : KR_h_q8;
+                const uint8_t* krb = kr_h + (size_t) lp * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
                 const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
                 kr_val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
             } else {
-                kr_val = __half2float(KR_h_f16[(size_t) p * 64 + i]);
+                const __half* kr_h = from_base ? B_KR_h_f16 : KR_h_f16;
+                kr_val = __half2float(kr_h[(size_t) lp * 64 + i]);
             }
             term = fmaf(qr_i, kr_val, term);
         }
         const float dot = block_sum(term, sh);
-        const float score = dot * IR_h[p] * scale;
+        const float ir_val = from_base ? B_IR_h[lp] : IR_h[lp];
+        const float score = dot * ir_val * scale;
         const float m_new = fmaxf(m_max, score);
         const float alpha = __expf(m_max - m_new);
         const float w = __expf(score - m_new);
@@ -2230,50 +2446,138 @@ __global__ void k_qsa_mla_sparse_attn_part_tree(
     }
 }
 
-// Volta HMMA.884 Shared-KV Sparse Flash-MLA Prefill Kernel (1 CTA per query token t, sharing KV across all 24 heads!)
-// Assumes H == 24, HKV == 4 (G = 6), n_rot == 64, and mla_rank R in {256, 384, 512}.
+// Shared row dequant / zero helpers for Volta WMMA MLA kernels (1P and 2P share the exact same WMMA compute core).
+template <int R>
+__device__ __forceinline__ void d_mla_zero_row(int r, int lane, __half* dst_c, __half* sh_kr, float* sh_ir) {
+    constexpr int HKV = 4;
+    constexpr int NB = R / 32;
+#pragma unroll
+    for (int b = 0; b < NB; ++b) dst_c[b * 32 + lane] = __float2half(0.0f);
+    for (int kvh = 0; kvh < HKV; ++kvh) {
+        __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
+        dst_kr[lane] = __float2half(0.0f);
+        dst_kr[lane + 32] = __float2half(0.0f);
+    }
+    if (lane < HKV) sh_ir[lane * 32 + r] = 0.0f;
+}
+
 template <int R, bool KV_Q8, bool KROPE_Q8>
-__global__ void __launch_bounds__(256, 1)
-k_qsa_mla_sparse_flash_wmma(
+__device__ __forceinline__ void d_mla_dequant_row(
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    int lp, int lctx, int r, int lane,
+    __half* dst_c, __half* sh_kr, float* sh_ir) {
+    constexpr int HKV = 4;
+    constexpr int NB = R / 32;
+    constexpr int ROW_BYTES = KV_Q8 ? (NB * 34) : (NB * 18);
+    const uint8_t* c_row = c_kv_cache + (size_t) lp * ROW_BYTES;
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if constexpr (!KV_Q8) {
+            const uint8_t* blk = c_row + b * 18;
+            const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
+            const float d = __half2float(__ushort_as_half(raw));
+            const uint8_t qb = __ldg(blk + 2 + (lane & 15));
+            const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
+            dst_c[b * 32 + lane] = __float2half((float) (q - 8) * d);
+        } else {
+            const uint8_t* blk = c_row + b * 34;
+            const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
+            const float d = __half2float(__ushort_as_half(raw));
+            const int8_t q = (int8_t) __ldg(blk + 2 + lane);
+            dst_c[b * 32 + lane] = __float2half((float) q * d);
+        }
+    }
+    for (int kvh = 0; kvh < HKV; ++kvh) {
+        __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
+        if constexpr (KROPE_Q8) {
+            const uint8_t* krb0 = k_rope_cache + ((size_t) kvh * lctx + lp) * kMlaKRopeQ8RowBytes;
+            const uint16_t raw0 = __ldg(reinterpret_cast<const uint16_t*>(krb0));
+            const float d0 = __half2float(__ushort_as_half(raw0));
+            const int8_t q0 = (int8_t) __ldg(krb0 + 2 + lane);
+            dst_kr[lane] = __float2half((float) q0 * d0);
+            const uint8_t* krb1 = krb0 + 34;
+            const uint16_t raw1 = __ldg(reinterpret_cast<const uint16_t*>(krb1));
+            const float d1 = __half2float(__ushort_as_half(raw1));
+            const int8_t q1 = (int8_t) __ldg(krb1 + 2 + lane);
+            dst_kr[lane + 32] = __float2half((float) q1 * d1);
+        } else {
+            const __half* krp = reinterpret_cast<const __half*>(k_rope_cache) + ((size_t) kvh * lctx + lp) * 64;
+            dst_kr[lane] = __ldg(krp + lane);
+            dst_kr[lane + 32] = __ldg(krp + lane + 32);
+        }
+    }
+    if (lane < HKV) {
+        sh_ir[lane * 32 + r] = __ldg(k_inv_rms + (size_t) lane * lctx + lp);
+    }
+}
+
+template <int R, bool TWO_PHASE, bool BASE_KV_Q8, bool BASE_KROPE_Q8, bool GEN_KV_Q8, bool GEN_KROPE_Q8>
+__device__ __forceinline__ void d_mla_load_tile(
+    const uint8_t* __restrict__ c_kv_cache, const uint8_t* __restrict__ k_rope_cache, const float* __restrict__ k_inv_rms,
+    const TwoPhaseKvDesc& tp, int split_pos, int ctx, int warp_id, int lane,
+    const int32_t* sh_pos, __half* sh_c, __half* sh_kr, float* sh_ir) {
+    constexpr int C_STRIDE = R + 8;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = warp_id + i * 8;
+        const int p = sh_pos[r];
+        __half* dst_c = sh_c + r * C_STRIDE;
+        if (p < 0) {
+            d_mla_zero_row<R>(r, lane, dst_c, sh_kr, sh_ir);
+        } else {
+            if constexpr (!TWO_PHASE) {
+                d_mla_dequant_row<R, GEN_KV_Q8, GEN_KROPE_Q8>(c_kv_cache, k_rope_cache, k_inv_rms, p, ctx, r, lane, dst_c, sh_kr, sh_ir);
+            } else if (p < split_pos) {
+                d_mla_dequant_row<R, BASE_KV_Q8, BASE_KROPE_Q8>(tp.base_c_kv, tp.base_k_rope, tp.base_k_inv_rms, p, ctx, r, lane, dst_c, sh_kr, sh_ir);
+            } else {
+                d_mla_dequant_row<R, GEN_KV_Q8, GEN_KROPE_Q8>(c_kv_cache, k_rope_cache, k_inv_rms, p - split_pos, tp.gen_cap, r, lane, dst_c, sh_kr, sh_ir);
+            }
+        }
+    }
+}
+
+// Volta HMMA.884 Shared-KV Sparse Flash-MLA Prefill Core & Kernels (1P and 2P).
+template <int R, bool TWO_PHASE, bool BASE_KV_Q8, bool BASE_KROPE_Q8, bool GEN_KV_Q8, bool GEN_KROPE_Q8>
+__device__ __forceinline__ void d_mla_sparse_flash_wmma(
     const float* __restrict__ q_rope,         // [T, 24, 64]
     const float* __restrict__ q_lat,          // [4, 6*T, R]
-    const uint8_t* __restrict__ c_kv_cache,   // [ctx, (R/32) * (KV_Q8 ? 34 : 18)]
-    const uint8_t* __restrict__ k_rope_cache, // [4, ctx, KROPE_Q8 ? 68 : 128]
-    const float* __restrict__ k_inv_rms,      // [4, ctx]
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
     const int32_t* __restrict__ top_blocks,   // [T, top_k]
     const int32_t* __restrict__ n_sel_arr,    // [T]
     __half* __restrict__ out_lat_f16,         // [4, 6*T, R]
     const int32_t* __restrict__ d_pos,
-    int T, int ctx, int top_k, float scale) {
+    int T, int ctx, int top_k, float scale, TwoPhaseKvDesc tp) {
     using namespace nvcuda;
     constexpr int H = 24, HKV = 4, G = 6;
     constexpr int C_STRIDE = R + 8;
-    constexpr int NB = R / 32;
     constexpr int NV = R / 64;
-    constexpr int ROW_BYTES = KV_Q8 ? (NB * 34) : (NB * 18);
 
     extern __shared__ char smem_raw[];
-    __half* sh_q_lat = reinterpret_cast<__half*>(smem_raw);                     // 24 * C_STRIDE
-    __half* sh_c     = sh_q_lat + 24 * C_STRIDE;                                // 32 * C_STRIDE
-    __half* sh_qr    = sh_c + 32 * C_STRIDE;                                    // 34 * 72 (rows 24..33 zeroed)
-    __half* sh_kr    = sh_qr + 34 * 72;                                         // 4 * 32 * 72
-    float*  sh_s0    = reinterpret_cast<float*>(sh_kr + 4 * 32 * 72);           // 32 * 36
-    float*  sh_s1    = sh_s0 + 32 * 36;                                         // 32 * 36
-    __half* sh_p     = reinterpret_cast<__half*>(sh_s1 + 32 * 36);              // 24 * 40
-    float*  sh_ir    = reinterpret_cast<float*>(sh_p + 24 * 40);                // 4 * 32
-    float*  sh_m     = sh_ir + 4 * 32;                                          // 24
-    float*  sh_l     = sh_m + 24;                                               // 24
-    float*  sh_alpha = sh_l + 24;                                               // 24
-    int32_t* sh_pos  = reinterpret_cast<int32_t*>(sh_alpha + 24);               // 32
-    float*  sh_s_rope = reinterpret_cast<float*>(sh_kr);                        // 4 * 16 * 36 = 9,216 B <= 18,432 B
+    __half* sh_q_lat = reinterpret_cast<__half*>(smem_raw);
+    __half* sh_c     = sh_q_lat + 24 * C_STRIDE;
+    __half* sh_qr    = sh_c + 32 * C_STRIDE;
+    __half* sh_kr    = sh_qr + 34 * 72;
+    float*  sh_s0    = reinterpret_cast<float*>(sh_kr + 4 * 32 * 72);
+    float*  sh_s1    = sh_s0 + 32 * 36;
+    __half* sh_p     = reinterpret_cast<__half*>(sh_s1 + 32 * 36);
+    float*  sh_ir    = reinterpret_cast<float*>(sh_p + 24 * 40);
+    float*  sh_m     = sh_ir + 4 * 32;
+    float*  sh_l     = sh_m + 24;
+    float*  sh_alpha = sh_l + 24;
+    int32_t* sh_pos  = reinterpret_cast<int32_t*>(sh_alpha + 24);
+    float*  sh_s_rope = reinterpret_cast<float*>(sh_kr);
 
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int pos = (*d_pos) + t;
+    const int split_pos = TWO_PHASE ? (*tp.d_split_pos) : 0;
 
-    // 1. Prologue: load q_lat -> sh_q_lat [24][R], q_rope -> sh_qr [0..23][64], zero sh_qr[24..33][64]
     for (int h = warp_id; h < H; h += 8) {
         const int kvh = h / G;
         const int gh = h % G;
@@ -2336,7 +2640,6 @@ k_qsa_mla_sparse_flash_wmma(
     const int r1 = r0 + 2;
 
     for (int k0 = 0; k0 < n_kv; k0 += 32) {
-        // Step 1: resolve 32 KV positions in sh_pos
         if (tid < 32) {
             const int kv_i = k0 + tid;
             int32_t p = -1;
@@ -2349,67 +2652,10 @@ k_qsa_mla_sparse_flash_wmma(
         }
         __syncthreads();
 
-        // Step 2: dequantize 32 rows (c_kv, k_rope, k_inv_rms) cleanly into SMEM (safe 2-byte alignment)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int r = warp_id + i * 8;
-            const int p = sh_pos[r];
-            __half* dst_c = sh_c + r * C_STRIDE;
-            if (p < 0) {
-#pragma unroll
-                for (int b = 0; b < NB; ++b) dst_c[b * 32 + lane] = __float2half(0.0f);
-                for (int kvh = 0; kvh < HKV; ++kvh) {
-                    __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
-                    dst_kr[lane] = __float2half(0.0f);
-                    dst_kr[lane + 32] = __float2half(0.0f);
-                }
-                if (lane < HKV) sh_ir[lane * 32 + r] = 0.0f;
-            } else {
-                const uint8_t* c_row = c_kv_cache + (size_t) p * ROW_BYTES;
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    if constexpr (!KV_Q8) {
-                        const uint8_t* blk = c_row + b * 18;
-                        const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
-                        const float d = __half2float(__ushort_as_half(raw));
-                        const uint8_t qb = __ldg(blk + 2 + (lane & 15));
-                        const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
-                        dst_c[b * 32 + lane] = __float2half((float) (q - 8) * d);
-                    } else {
-                        const uint8_t* blk = c_row + b * 34;
-                        const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
-                        const float d = __half2float(__ushort_as_half(raw));
-                        const int8_t q = (int8_t) __ldg(blk + 2 + lane);
-                        dst_c[b * 32 + lane] = __float2half((float) q * d);
-                    }
-                }
-                for (int kvh = 0; kvh < HKV; ++kvh) {
-                    __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
-                    if constexpr (KROPE_Q8) {
-                        const uint8_t* krb0 = k_rope_cache + ((size_t) kvh * ctx + p) * kMlaKRopeQ8RowBytes;
-                        const uint16_t raw0 = __ldg(reinterpret_cast<const uint16_t*>(krb0));
-                        const float d0 = __half2float(__ushort_as_half(raw0));
-                        const int8_t q0 = (int8_t) __ldg(krb0 + 2 + lane);
-                        dst_kr[lane] = __float2half((float) q0 * d0);
-                        const uint8_t* krb1 = krb0 + 34;
-                        const uint16_t raw1 = __ldg(reinterpret_cast<const uint16_t*>(krb1));
-                        const float d1 = __half2float(__ushort_as_half(raw1));
-                        const int8_t q1 = (int8_t) __ldg(krb1 + 2 + lane);
-                        dst_kr[lane + 32] = __float2half((float) q1 * d1);
-                    } else {
-                        const __half* krp = reinterpret_cast<const __half*>(k_rope_cache) + ((size_t) kvh * ctx + p) * 64;
-                        dst_kr[lane] = __ldg(krp + lane);
-                        dst_kr[lane + 32] = __ldg(krp + lane + 32);
-                    }
-                }
-                if (lane < HKV) {
-                    sh_ir[lane * 32 + r] = __ldg(k_inv_rms + (size_t) lane * ctx + p);
-                }
-            }
-        }
+        d_mla_load_tile<R, TWO_PHASE, BASE_KV_Q8, BASE_KROPE_Q8, GEN_KV_Q8, GEN_KROPE_Q8>(
+            c_kv_cache, k_rope_cache, k_inv_rms, tp, split_pos, ctx, warp_id, lane, sh_pos, sh_c, sh_kr, sh_ir);
         __syncthreads();
 
-        // Step 3: Q_rope @ K_rope^T WMMA (reuses sh_kr as sh_s_rope after sync!)
         {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> r_frag;
             wmma::fill_fragment(r_frag, 0.0f);
@@ -2425,7 +2671,6 @@ k_qsa_mla_sparse_flash_wmma(
             wmma::store_matrix_sync(sh_s_rope + (rkvh * 16) * 36 + rsn * 16, r_frag, 36, wmma::mem_row_major);
         }
 
-        // Step 4: Q_lat @ C^T WMMA (split-K halves over R across warps 0..3 / 4..7)
         {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
             wmma::fill_fragment(s_frag, 0.0f);
@@ -2443,7 +2688,6 @@ k_qsa_mla_sparse_flash_wmma(
         }
         __syncthreads();
 
-        // Step 5: Online Softmax across 24 heads x 32 KV columns (192 threads = 8 threads/head x 4 cols)
         if (tid < 192) {
             const int h = tid >> 3;
             const int sub = tid & 7;
@@ -2494,7 +2738,6 @@ k_qsa_mla_sparse_flash_wmma(
         }
         __syncthreads();
 
-        // Step 6: P @ C WMMA
         {
             const float a0 = sh_alpha[r0];
             const float a1 = sh_alpha[r1];
@@ -2518,7 +2761,6 @@ k_qsa_mla_sparse_flash_wmma(
         __syncthreads();
     }
 
-    // Epilogue: normalize and write [4, 6*T, R] FP16
     const float inv0 = (sh_l[r0] > 0.0f) ? (1.0f / sh_l[r0]) : 0.0f;
     const float inv1 = (sh_l[r1] > 0.0f) ? (1.0f / sh_l[r1]) : 0.0f;
     float* sh_out = reinterpret_cast<float*>(smem_raw);
@@ -2542,6 +2784,42 @@ k_qsa_mla_sparse_flash_wmma(
     }
 }
 
+template <int R, bool KV_Q8, bool KROPE_Q8>
+__global__ void __launch_bounds__(256, 1)
+k_qsa_mla_sparse_flash_wmma(
+    const float* __restrict__ q_rope,
+    const float* __restrict__ q_lat,
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    __half* __restrict__ out_lat_f16,
+    const int32_t* __restrict__ d_pos,
+    int T, int ctx, int top_k, float scale) {
+    d_mla_sparse_flash_wmma<R, false, KV_Q8, KROPE_Q8, KV_Q8, KROPE_Q8>(
+        q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr, out_lat_f16,
+        d_pos, T, ctx, top_k, scale, TwoPhaseKvDesc{});
+}
+
+template <int R, bool BASE_KV_Q8, bool BASE_KROPE_Q8, bool GEN_KV_Q8, bool GEN_KROPE_Q8>
+__global__ void __launch_bounds__(256, 1)
+k_qsa_mla_sparse_flash_wmma_2p(
+    const float* __restrict__ q_rope,
+    const float* __restrict__ q_lat,
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    __half* __restrict__ out_lat_f16,
+    const int32_t* __restrict__ d_pos,
+    int T, int ctx, int top_k, float scale, TwoPhaseKvDesc tp) {
+    d_mla_sparse_flash_wmma<R, true, BASE_KV_Q8, BASE_KROPE_Q8, GEN_KV_Q8, GEN_KROPE_Q8>(
+        q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr, out_lat_f16,
+        d_pos, T, ctx, top_k, scale, tp);
+}
+
 template <int R>
 constexpr size_t mla_flash_wmma_smem_bytes() {
     constexpr int C_STRIDE = R + 8;
@@ -2554,31 +2832,26 @@ constexpr size_t mla_flash_wmma_smem_bytes() {
          + (size_t) 32 * sizeof(int32_t);
 }
 
-// Split-K Shared-KV Volta HMMA.884 Flash-MLA Decode/Verify/DFly2 Kernel.
-// Uses kMlaDecSplits CTAs per query token t so T=1..8 saturates V100 while reading c_kv 1x/24 heads & k_rope 1x/6 heads.
-// Emits UNNORMALIZED sums to pacc + max/sumexp to pm/pl for bit-exact k_qsa_mla_splitk_merge_lse reduction.
-template <int R, bool KV_Q8, bool KROPE_Q8, bool IS_DFLY2_CTX, bool IS_TREE = false>
-__global__ void __launch_bounds__(256, 1)
-k_qsa_mla_decode_splitk_wmma(
-    const float* __restrict__ q_rope,         // [T, 24, 64]
-    const float* __restrict__ q_lat,          // [4, 6*T, R]
-    const uint8_t* __restrict__ c_kv_cache,   // [ctx, (R/32) * (KV_Q8 ? 34 : 18)]
-    const uint8_t* __restrict__ k_rope_cache, // [4, ctx, KROPE_Q8 ? 68 : 128]
-    const float* __restrict__ k_inv_rms,      // [4, ctx]
-    const int32_t* __restrict__ top_blocks,   // [T, top_k] if !IS_DFLY2_CTX else [top_k]
-    const int32_t* __restrict__ n_sel_arr,    // [T] if !IS_DFLY2_CTX else [1]
-    float* __restrict__ pacc,                 // [T * 24 * kMlaDecSplits, R]
-    float* __restrict__ pm,                   // [T * 24 * kMlaDecSplits]
-    float* __restrict__ pl,                   // [T * 24 * kMlaDecSplits]
-    const int32_t* __restrict__ d_pos,        // target: d_pos; DFly2: d_anchor
+template <int R, bool TWO_PHASE, bool BASE_KV_Q8, bool BASE_KROPE_Q8, bool GEN_KV_Q8, bool GEN_KROPE_Q8,
+          bool IS_DFLY2_CTX, bool IS_TREE>
+__device__ __forceinline__ void d_mla_decode_splitk_wmma(
+    const float* __restrict__ q_rope,
+    const float* __restrict__ q_lat,
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    float* __restrict__ pacc,
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    const int32_t* __restrict__ d_pos,
     int T, int ctx, int top_k, float scale,
-    const TreeDesc* __restrict__ td = nullptr) {
+    const TreeDesc* __restrict__ td, TwoPhaseKvDesc tp) {
     using namespace nvcuda;
     constexpr int H = 24, HKV = 4, G = 6;
     constexpr int C_STRIDE = R + 8;
-    constexpr int NB = R / 32;
     constexpr int NV = R / 64;
-    constexpr int ROW_BYTES = KV_Q8 ? (NB * 34) : (NB * 18);
 
     const int sp = blockIdx.x;
     const int t = blockIdx.y;
@@ -2619,24 +2892,24 @@ k_qsa_mla_decode_splitk_wmma(
     }
 
     extern __shared__ char smem_raw[];
-    __half* sh_q_lat = reinterpret_cast<__half*>(smem_raw);                     // 24 * C_STRIDE
-    __half* sh_c     = sh_q_lat + 24 * C_STRIDE;                                // 32 * C_STRIDE
-    __half* sh_qr    = sh_c + 32 * C_STRIDE;                                    // 34 * 72
-    __half* sh_kr    = sh_qr + 34 * 72;                                         // 4 * 32 * 72
-    float*  sh_s0    = reinterpret_cast<float*>(sh_kr + 4 * 32 * 72);           // 32 * 36
-    float*  sh_s1    = sh_s0 + 32 * 36;                                         // 32 * 36
-    __half* sh_p     = reinterpret_cast<__half*>(sh_s1 + 32 * 36);              // 24 * 40
-    float*  sh_ir    = reinterpret_cast<float*>(sh_p + 24 * 40);                // 4 * 32
-    float*  sh_m     = sh_ir + 4 * 32;                                          // 24
-    float*  sh_l     = sh_m + 24;                                               // 24
-    float*  sh_alpha = sh_l + 24;                                               // 24
-    int32_t* sh_pos  = reinterpret_cast<int32_t*>(sh_alpha + 24);               // 32
+    __half* sh_q_lat = reinterpret_cast<__half*>(smem_raw);
+    __half* sh_c     = sh_q_lat + 24 * C_STRIDE;
+    __half* sh_qr    = sh_c + 32 * C_STRIDE;
+    __half* sh_kr    = sh_qr + 34 * 72;
+    float*  sh_s0    = reinterpret_cast<float*>(sh_kr + 4 * 32 * 72);
+    float*  sh_s1    = sh_s0 + 32 * 36;
+    __half* sh_p     = reinterpret_cast<__half*>(sh_s1 + 32 * 36);
+    float*  sh_ir    = reinterpret_cast<float*>(sh_p + 24 * 40);
+    float*  sh_m     = sh_ir + 4 * 32;
+    float*  sh_l     = sh_m + 24;
+    float*  sh_alpha = sh_l + 24;
+    int32_t* sh_pos  = reinterpret_cast<int32_t*>(sh_alpha + 24);
     float*  sh_s_rope = reinterpret_cast<float*>(sh_kr);
 
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
+    const int split_pos = TWO_PHASE ? (*tp.d_split_pos) : 0;
 
-    // 1. Prologue: load q_lat -> sh_q_lat [24][R], q_rope -> sh_qr [0..23][64], zero sh_qr[24..33][64]
     for (int h = warp_id; h < H; h += 8) {
         const int kvh = h / G;
         const int gh = h % G;
@@ -2714,63 +2987,8 @@ k_qsa_mla_decode_splitk_wmma(
         }
         __syncthreads();
 
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int r = warp_id + i * 8;
-            const int p = sh_pos[r];
-            __half* dst_c = sh_c + r * C_STRIDE;
-            if (p < 0) {
-#pragma unroll
-                for (int b = 0; b < NB; ++b) dst_c[b * 32 + lane] = __float2half(0.0f);
-                for (int kvh = 0; kvh < HKV; ++kvh) {
-                    __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
-                    dst_kr[lane] = __float2half(0.0f);
-                    dst_kr[lane + 32] = __float2half(0.0f);
-                }
-                if (lane < HKV) sh_ir[lane * 32 + r] = 0.0f;
-            } else {
-                const uint8_t* c_row = c_kv_cache + (size_t) p * ROW_BYTES;
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    if constexpr (!KV_Q8) {
-                        const uint8_t* blk = c_row + b * 18;
-                        const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
-                        const float d = __half2float(__ushort_as_half(raw));
-                        const uint8_t qb = __ldg(blk + 2 + (lane & 15));
-                        const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
-                        dst_c[b * 32 + lane] = __float2half((float) (q - 8) * d);
-                    } else {
-                        const uint8_t* blk = c_row + b * 34;
-                        const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(blk));
-                        const float d = __half2float(__ushort_as_half(raw));
-                        const int8_t q = (int8_t) __ldg(blk + 2 + lane);
-                        dst_c[b * 32 + lane] = __float2half((float) q * d);
-                    }
-                }
-                for (int kvh = 0; kvh < HKV; ++kvh) {
-                    __half* dst_kr = sh_kr + (kvh * 32 + r) * 72;
-                    if constexpr (KROPE_Q8) {
-                        const uint8_t* krb0 = k_rope_cache + ((size_t) kvh * ctx + p) * kMlaKRopeQ8RowBytes;
-                        const uint16_t raw0 = __ldg(reinterpret_cast<const uint16_t*>(krb0));
-                        const float d0 = __half2float(__ushort_as_half(raw0));
-                        const int8_t q0 = (int8_t) __ldg(krb0 + 2 + lane);
-                        dst_kr[lane] = __float2half((float) q0 * d0);
-                        const uint8_t* krb1 = krb0 + 34;
-                        const uint16_t raw1 = __ldg(reinterpret_cast<const uint16_t*>(krb1));
-                        const float d1 = __half2float(__ushort_as_half(raw1));
-                        const int8_t q1 = (int8_t) __ldg(krb1 + 2 + lane);
-                        dst_kr[lane + 32] = __float2half((float) q1 * d1);
-                    } else {
-                        const __half* krp = reinterpret_cast<const __half*>(k_rope_cache) + ((size_t) kvh * ctx + p) * 64;
-                        dst_kr[lane] = __ldg(krp + lane);
-                        dst_kr[lane + 32] = __ldg(krp + lane + 32);
-                    }
-                }
-                if (lane < HKV) {
-                    sh_ir[lane * 32 + r] = __ldg(k_inv_rms + (size_t) lane * ctx + p);
-                }
-            }
-        }
+        d_mla_load_tile<R, TWO_PHASE, BASE_KV_Q8, BASE_KROPE_Q8, GEN_KV_Q8, GEN_KROPE_Q8>(
+            c_kv_cache, k_rope_cache, k_inv_rms, tp, split_pos, ctx, warp_id, lane, sh_pos, sh_c, sh_kr, sh_ir);
         __syncthreads();
 
         {
@@ -2878,7 +3096,6 @@ k_qsa_mla_decode_splitk_wmma(
         __syncthreads();
     }
 
-    // Epilogue: store sh_m / sh_l FIRST before aliasing smem_raw with sh_out, then store unnormalized pacc [T, 24, splits, R]
     if (tid < H) {
         const size_t pidx = ((size_t) t * H + tid) * kMlaDecSplits + sp;
         pm[pidx] = sh_m[tid];
@@ -2902,6 +3119,48 @@ k_qsa_mla_decode_splitk_wmma(
             dst4[d] = src4[d];
         }
     }
+}
+
+template <int R, bool KV_Q8, bool KROPE_Q8, bool IS_DFLY2_CTX, bool IS_TREE = false>
+__global__ void __launch_bounds__(256, 1)
+k_qsa_mla_decode_splitk_wmma(
+    const float* __restrict__ q_rope,
+    const float* __restrict__ q_lat,
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    float* __restrict__ pacc,
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    const int32_t* __restrict__ d_pos,
+    int T, int ctx, int top_k, float scale,
+    const TreeDesc* __restrict__ td = nullptr) {
+    d_mla_decode_splitk_wmma<R, false, KV_Q8, KROPE_Q8, KV_Q8, KROPE_Q8, IS_DFLY2_CTX, IS_TREE>(
+        q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
+        pacc, pm, pl, d_pos, T, ctx, top_k, scale, td, TwoPhaseKvDesc{});
+}
+
+template <int R, bool BASE_KV_Q8, bool BASE_KROPE_Q8, bool GEN_KV_Q8, bool GEN_KROPE_Q8, bool IS_TREE = false>
+__global__ void __launch_bounds__(256, 1)
+k_qsa_mla_decode_splitk_wmma_2p(
+    const float* __restrict__ q_rope,
+    const float* __restrict__ q_lat,
+    const uint8_t* __restrict__ c_kv_cache,
+    const uint8_t* __restrict__ k_rope_cache,
+    const float* __restrict__ k_inv_rms,
+    const int32_t* __restrict__ top_blocks,
+    const int32_t* __restrict__ n_sel_arr,
+    float* __restrict__ pacc,
+    float* __restrict__ pm,
+    float* __restrict__ pl,
+    const int32_t* __restrict__ d_pos,
+    int T, int ctx, int top_k, float scale,
+    const TreeDesc* __restrict__ td, TwoPhaseKvDesc tp) {
+    d_mla_decode_splitk_wmma<R, true, BASE_KV_Q8, BASE_KROPE_Q8, GEN_KV_Q8, GEN_KROPE_Q8, false, IS_TREE>(
+        q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
+        pacc, pm, pl, d_pos, T, ctx, top_k, scale, td, tp);
 }
 
 // 1-warp warp-shuffle Split-K reduction (kMlaDecSplits == 32) -> out_lat_f16 [HKV, G*T, R] + optional lse_ctx [T*H]
@@ -2978,6 +3237,28 @@ inline void dispatch_mla_wmma_combo(int rank, bool kv_q8, bool krope_q8, Fn&& fn
     else if (rank == 512) d2(std::integral_constant<int, 512>{}, kv_q8, krope_q8);
 }
 
+inline bool mla_2p_wmma_supported(bool bq8, bool brq8, bool gq8, bool grq8) {
+    return (!bq8 && brq8 && !gq8 && grq8) ||  // Mode 0: Q4/Q8 + Q4/Q8
+           (bq8 && !brq8 && gq8 && !grq8) ||  // Mode 1: Q8/FP16 + Q8/FP16
+           (!bq8 && brq8 && gq8 && !grq8);    // Mode 2: Base Q4/Q8 + Gen Q8/FP16
+}
+
+template <typename Fn>
+inline void dispatch_mla_2p_wmma_combo(int rank, bool bq8, bool brq8, bool gq8, bool grq8, Fn&& fn) {
+    auto dmode = [&](auto tag_r) {
+        if (!bq8 && brq8 && !gq8 && grq8) {
+            fn(tag_r, std::false_type{}, std::true_type{}, std::false_type{}, std::true_type{});
+        } else if (bq8 && !brq8 && gq8 && !grq8) {
+            fn(tag_r, std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+        } else {
+            fn(tag_r, std::false_type{}, std::true_type{}, std::true_type{}, std::false_type{});
+        }
+    };
+    if (rank == 256)      dmode(std::integral_constant<int, 256>{});
+    else if (rank == 384) dmode(std::integral_constant<int, 384>{});
+    else if (rank == 512) dmode(std::integral_constant<int, 512>{});
+}
+
 // Preconfigure dynamic SMEM limits once per device BEFORE any CUDA Graph capture begins!
 inline void preconfigure_mla_wmma_kernels() {
     static int configured_dev = -1;
@@ -3002,6 +3283,28 @@ inline void preconfigure_mla_wmma_kernels() {
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
                 });
             }
+        }
+        const struct { bool bq8, brq8, gq8, grq8; } kModes[3] = {
+            {false, true, false, true},
+            {true, false, true, false},
+            {false, true, true, false},
+        };
+        for (const auto& md : kModes) {
+            dispatch_mla_2p_wmma_combo(r, md.bq8, md.brq8, md.gq8, md.grq8,
+                [&](auto tag_r, auto t_bq8, auto t_brq8, auto t_gq8, auto t_grq8) {
+                    constexpr int RR = decltype(tag_r)::value;
+                    constexpr bool BQ8 = decltype(t_bq8)::value;
+                    constexpr bool BRQ8 = decltype(t_brq8)::value;
+                    constexpr bool GQ8 = decltype(t_gq8)::value;
+                    constexpr bool GRQ8 = decltype(t_grq8)::value;
+                    constexpr int smem = (int) mla_flash_wmma_smem_bytes<RR>();
+                    cudaFuncSetAttribute(k_qsa_mla_sparse_flash_wmma_2p<RR, BQ8, BRQ8, GQ8, GRQ8>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                    cudaFuncSetAttribute(k_qsa_mla_decode_splitk_wmma_2p<RR, BQ8, BRQ8, GQ8, GRQ8, false>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                    cudaFuncSetAttribute(k_qsa_mla_decode_splitk_wmma_2p<RR, BQ8, BRQ8, GQ8, GRQ8, true>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                });
         }
     }
     configured_dev = dev;
@@ -3055,6 +3358,45 @@ inline void launch_qsa_mla_decode_splitk_wmma_tree(
                 q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
                 pacc, pm, pl, d_pos, T, ctx, top_k, scale, td);
     });
+}
+
+inline void launch_qsa_mla_sparse_flash_wmma_2p(
+    const float* q_rope, const float* q_lat, const uint8_t* c_kv_cache, const uint8_t* k_rope_cache,
+    const float* k_inv_rms, const int32_t* top_blocks, const int32_t* n_sel_arr, __half* out_lat_f16,
+    const int32_t* d_pos, int T, int ctx, int top_k, float scale,
+    bool bq8, bool brq8, bool gq8, bool grq8, int rank, TwoPhaseKvDesc tp, cudaStream_t st) {
+    dispatch_mla_2p_wmma_combo(rank, bq8, brq8, gq8, grq8,
+        [&](auto tag_r, auto t_bq8, auto t_brq8, auto t_gq8, auto t_grq8) {
+            constexpr int RR = decltype(tag_r)::value;
+            constexpr bool BQ8 = decltype(t_bq8)::value;
+            constexpr bool BRQ8 = decltype(t_brq8)::value;
+            constexpr bool GQ8 = decltype(t_gq8)::value;
+            constexpr bool GRQ8 = decltype(t_grq8)::value;
+            k_qsa_mla_sparse_flash_wmma_2p<RR, BQ8, BRQ8, GQ8, GRQ8><<<T, 256, mla_flash_wmma_smem_bytes<RR>(), st>>>(
+                q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr, out_lat_f16,
+                d_pos, T, ctx, top_k, scale, tp);
+        });
+}
+
+template <bool IS_TREE>
+inline void launch_qsa_mla_decode_splitk_wmma_2p(
+    const float* q_rope, const float* q_lat, const uint8_t* c_kv_cache, const uint8_t* k_rope_cache,
+    const float* k_inv_rms, const int32_t* top_blocks, const int32_t* n_sel_arr,
+    float* pacc, float* pm, float* pl,
+    const int32_t* d_pos, const TreeDesc* td, int T, int ctx, int top_k, float scale,
+    bool bq8, bool brq8, bool gq8, bool grq8, int rank, TwoPhaseKvDesc tp, cudaStream_t st) {
+    dispatch_mla_2p_wmma_combo(rank, bq8, brq8, gq8, grq8,
+        [&](auto tag_r, auto t_bq8, auto t_brq8, auto t_gq8, auto t_grq8) {
+            constexpr int RR = decltype(tag_r)::value;
+            constexpr bool BQ8 = decltype(t_bq8)::value;
+            constexpr bool BRQ8 = decltype(t_brq8)::value;
+            constexpr bool GQ8 = decltype(t_gq8)::value;
+            constexpr bool GRQ8 = decltype(t_grq8)::value;
+            k_qsa_mla_decode_splitk_wmma_2p<RR, BQ8, BRQ8, GQ8, GRQ8, IS_TREE>
+                <<<dim3(kMlaDecSplits, T), 256, mla_flash_wmma_smem_bytes<RR>(), st>>>(
+                    q_rope, q_lat, c_kv_cache, k_rope_cache, k_inv_rms, top_blocks, n_sel_arr,
+                    pacc, pm, pl, d_pos, T, ctx, top_k, scale, td, tp);
+        });
 }
 
 // Merge Split-K MLA latent outputs into F16 [HKV, G*T, mla_rank] (grouped by KV head for cuBLAS W_uv)
@@ -3352,25 +3694,32 @@ __global__ void k_dfly2_mla_corr_add_pre(
 }
 
 // Milestone 14-6: Volta Tensor-Core Dense MLA Prefill helpers (L_cur <= kMaxDenseL)
+template <bool TWO_PHASE = false>
 __global__ void k_mla_tc_dequant_c(const uint8_t* __restrict__ c_kv_cache, __half* __restrict__ c_f16,
-                                   int L_cur, bool use_q8, int mla_rank) {
+                                   int L_cur, bool use_q8, int mla_rank,
+                                   const uint8_t* __restrict__ base_c = nullptr,
+                                   const int32_t* __restrict__ d_split_pos = nullptr, bool base_q8 = false) {
     const int p = blockIdx.x;
     if (p >= L_cur) return;
+    const int sp = TWO_PHASE ? (*d_split_pos) : 0;
+    const bool from_base = (TWO_PHASE && p < sp);
+    const int lp = (TWO_PHASE && !from_base) ? (p - sp) : p;
+    const bool q8 = from_base ? base_q8 : use_q8;
+    const uint8_t* c_src = from_base ? base_c : c_kv_cache;
     const int i = threadIdx.x;  // 0..mla_rank-1
     const int warp = i >> 5;
     const int lane = i & 31;
-    const int q4_row_bytes = (mla_rank / 32) * 18;
-    const int q8_row_bytes = (mla_rank / 32) * 34;
+    const int row_bytes = (mla_rank / 32) * (q8 ? 34 : 18);
     float c_val;
-    if (!use_q8) {
-        const uint8_t* blk = c_kv_cache + (size_t) p * q4_row_bytes + (size_t) warp * 18;
+    if (!q8) {
+        const uint8_t* blk = c_src + (size_t) lp * row_bytes + (size_t) warp * 18;
         const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
         const float d = __half2float(__ushort_as_half(raw));
         const uint8_t qb = blk[2 + (lane & 15)];
         const int q = (lane < 16) ? (int) (qb & 0xFu) : (int) (qb >> 4);
         c_val = (float) (q - 8) * d;
     } else {
-        const uint8_t* blk = c_kv_cache + (size_t) p * q8_row_bytes + (size_t) warp * 34;
+        const uint8_t* blk = c_src + (size_t) lp * row_bytes + (size_t) warp * 34;
         const uint16_t raw = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
         const float d = __half2float(__ushort_as_half(raw));
         c_val = (float) ((int8_t) blk[2 + lane]) * d;
@@ -3378,21 +3727,31 @@ __global__ void k_mla_tc_dequant_c(const uint8_t* __restrict__ c_kv_cache, __hal
     c_f16[(size_t) p * mla_rank + i] = __float2half(c_val);
 }
 
+template <bool TWO_PHASE = false>
 __global__ void k_mla_tc_dequant_kr(const uint8_t* __restrict__ k_rope_cache, __half* __restrict__ kr_f16,
-                                    int HKV, int L_cur, int ctx, bool krope_q8) {
+                                    int HKV, int L_cur, int ctx, bool krope_q8,
+                                    const uint8_t* __restrict__ base_kr = nullptr,
+                                    const int32_t* __restrict__ d_split_pos = nullptr, int gen_cap = 0,
+                                    bool base_krope_q8 = true) {
     const int p = blockIdx.x;
     const int kvh = blockIdx.y;
     if (p >= L_cur || kvh >= HKV) return;
+    const int sp = TWO_PHASE ? (*d_split_pos) : 0;
+    const bool from_base = (TWO_PHASE && p < sp);
+    const int lp = (TWO_PHASE && !from_base) ? (p - sp) : p;
+    const int stride_ctx = (TWO_PHASE && !from_base) ? gen_cap : ctx;
+    const bool rq8 = from_base ? base_krope_q8 : krope_q8;
+    const uint8_t* kr_src = from_base ? base_kr : k_rope_cache;
     const int i = threadIdx.x;  // 0..63
     float val;
-    if (krope_q8) {
+    if (rq8) {
         const int warp = i >> 5;
         const int lane = i & 31;
-        const uint8_t* krb = k_rope_cache + ((size_t) kvh * ctx + p) * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
+        const uint8_t* krb = kr_src + ((size_t) kvh * stride_ctx + lp) * kMlaKRopeQ8RowBytes + (size_t) warp * 34;
         const uint16_t raw = (uint16_t) krb[0] | ((uint16_t) krb[1] << 8);
         val = (float) ((int8_t) krb[2 + lane]) * __half2float(__ushort_as_half(raw));
     } else {
-        const __half* kr = reinterpret_cast<const __half*>(k_rope_cache) + ((size_t) kvh * ctx + p) * 64;
+        const __half* kr = reinterpret_cast<const __half*>(kr_src) + ((size_t) kvh * stride_ctx + lp) * 64;
         val = __half2float(kr[i]);
     }
     kr_f16[((size_t) kvh * L_cur + p) * 64 + i] = __float2half(val);
@@ -3410,9 +3769,11 @@ __global__ void k_mla_tc_pack_qr(const float* __restrict__ q_rope, __half* __res
     qr_f16[(((size_t) kvh * (G * T)) + (size_t) t * G + gh) * 64 + i] = __float2half(v);
 }
 
+template <bool TWO_PHASE = false>
 __global__ void __launch_bounds__(256) k_mla_tc_causal_softmax(
     const float* __restrict__ S, const float* __restrict__ k_inv_rms,
-    __half* __restrict__ P, int T, int G, int L, int ctx, int p0) {
+    __half* __restrict__ P, int T, int G, int L, int ctx, int p0,
+    const float* __restrict__ base_ir = nullptr, const int32_t* __restrict__ d_split_pos = nullptr, int gen_cap = 0) {
     __shared__ float sh[32];
     const int row = blockIdx.x;  // 0 .. HKV * G * T - 1
     const int GT = G * T;
@@ -3420,12 +3781,18 @@ __global__ void __launch_bounds__(256) k_mla_tc_causal_softmax(
     const int t = (row % GT) / G;
     const int max_j = p0 + t;
     const float* sr = S + (size_t) row * L;
-    const float* ir = k_inv_rms + (size_t) kvh * ctx;
+    const int sp = TWO_PHASE ? (*d_split_pos) : 0;
+    const float* ir = k_inv_rms + (size_t) kvh * (TWO_PHASE ? gen_cap : ctx);
+    const float* b_ir = TWO_PHASE ? (base_ir + (size_t) kvh * ctx) : nullptr;
     __half* pr = P + (size_t) row * L;
+    auto load_ir = [&](int j) -> float {
+        if constexpr (!TWO_PHASE) return ir[j];
+        return (j < sp) ? b_ir[j] : ir[j - sp];
+    };
 
     float mx = -1e30f;
     for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
-        mx = fmaxf(mx, sr[j] * ir[j]);
+        mx = fmaxf(mx, sr[j] * load_ir(j));
     }
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
@@ -3439,12 +3806,12 @@ __global__ void __launch_bounds__(256) k_mla_tc_causal_softmax(
 
     float sm = 0.0f;
     for (int j = threadIdx.x; j <= max_j && j < L; j += blockDim.x) {
-        sm += expf(sr[j] * ir[j] - mx);
+        sm += expf(sr[j] * load_ir(j) - mx);
     }
     sm = block_sum(sm, sh);
     const float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
     for (int j = threadIdx.x; j < L; j += blockDim.x) {
-        const float w = (j <= max_j) ? (expf(sr[j] * ir[j] - mx) * inv) : 0.0f;
+        const float w = (j <= max_j) ? (expf(sr[j] * load_ir(j) - mx) * inv) : 0.0f;
         pr[j] = __float2half(w);
     }
 }

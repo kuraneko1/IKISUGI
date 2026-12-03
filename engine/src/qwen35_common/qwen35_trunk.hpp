@@ -41,7 +41,7 @@ struct ForwardArgs {
 };
 
 /// The projections an adapter may add to.
-enum class Proj { GdnQkv, GdnOut, AttnQ, AttnK, AttnV, AttnO, FfnUp, FfnDown };
+enum class Proj { GdnQkv, GdnOut, AttnQ, AttnK, AttnV, AttnO, AttnKRope, FfnUp, FfnDown };
 
 /// Additions to one layer's projections in one pass.
 class LayerPatch {
@@ -205,6 +205,7 @@ public:
     virtual size_t attn_blob_bytes() const { return 0; }
     virtual void attn_save(uint8_t* dst, int cur_pos) { (void) dst; (void) cur_pos; }
     virtual void attn_restore(const uint8_t* src, int new_pos) { (void) src; (void) new_pos; }
+    virtual void attn_reset() {}
     virtual void on_reset_stats() {}
 
     // ---- slots

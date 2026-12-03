@@ -159,6 +159,11 @@ public:
     // QSA-MLA compressed 3-buffer KV cache (Milestone 14: 744 B/tok/layer Q4_0, 936 B Q8_0)
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
+    int mla_2p_gen = 0;
+    bool mla_2p_mixed = false;
+    int two_phase_split = 0;
+    int32_t* d_2p_split = nullptr;
+    int gen_blks = 0;
     std::vector<uint8_t*> mla_c_kv;
     std::vector<uint8_t*> mla_k_rope;
     std::vector<float*> mla_k_inv_rms;
@@ -215,11 +220,22 @@ public:
         fore_forks = fore_a_hits = fore_b_hits = fore_misses = fore_b_bonus_toks = 0;
     }
 
+    bool is_2p_slot(int slot) const { return mla_2p_gen > 0 && slot >= m->n_attn; }
+    int base_attn_slot(int slot) const { return m->layers[(size_t) attn_layer_for_slot(slot)].attn_idx; }
+    bool slot_kv_q8(int slot) const { return is_2p_slot(slot) ? (mla_kv_q8 || mla_2p_mixed) : mla_kv_q8; }
+    bool slot_krope_q8(int slot) const { return is_2p_slot(slot) ? (mla_2p_mixed ? false : mla_krope_q8) : mla_krope_q8; }
+    int slot_cap(int slot) const { return is_2p_slot(slot) ? mla_2p_gen : ctx; }
     size_t c_row_bytes(int slot) const {
         const int R = qm->attn[(size_t) m->layers[(size_t) attn_layer_for_slot(slot)].attn_idx].mla_rank;
-        return (size_t) (R / 32) * (mla_kv_q8 ? 34 : 18);
+        return (size_t) (R / 32) * (slot_kv_q8(slot) ? 34 : 18);
     }
-    size_t kr_row_bytes() const { return mla_krope_q8 ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2); }
+    size_t kr_row_bytes(int slot) const {
+        return slot_krope_q8(slot) ? (size_t) kMlaKRopeQ8RowBytes : (size_t) (m->n_rot * 2);
+    }
+    TwoPhaseKvDesc make_2p_desc(int slot) const {
+        const int bs = base_attn_slot(slot);
+        return TwoPhaseKvDesc{mla_c_kv[bs], mla_k_rope[bs], mla_k_inv_rms[bs], d_2p_split, mla_2p_gen};
+    }
 
     bool attn_init(int n_slots) override {
         const int N = m->n_embd, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
@@ -227,28 +243,41 @@ public:
         max_blks = (ctx + kQsaBlock - 1) / kQsaBlock;
         for (cudaEvent_t* e : {&ev_df_bb0, &ev_df_bb1, &ev_df_sl0, &ev_df_sl1}) CK(cudaEventCreate(e));
 
+        if (mla_2p_gen > 0) {
+            gen_blks = mla_2p_gen / kQsaBlock + 1;
+            d_2p_split = (int32_t*) dalloc(sizeof(int32_t));
+            CK(cudaMemsetAsync(d_2p_split, 0, sizeof(int32_t), st));
+            two_phase_split = 0;
+        }
         bool all_wmma_ranks = H == 24 && HKV == 4;
         for (const AttnLayer& ly : qm->attn) all_wmma_ranks = all_wmma_ranks && wmma_rank(ly.mla_rank);
+        const bool wmma_2p_ok = (mla_2p_gen == 0) || mla_2p_wmma_supported(
+            mla_kv_q8, mla_krope_q8, mla_kv_q8 || mla_2p_mixed, mla_2p_mixed ? false : mla_krope_q8);
+        const bool use_mla_wmma = !scalar_sparse() && all_wmma_ranks && wmma_2p_ok;
         for (int i = 0; i < n_slots; ++i) {
+            const int blk_cap = is_2p_slot(i) ? gen_blks : max_blks;
             idx_k_pre.push_back((__half*) dalloc((size_t) kQsaIdxPreRing * kQsaIdxDim * 2));
-            idx_pooled.push_back((__half*) dalloc((size_t) max_blks * kQsaIdxDim * 2));
+            idx_pooled.push_back((__half*) dalloc((size_t) blk_cap * kQsaIdxDim * 2));
         }
         if (qm->is_mla) {
             preconfigure_mla_wmma_kernels();
             size_t total_bytes = 0;
             int rank_sum = 0;
             for (int i = 0; i < n_slots; ++i) {
-                mla_c_kv.push_back((uint8_t*) dalloc((size_t) ctx * c_row_bytes(i)));
-                mla_k_rope.push_back((uint8_t*) dalloc((size_t) HKV * ctx * kr_row_bytes()));
-                mla_k_inv_rms.push_back((float*) dalloc((size_t) HKV * ctx * 4));
+                const int scap = slot_cap(i);
+                const size_t crb = c_row_bytes(i);
+                const size_t krrb = kr_row_bytes(i);
+                mla_c_kv.push_back((uint8_t*) dalloc((size_t) scap * crb));
+                mla_k_rope.push_back((uint8_t*) dalloc((size_t) HKV * scap * krrb));
+                mla_k_inv_rms.push_back((float*) dalloc((size_t) HKV * scap * 4));
                 idx_stage.push_back((__half*) dalloc((size_t) kMaxVerify * kQsaIdxDim * 2));
-                total_bytes += (size_t) ctx * (c_row_bytes(i) + (size_t) HKV * kr_row_bytes() + (size_t) HKV * 4);
+                total_bytes += (size_t) scap * (crb + (size_t) HKV * krrb + (size_t) HKV * 4);
                 rank_sum += qm->attn[(size_t) m->layers[(size_t) attn_layer_for_slot(i)].attn_idx].mla_rank;
             }
             idx_pool_tmp = (__half*) dalloc((size_t) 4 * kQsaIdxDim * 2);
             const int nope_dim = HD - m->n_rot;
             const int max_r = qm->mla_max_rank > 0 ? qm->mla_max_rank : kMlaRank;
-            const int mla_pacc_t = (!scalar_sparse() && all_wmma_ranks) ? kMaxVerify : T;
+            const int mla_pacc_t = use_mla_wmma ? kMaxVerify : T;
             mla_c_raw       = (float*) dalloc((size_t) T * max_r * 4);
             mla_c_f16       = (__half*) dalloc((size_t) T * max_r * 2);
             mla_kr_raw      = (float*) dalloc((size_t) T * HKV * m->n_rot * 4);
@@ -263,9 +292,13 @@ public:
             mla_tc_kr_f16   = (__half*) dalloc((size_t) HKV * kMaxAllBlocksL * 64 * 2);
             mla_tc_qr_f16   = (__half*) dalloc((size_t) H * T * 64 * 2);
             mla_tc_ql_f16   = (__half*) dalloc((size_t) H * T * max_r * 2);
-            std::fprintf(stderr, "%s: QSA-MLA enabled (avg_rank=%.1f, max_rank=%d, kv=%s, krope=%s, ctx=%d -> %.2f GiB KV)\n", prog(),
-                         (double) rank_sum / std::max(1, n_slots), max_r, mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16", ctx,
-                         (double) total_bytes / (1 << 30));
+            const bool gen_q8 = mla_kv_q8 || mla_2p_mixed;
+            const bool gen_rq8 = mla_2p_mixed ? false : mla_krope_q8;
+            std::fprintf(stderr, "%s: QSA-MLA enabled (avg_rank=%.1f, max_rank=%d, base=%s/%s, gen=%s/%s, 2p_gen=%d, slots=%d, ctx=%d -> %.2f GiB KV)\n", prog(),
+                         (double) rank_sum / std::max(1, n_slots), max_r,
+                         mla_kv_q8 ? "Q8_0" : "Q4_0", mla_krope_q8 ? "Q8_0" : "FP16",
+                         gen_q8 ? "Q8_0" : "Q4_0", gen_rq8 ? "Q8_0" : "FP16",
+                         mla_2p_gen, n_slots, ctx, (double) total_bytes / (1 << 30));
         } else {
             for (int i = 0; i < n_slots; ++i) {
                 kc.push_back((__half*) dalloc((size_t) HKV * ctx * HD * 2));
@@ -273,7 +306,7 @@ public:
             }
             pacc = (float*) dalloc((size_t) T * H * kQsaAttnSplits * HD * 4);
         }
-        const int pm_t = (qm->is_mla && !scalar_sparse() && all_wmma_ranks) ? kMaxVerify : T;
+        const int pm_t = (qm->is_mla && use_mla_wmma) ? kMaxVerify : T;
         const int pm_splits = qm->is_mla ? std::max(kQsaAttnSplits, kMlaDecSplits) : kQsaAttnSplits;
         pm = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
         pl = (float*) dalloc((size_t) pm_t * H * pm_splits * 4);
@@ -309,7 +342,7 @@ public:
         apply(A.gqa.wq, qg, T);
         if (patch) patch->add(*this, Proj::AttnQ, h, x16, qg, T);
         if (qm->is_mla) {
-            latent_project(A, a, slot);
+            latent_project(L, A, a, slot, patch);
         } else {
             apply(A.gqa.wk, kx, T);
             apply(A.gqa.wv, vx, T);
@@ -334,13 +367,16 @@ public:
     }
 
     /// Latent KV: the projections, Q-norm and RoPE, the compressed KV rows written.
-    void latent_project(const AttnLayer& A, const ForwardArgs& a, int slot) {
+    void latent_project(const Layer& L, const AttnLayer& A, const ForwardArgs& a, int slot, LayerPatch* patch) {
         const int T = a.T, H = m->n_head, HKV = m->n_head_kv, HD = m->head_dim;
         const int R = A.mla_rank;
         const int nope_dim = HD - m->n_rot;
         const float one = 1.0f, zero = 0.0f;
         apply(A.w_dkv, mla_c_raw, T);
         apply(A.w_kr, mla_kr_raw, T);
+        if (patch && L.attn_idx < kPairedSlot0) {
+            patch->add(*this, Proj::AttnKRope, h, x16, mla_kr_raw, T);
+        }
         if (a.is_tree) {
             k_mla_q_prep_tree<<<dim3(H, T), kThreads, 0, st>>>(
                 qg, A.gqa.q_norm, mla_q_rope, mla_q_nope_f16, gate,
@@ -364,23 +400,51 @@ public:
             std::fprintf(stderr, "%s: MLA cublas u_raw failed\n", prog());
             std::exit(1);
         }
+        const bool two_p = is_2p_slot(slot);
+        if (two_p && (a.last_pos() - two_phase_split) >= mla_2p_gen) {
+            std::fprintf(stderr, "%s: 2P generation KV capacity (%d) exceeded (last_pos=%d, split=%d); increase --mla-2p-gen\n",
+                         prog(), mla_2p_gen, a.last_pos(), two_phase_split);
+            std::exit(1);
+        }
+        const int cap = slot_cap(slot);
+        const bool kvq8 = slot_kv_q8(slot);
+        const bool krq8 = slot_krope_q8(slot);
         if (a.is_tree) {
-            k_mla_kv_write_tree<<<T, R, 0, st>>>(
-                mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
-                mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                d_pos, d_tree_desc, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps,
-                mla_kv_q8, mla_krope_q8, R);
+            if (two_p) {
+                k_mla_kv_write_tree<true><<<T, R, 0, st>>>(
+                    mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
+                    mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                    d_pos, d_tree_desc, T, cap, HKV, HD, m->n_rot, m->rope_base, m->eps,
+                    kvq8, krq8, R, d_2p_split);
+            } else {
+                k_mla_kv_write_tree<false><<<T, R, 0, st>>>(
+                    mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
+                    mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                    d_pos, d_tree_desc, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps,
+                    mla_kv_q8, mla_krope_q8, R);
+            }
         } else {
-            k_mla_kv_write<<<T, R, 0, st>>>(
-                mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
-                mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R);
+            if (two_p) {
+                k_mla_kv_write<true><<<T, R, 0, st>>>(
+                    mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
+                    mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                    d_pos, T, cap, HKV, HD, m->n_rot, m->rope_base, m->eps,
+                    kvq8, krq8, R, d_2p_split);
+            } else {
+                k_mla_kv_write<false><<<T, R, 0, st>>>(
+                    mla_c_raw, mla_kr_raw, mla_u_f32, A.gqa.k_norm,
+                    mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps,
+                    mla_kv_q8, mla_krope_q8, R);
+            }
         }
     }
 
     /// The QSA v2 indexer: top_blocks / n_sel of every row.
     void select_blocks(const AttnLayer& A, const ForwardArgs& a, int slot) {
         const int T = a.T, N = m->n_embd, p0 = a.p0;
+        const bool two_p = is_2p_slot(slot);
+        const __half* idx_base = two_p ? idx_pooled[base_attn_slot(slot)] : nullptr;
         const int p_ip = prof_begin(PB_IDX_PREP);
         f32mm(A.idx_k_proj, h, idx_k_raw, N, kQsaIdxDim, T);
         if (a.is_tree) {
@@ -402,8 +466,14 @@ public:
                     d_pos, d_tree_desc, m->n_rot, m->rope_base, m->eps);
                 prof_end(p_ip);
                 const int p_is = prof_begin(PB_IDX_SCORE);
-                k_qsa_v2_score_decode_tree<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
-                    idx_q, idx_pooled[slot], idx_pool_tmp, idx_scores, d_pos, d_tree_desc, T, max_blks);
+                if (two_p) {
+                    k_qsa_v2_score_decode_tree<true><<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_pool_tmp, idx_scores, d_pos, d_tree_desc, T, max_blks,
+                        idx_base, d_2p_split, gen_blks);
+                } else {
+                    k_qsa_v2_score_decode_tree<false><<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_pool_tmp, idx_scores, d_pos, d_tree_desc, T, max_blks);
+                }
                 prof_end(p_is);
                 const int p_it = prof_begin(PB_IDX_TOPK);
                 k_qsa_v2_select_topk_tree<<<T, 512, 0, st>>>(
@@ -416,16 +486,28 @@ public:
 
         if (T <= kMaxVerify) {
             // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
-            k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
-                idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], d_pos, T, max_blks,
-                m->n_rot, m->rope_base, m->eps);
+            if (two_p) {
+                k_qsa_v2_k_pool_dyn<true><<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], d_pos, T, max_blks,
+                    m->n_rot, m->rope_base, m->eps, d_2p_split, gen_blks);
+            } else {
+                k_qsa_v2_k_pool_dyn<false><<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], d_pos, T, max_blks,
+                    m->n_rot, m->rope_base, m->eps);
+            }
         } else {
             const int blk_start = p0 / kQsaBlock;
             const int blk_end = (p0 + T) / kQsaBlock;
             if (blk_end > blk_start) {
-                k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
-                    idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], blk_start, blk_end - blk_start,
-                    m->n_rot, m->rope_base, m->eps);
+                if (two_p) {
+                    k_qsa_v2_k_pool<true><<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
+                        idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], blk_start, blk_end - blk_start,
+                        m->n_rot, m->rope_base, m->eps, d_2p_split, gen_blks);
+                } else {
+                    k_qsa_v2_k_pool<false><<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
+                        idx_k_pre[slot], A.idx_k_norm, idx_pooled[slot], blk_start, blk_end - blk_start,
+                        m->n_rot, m->rope_base, m->eps);
+                }
             }
         }
 
@@ -442,14 +524,29 @@ public:
             prof_end(p_ip);
             const int p_is = prof_begin(PB_IDX_SCORE);
             if (!a.verify && !scalar_sparse() && T > gemm_t) {
-                k_qsa_v2_score_wmma<<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
-                    idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks);
+                if (two_p) {
+                    k_qsa_v2_score_wmma<true><<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks, idx_base, d_2p_split, gen_blks);
+                } else {
+                    k_qsa_v2_score_wmma<false><<<dim3((max_completed + 63) / 64, (T + 15) / 16), 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks);
+                }
             } else if (T <= kMaxVerify) {
-                k_qsa_v2_score_decode<<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
-                    idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks);
+                if (two_p) {
+                    k_qsa_v2_score_decode<true><<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks, idx_base, d_2p_split, gen_blks);
+                } else {
+                    k_qsa_v2_score_decode<false><<<kIdxScoreDecodeCTAs, 256, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, T, max_blks);
+                }
             } else {
-                k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
-                    idx_q, idx_pooled[slot], idx_scores, d_pos, max_blks);
+                if (two_p) {
+                    k_qsa_v2_score<true><<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, max_blks, idx_base, d_2p_split, gen_blks);
+                } else {
+                    k_qsa_v2_score<false><<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
+                        idx_q, idx_pooled[slot], idx_scores, d_pos, max_blks);
+                }
             }
             prof_end(p_is);
             const int p_it = prof_begin(PB_IDX_TOPK);
@@ -502,11 +599,25 @@ public:
         prof_end(p_mp1);
         // 2. Absorbed MLA Attention: every block selected (prefill GEMM) or Split-K Sparse / Tree
         const int p_ma = prof_begin(PB_ATTN);
+        const bool two_p = is_2p_slot(slot);
+        const bool kvq8 = slot_kv_q8(slot);
+        const bool krq8 = slot_krope_q8(slot);
+        const TwoPhaseKvDesc tp = two_p ? make_2p_desc(slot) : TwoPhaseKvDesc{};
+        const bool wmma_ok = !scalar_sparse() && H == 24 && HKV == 4 && wmma_rank(R) &&
+                             (!two_p || mla_2p_wmma_supported(mla_kv_q8, mla_krope_q8, kvq8, krq8));
         if (!a.verify && T > gemm_t && max_completed_mla <= kQsaTopBlocks && (p0 + T) <= kMaxAllBlocksL) {
             const int L_cur = p0 + T;
             const float sc = 1.0f / sqrtf((float) HD);
-            k_mla_tc_dequant_c<<<L_cur, R, 0, st>>>(mla_c_kv[slot], mla_tc_c_f16, L_cur, mla_kv_q8, R);
-            k_mla_tc_dequant_kr<<<dim3(L_cur, HKV), 64, 0, st>>>(mla_k_rope[slot], mla_tc_kr_f16, HKV, L_cur, ctx, mla_krope_q8);
+            if (two_p) {
+                k_mla_tc_dequant_c<true><<<L_cur, R, 0, st>>>(
+                    mla_c_kv[slot], mla_tc_c_f16, L_cur, kvq8, R, tp.base_c_kv, d_2p_split, mla_kv_q8);
+                k_mla_tc_dequant_kr<true><<<dim3(L_cur, HKV), 64, 0, st>>>(
+                    mla_k_rope[slot], mla_tc_kr_f16, HKV, L_cur, ctx, krq8,
+                    tp.base_k_rope, d_2p_split, mla_2p_gen, mla_krope_q8);
+            } else {
+                k_mla_tc_dequant_c<false><<<L_cur, R, 0, st>>>(mla_c_kv[slot], mla_tc_c_f16, L_cur, mla_kv_q8, R);
+                k_mla_tc_dequant_kr<false><<<dim3(L_cur, HKV), 64, 0, st>>>(mla_k_rope[slot], mla_tc_kr_f16, HKV, L_cur, ctx, mla_krope_q8);
+            }
             k_mla_tc_pack_qr<<<dim3(H, T), 64, 0, st>>>(mla_q_rope, mla_tc_qr_f16, H, HKV, T);
             ops::to_f16(st, mla_q_lat_f32, mla_tc_ql_f16, (int64_t) H * T * R);
             if (cublasGemmStridedBatchedEx(
@@ -527,8 +638,14 @@ public:
                 std::fprintf(stderr, "%s: MLA TC cublas QK_rope failed\n", prog());
                 std::exit(1);
             }
-            k_mla_tc_causal_softmax<<<H * T, 256, 0, st>>>(
-                attn_s_f32, mla_k_inv_rms[slot], attn_p_f16, T, G, L_cur, ctx, p0);
+            if (two_p) {
+                k_mla_tc_causal_softmax<true><<<H * T, 256, 0, st>>>(
+                    attn_s_f32, mla_k_inv_rms[slot], attn_p_f16, T, G, L_cur, ctx, p0,
+                    tp.base_k_inv_rms, d_2p_split, mla_2p_gen);
+            } else {
+                k_mla_tc_causal_softmax<false><<<H * T, 256, 0, st>>>(
+                    attn_s_f32, mla_k_inv_rms[slot], attn_p_f16, T, G, L_cur, ctx, p0);
+            }
             if (cublasGemmStridedBatchedEx(
                     blas, CUBLAS_OP_N, CUBLAS_OP_N, R, G * T, L_cur,
                     &one, mla_tc_c_f16, CUDA_R_16F, R, 0LL,
@@ -538,36 +655,72 @@ public:
                 std::fprintf(stderr, "%s: MLA TC cublas PC failed\n", prog());
                 std::exit(1);
             }
-        } else if (!a.verify && !scalar_sparse() && T > gemm_t && H == 24 && HKV == 4 && wmma_rank(R)) {
-            launch_qsa_mla_sparse_flash_wmma(
-                mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
-                1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
-        } else if (!scalar_sparse() && T <= kMaxVerify && H == 24 && HKV == 4 && wmma_rank(R)) {
-            if (a.is_tree) {
-                launch_qsa_mla_decode_splitk_wmma_tree(
+        } else if (!a.verify && wmma_ok && T > gemm_t) {
+            if (two_p) {
+                launch_qsa_mla_sparse_flash_wmma_2p(
                     mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaTopBlocks,
-                    1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                    top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
+                    1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, kvq8, krq8, R, tp, st);
             } else {
-                launch_qsa_mla_decode_splitk_wmma<false>(
+                launch_qsa_mla_sparse_flash_wmma(
                     mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
+                    top_blocks, n_sel, mla_out_lat_f16, d_pos, T, ctx, kQsaTopBlocks,
                     1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+            }
+        } else if (wmma_ok && T <= kMaxVerify) {
+            if (a.is_tree) {
+                if (two_p) {
+                    launch_qsa_mla_decode_splitk_wmma_2p<true>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, kvq8, krq8, R, tp, st);
+                } else {
+                    launch_qsa_mla_decode_splitk_wmma_tree(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                }
+            } else {
+                if (two_p) {
+                    launch_qsa_mla_decode_splitk_wmma_2p<false>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, nullptr, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, kvq8, krq8, R, tp, st);
+                } else {
+                    launch_qsa_mla_decode_splitk_wmma<false>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R, st);
+                }
             }
             k_qsa_mla_splitk_merge_lse<<<H * T, R, 0, st>>>(
                 mla_pacc, pm, pl, mla_out_lat_f16, nullptr, H, HKV, T, R);
         } else {
             if (a.is_tree) {
-                k_qsa_mla_sparse_attn_part_tree<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
-                    mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
-                    H, HKV, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                if (two_p) {
+                    k_qsa_mla_sparse_attn_part_tree<true><<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
+                        H, HKV, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD), kvq8, krq8, R,
+                        tp, mla_kv_q8, mla_krope_q8);
+                } else {
+                    k_qsa_mla_sparse_attn_part_tree<false><<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, d_tree_desc,
+                        H, HKV, T, ctx, kQsaTopBlocks, 1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                }
             } else {
-                k_qsa_mla_sparse_attn_part<<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
-                    mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
-                    top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
-                    1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                if (two_p) {
+                    k_qsa_mla_sparse_attn_part<true><<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), kvq8, krq8, R, tp, mla_kv_q8, mla_krope_q8);
+                } else {
+                    k_qsa_mla_sparse_attn_part<false><<<dim3(kQsaAttnSplits, H * T), R, 0, st>>>(
+                        mla_q_rope, mla_q_lat_f32, mla_c_kv[slot], mla_k_rope[slot], mla_k_inv_rms[slot],
+                        top_blocks, n_sel, mla_pacc, pm, pl, d_pos, H, HKV, T, ctx, kQsaTopBlocks,
+                        1.0f / sqrtf((float) HD), mla_kv_q8, mla_krope_q8, R);
+                }
             }
             k_qsa_mla_sparse_attn_merge<<<H * T, R, 0, st>>>(
                 mla_pacc, pm, pl, mla_out_lat_f16, H, HKV, T, R);
@@ -667,6 +820,11 @@ public:
         }
     }
 
+    void attn_reset() override {
+        two_phase_split = 0;
+        if (d_2p_split) CK(cudaMemsetAsync(d_2p_split, 0, sizeof(int32_t), st));
+    }
+
     void attn_copy_range(int dst, int src, int p0, int p1) override {
         const int HKV = m->n_head_kv, HD = m->head_dim;
         const int n_tok = p1 - p0;
@@ -676,14 +834,56 @@ public:
         const int n_tail = p1 - t0;
         const int tail_ring_off = t0 & (kQsaIdxPreRing - 1);
         const auto copy = [&](void* d, const void* s, size_t bytes) { CK(cudaMemcpyAsync(d, s, bytes, cudaMemcpyDeviceToDevice, st)); };
+        const bool two_p = is_2p_slot(dst);
         if (qm->is_mla) {
-            const size_t c_row = c_row_bytes(src);
-            copy(mla_c_kv[dst] + (size_t) p0 * c_row, mla_c_kv[src] + (size_t) p0 * c_row, (size_t) n_tok * c_row);
-            for (int g = 0; g < HKV; ++g) {
-                const size_t kr_off = ((size_t) g * ctx + p0) * kr_row_bytes();
-                copy(mla_k_rope[dst] + kr_off, mla_k_rope[src] + kr_off, (size_t) n_tok * kr_row_bytes());
-                const size_t ir_off = (size_t) g * ctx + p0;
-                copy(mla_k_inv_rms[dst] + ir_off, mla_k_inv_rms[src] + ir_off, (size_t) n_tok * 4);
+            if (two_p) {
+                if (p0 == 0) {
+                    two_phase_split = b1 * kQsaBlock;
+                    CK(cudaMemcpyAsync(d_2p_split, &two_phase_split, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                }
+                const int copy_from = (p0 == 0) ? two_phase_split : p0;
+                const int dst_off = copy_from - two_phase_split;
+                const int n_copy = p1 - copy_from;
+                if (dst_off < 0 || (p1 - two_phase_split) > mla_2p_gen) {
+                    std::fprintf(stderr, "%s: 2P copy_range out of bounds (split=%d, p0=%d, p1=%d, cap=%d)\n",
+                                 prog(), two_phase_split, p0, p1, mla_2p_gen);
+                    std::exit(1);
+                }
+                if (n_copy > 0) {
+                    const bool same_fmt = (slot_kv_q8(dst) == slot_kv_q8(src)) &&
+                                          (slot_krope_q8(dst) == slot_krope_q8(src));
+                    if (same_fmt) {
+                        const size_t c_row = c_row_bytes(src);
+                        const size_t kr_rb = kr_row_bytes(src);
+                        copy(mla_c_kv[dst] + (size_t) dst_off * c_row, mla_c_kv[src] + (size_t) copy_from * c_row,
+                             (size_t) n_copy * c_row);
+                        for (int g = 0; g < HKV; ++g) {
+                            copy(mla_k_rope[dst] + ((size_t) g * mla_2p_gen + dst_off) * kr_rb,
+                                 mla_k_rope[src] + ((size_t) g * ctx + copy_from) * kr_rb,
+                                 (size_t) n_copy * kr_rb);
+                            copy(mla_k_inv_rms[dst] + (size_t) g * mla_2p_gen + dst_off,
+                                 mla_k_inv_rms[src] + (size_t) g * ctx + copy_from,
+                                 (size_t) n_copy * 4);
+                        }
+                    } else {
+                        const int R = qm->attn[(size_t) m->layers[(size_t) attn_layer_for_slot(src)].attn_idx].mla_rank;
+                        k_mla_kv_convert_range<<<n_copy, R, 0, st>>>(
+                            mla_c_kv[dst], mla_k_rope[dst], mla_k_inv_rms[dst],
+                            mla_c_kv[src], mla_k_rope[src], mla_k_inv_rms[src],
+                            dst_off, copy_from, mla_2p_gen, ctx, HKV, m->n_rot,
+                            slot_kv_q8(dst), slot_krope_q8(dst), slot_kv_q8(src), slot_krope_q8(src), R);
+                    }
+                }
+            } else {
+                const size_t c_row = c_row_bytes(src);
+                const size_t kr_rb = kr_row_bytes(src);
+                copy(mla_c_kv[dst] + (size_t) p0 * c_row, mla_c_kv[src] + (size_t) p0 * c_row, (size_t) n_tok * c_row);
+                for (int g = 0; g < HKV; ++g) {
+                    const size_t kr_off = ((size_t) g * ctx + p0) * kr_rb;
+                    copy(mla_k_rope[dst] + kr_off, mla_k_rope[src] + kr_off, (size_t) n_tok * kr_rb);
+                    const size_t ir_off = (size_t) g * ctx + p0;
+                    copy(mla_k_inv_rms[dst] + ir_off, mla_k_inv_rms[src] + ir_off, (size_t) n_tok * 4);
+                }
             }
         } else {
             for (int kh = 0; kh < HKV; ++kh) {
@@ -692,7 +892,16 @@ public:
                 copy(vc[dst] + kv_off, vc[src] + kv_off, (size_t) n_tok * HD * 2);
             }
         }
-        if (b1 > b0) {
+        if (two_p) {
+            if (p0 > 0 && b1 > b0) {
+                const int lb0 = b0 - (two_phase_split >> 2);
+                if (lb0 >= 0 && (b1 - (two_phase_split >> 2)) <= gen_blks) {
+                    copy(idx_pooled[dst] + (size_t) lb0 * kQsaIdxDim,
+                         idx_pooled[src] + (size_t) b0 * kQsaIdxDim,
+                         (size_t) (b1 - b0) * kQsaIdxDim * 2);
+                }
+            }
+        } else if (b1 > b0) {
             copy(idx_pooled[dst] + (size_t) b0 * kQsaIdxDim, idx_pooled[src] + (size_t) b0 * kQsaIdxDim, (size_t) (b1 - b0) * kQsaIdxDim * 2);
         }
         if (n_tail > 0) {
@@ -704,14 +913,23 @@ public:
     // the indexer keys of the block that is not complete yet
     static constexpr size_t kIdxTailBytes = (size_t) kQsaBlock * kQsaIdxDim * 2;
     static size_t idx_tail_off(int p) { return (size_t) (((p / kQsaBlock) * kQsaBlock) & (kQsaIdxPreRing - 1)) * kQsaIdxDim; }
-    size_t attn_blob_bytes() const override { return (size_t) attn_slots() * kIdxTailBytes; }
+    size_t attn_blob_bytes() const override {
+        return (size_t) attn_slots() * kIdxTailBytes + (mla_2p_gen > 0 ? sizeof(int32_t) : 0);
+    }
     void attn_save(uint8_t* p, int cur_pos) override {
         for (int i = 0; i < attn_slots(); ++i, p += kIdxTailBytes)
             CK(cudaMemcpyAsync(p, idx_k_pre[i] + idx_tail_off(cur_pos), kIdxTailBytes, cudaMemcpyDeviceToHost, st));
+        if (mla_2p_gen > 0) std::memcpy(p, &two_phase_split, sizeof(int32_t));
     }
     void attn_restore(const uint8_t* p, int new_pos) override {
         for (int i = 0; i < attn_slots(); ++i, p += kIdxTailBytes)
             CK(cudaMemcpyAsync(idx_k_pre[i] + idx_tail_off(new_pos), p, kIdxTailBytes, cudaMemcpyHostToDevice, st));
+        if (mla_2p_gen > 0) {
+            std::memcpy(&two_phase_split, p, sizeof(int32_t));
+            const int max_split = (new_pos / kQsaBlock) * kQsaBlock;
+            if (two_phase_split < 0 || two_phase_split > max_split) two_phase_split = max_split;
+            CK(cudaMemcpyAsync(d_2p_split, &two_phase_split, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        }
     }
 
     void commit_verify_tree(const TreePath& path) {
@@ -724,16 +942,24 @@ public:
         const int pos0 = pos;
         for (int s = 0; s < attn_slots() && qm->is_mla; ++s) {
             const AttnLayer& A = qm->attn[(size_t) m->layers[(size_t) attn_layer_for_slot(s)].attn_idx];
+            const bool two_p = is_2p_slot(s);
             if (!contiguous) {
+                const int c_pos0 = two_p ? (pos0 - two_phase_split) : pos0;
                 k_mla_kv_compact_tree<<<1, 256, 0, st>>>(
                     mla_c_kv[s], mla_k_rope[s], mla_k_inv_rms[s],
-                    pos0, ctx, HKV, mla_kv_q8, mla_krope_q8, A.mla_rank, path);
+                    c_pos0, slot_cap(s), HKV, slot_kv_q8(s), slot_krope_q8(s), A.mla_rank, path);
             }
             k_qsa_v2_idx_commit_tree<<<1, kQsaIdxDim, 0, st>>>(
                 idx_stage[s], idx_k_pre[s], pos0, ctx, path);
-            k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
-                idx_k_pre[s], A.idx_k_norm, idx_pooled[s], d_pos, path.n_kept, max_blks,
-                m->n_rot, m->rope_base, m->eps);
+            if (two_p) {
+                k_qsa_v2_k_pool_dyn<true><<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[s], A.idx_k_norm, idx_pooled[s], d_pos, path.n_kept, max_blks,
+                    m->n_rot, m->rope_base, m->eps, d_2p_split, gen_blks);
+            } else {
+                k_qsa_v2_k_pool_dyn<false><<<2, kQsaIdxDim, 0, st>>>(
+                    idx_k_pre[s], A.idx_k_norm, idx_pooled[s], d_pos, path.n_kept, max_blks,
+                    m->n_rot, m->rope_base, m->eps);
+            }
         }
         finish_commit(path.node[path.n_kept - 1], path.n_kept);
     }
@@ -1777,7 +2003,8 @@ int run(int argc, char** argv) {
     bool use_fore = false, fore_vis = false, fore_mtp_shortlist = false, fore_self_test = false;
     int fore_mode = 2; // 0=1a, 1=1b, 2=2a, 3=2a-mtp
     float fore_fork_p1 = 0.65f, fore_fork_p2 = 0.15f;
-    bool mla_kv_q8 = false, mla_krope_q8 = true;
+    bool mla_kv_q8 = false, mla_krope_q8 = true, mla_2p_mixed = false;
+    int mla_2p_gen = 0;
 
     Args args(argc, argv);
     std::string a;
@@ -1790,6 +2017,8 @@ int run(int argc, char** argv) {
         else if (a == "--mla-kv-q8") mla_kv_q8 = true;
         else if (a == "--mla-krope-q8") mla_krope_q8 = true;
         else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
+        else if (a == "--mla-2p-gen") mla_2p_gen = args.value_int();
+        else if (a == "--mla-2p-mixed") mla_2p_mixed = true;
         else if (a == "--fore") use_fore = true;
         else if (a == "--fore-mode") {
             use_fore = true;
@@ -1838,6 +2067,16 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "%s: --fore requires a QSA-MLA model\n", prog());
         return 2;
     }
+    if ((mla_2p_gen > 0 || mla_2p_mixed) && variant != strata::ModelVariant::Qwen35QsaMla) {
+        std::fprintf(stderr, "%s: --mla-2p-gen / --mla-2p-mixed require a QSA-MLA model\n", prog());
+        return 2;
+    }
+    if (mla_2p_gen < 0) {
+        std::fprintf(stderr, "%s: invalid --mla-2p-gen %d\n", prog(), mla_2p_gen);
+        return 2;
+    }
+    if (mla_2p_mixed && mla_2p_gen == 0) mla_2p_gen = std::min(o.ctx, 65536);
+    if (mla_2p_gen > 0) mla_2p_gen = std::min(o.ctx, ((mla_2p_gen + 3) / 4) * 4);
     err = loop.check_files();
     if (err.empty() && !dfly2_path.empty() && !std::ifstream(dfly2_path, std::ios::binary)) err = "cannot open " + dfly2_path;
     if (!err.empty()) {
@@ -1857,11 +2096,18 @@ int run(int argc, char** argv) {
         return 1;
     }
     if (eng.multi_pass() && variant == strata::ModelVariant::Qwen35QsaMla) {
-        std::fprintf(stderr, "%s: warning: MLA enabled with --loop-adapter; k_proj/v_proj LoRAs are skipped on MLA layers\n", prog());
+        std::fprintf(stderr, "%s: info: MLA enabled with --loop-adapter (k_rope=%s, v_proj=skipped)\n",
+                     prog(), loop.transfer_k_rope ? "B-kr(no-L51)" : "skipped");
+    }
+    if ((mla_2p_gen > 0 || mla_2p_mixed) && (!eng.multi_pass() || !eng.single_pass_prefill)) {
+        std::fprintf(stderr, "%s: --mla-2p-gen / --mla-2p-mixed require --loop-adapter (T>=2) and --loop-skip-prefill\n", prog());
+        return 2;
     }
     apply_options(o, eng);
     eng.mla_kv_q8 = mla_kv_q8;
     eng.mla_krope_q8 = mla_krope_q8;
+    eng.mla_2p_gen = mla_2p_gen;
+    eng.mla_2p_mixed = mla_2p_mixed;
     eng.fore_mode = fore_mode;
     eng.fore_vis = fore_vis;
     eng.fore_mtp_shortlist = fore_mtp_shortlist;

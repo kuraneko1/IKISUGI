@@ -323,6 +323,7 @@ void TrunkEngine::reset() {
     wait_async_gdn();
     wait_embd_dma();
     pos = 0;
+    attn_reset();
     reset_spec_stats();
     const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
     for (int i = 0; i < gdn_slots(); ++i) {

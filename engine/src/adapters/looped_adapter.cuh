@@ -26,6 +26,7 @@ struct LoopOptions {
     float cd_omega = 0.0f;
     bool cd_ref_first = false;
     bool skip_prefill = false;   // prompts run a single pass; its state is copied to the other passes' slots
+    bool transfer_k_rope = false; // slice exact K_rope rows from attn_k LoRA for absorbed latent attention
 
     /// Takes `a` when it is one of the adapter's options.
     bool parse(const std::string& a, qwen35_common::Args& args);
@@ -57,7 +58,7 @@ struct LoopLayerLoras {
     LoopLoraMat gdn_qkv, gdn_out;
     const float* alpha_eff[4] = {}; // [HV, N] FP32 pre-folded W_alpha + LoRA per slot
     const float* beta_eff[4] = {};  // [HV, N] FP32 pre-folded W_beta  + LoRA per slot
-    LoopLoraMat attn_q, attn_k, attn_v, attn_o;
+    LoopLoraMat attn_q, attn_k, attn_v, attn_o, attn_k_rope;
     LoopLoraMat mlp_up, mlp_down;
 };
 

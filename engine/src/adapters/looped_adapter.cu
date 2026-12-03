@@ -451,6 +451,7 @@ bool LoopOptions::parse(const std::string& a, Args& args) {
         }
         cd_ref_first = (r == "first");
     } else if (a == "--loop-skip-prefill") skip_prefill = true;
+    else if (a == "--loop-b-kr") transfer_k_rope = true;
     else return false;
     return true;
 }
@@ -781,7 +782,8 @@ bool LoopAdapter::load(const TrunkModel& m, const LoopOptions& o, std::string& e
     };
 
     auto load_lora = [&](const std::string& pfx, bool is_core, int n_in, int n_out,
-                         PermKind pk_a, PermKind pk_b, LoopLoraMat& dst) -> bool {
+                         PermKind pk_a, PermKind pk_b, LoopLoraMat& dst,
+                         std::vector<float>* b_host_out = nullptr) -> bool {
         std::vector<float> a, b, pd, rd;
         int r = 0, ns_slots = 0;
         if (!parse_lora_raw(pfx, is_core, n_in, n_out, pk_a, pk_b, a, b, pd, rd, r, ns_slots)) {
@@ -793,6 +795,7 @@ bool LoopAdapter::load(const TrunkModel& m, const LoopOptions& o, std::string& e
         dst.n_out = n_out;
         dst.r = r;
         dst.active = true;
+        if (b_host_out) *b_host_out = b;
         if (!(dst.a = upload_f16(a.data(), a.size(), err)) ||
             !(dst.b_t = upload_f16_transposed(b.data(), n_out, r, err))) return false;
 
@@ -875,11 +878,32 @@ bool LoopAdapter::load(const TrunkModel& m, const LoopOptions& o, std::string& e
                 return false;
             }
         } else {
+            std::vector<float> k_lora_b;
             if (!load_lora(pfx + ".self_attn.q_proj", is_core, N, H * HD * 2, PERM_NONE, PERM_NONE, ll.attn_q) ||
-                !load_lora(pfx + ".self_attn.k_proj", is_core, N, HKV * HD,  PERM_NONE, PERM_NONE, ll.attn_k) ||
+                !load_lora(pfx + ".self_attn.k_proj", is_core, N, HKV * HD,  PERM_NONE, PERM_NONE, ll.attn_k, &k_lora_b) ||
                 !load_lora(pfx + ".self_attn.v_proj", is_core, N, HKV * HD,  PERM_NONE, PERM_NONE, ll.attn_v) ||
                 !load_lora(pfx + ".self_attn.o_proj", is_core, H * HD, N,    PERM_NONE, PERM_NONE, ll.attn_o)) {
                 return false;
+            }
+            if (o.transfer_k_rope && T > 1 && ll.attn_k.active) {
+                const int n_rot = m.n_rot;
+                const int r = ll.attn_k.r;
+                std::vector<float> b_kr((size_t) HKV * n_rot * r);
+                for (int g = 0; g < HKV; ++g) {
+                    const float* src_g = k_lora_b.data() + (size_t) g * HD * r;
+                    float* dst_g = b_kr.data() + (size_t) g * n_rot * r;
+                    std::memcpy(dst_g, src_g, (size_t) n_rot * r * sizeof(float));
+                }
+                ll.attn_k_rope.n_in = N;
+                ll.attn_k_rope.n_out = HKV * n_rot;
+                ll.attn_k_rope.r = r;
+                ll.attn_k_rope.a = ll.attn_k.a;
+                const int n_slots = is_core ? (T - 1) : 1;
+                for (int p_slot = 0; p_slot < n_slots; ++p_slot) {
+                    ll.attn_k_rope.gate[p_slot] = ll.attn_k.gate[p_slot];
+                }
+                if (!(ll.attn_k_rope.b_t = upload_f16_transposed(b_kr.data(), HKV * n_rot, r, err))) return false;
+                ll.attn_k_rope.active = true;
             }
         }
         if (!load_lora(pfx + ".mlp.up_proj",   is_core, N, FF, PERM_NONE, PERM_NONE, ll.mlp_up) ||
@@ -983,10 +1007,10 @@ bool LoopAdapter::load(const TrunkModel& m, const LoopOptions& o, std::string& e
     }
 
     loaded = true;
-    std::fprintf(stderr, "%s: Looped adapter loaded (%zu/%zu tensors, FP16+pre-fold GDN, core=[%d,%d), coda_loras=%d, T=%d, cd_omega=%.3f ref=%s, gdn_slots=%d, attn_slots=%d, alpha=%.1f)\n",
+    std::fprintf(stderr, "%s: Looped adapter loaded (%zu/%zu tensors, FP16+pre-fold GDN, core=[%d,%d), coda_loras=%d, T=%d, cd_omega=%.3f ref=%s, b_kr=%d, gdn_slots=%d, attn_slots=%d, alpha=%.1f)\n",
                  prog(),
                  used.size(), tmap.size(), core_start, core_end, coda_lora_layers, num_passes,
-                 cd_omega, cd_ref_first ? "first" : "prev", n_gdn_slots, n_attn_slots, lora_alpha);
+                 cd_omega, cd_ref_first ? "first" : "prev", o.transfer_k_rope ? 1 : 0, n_gdn_slots, n_attn_slots, lora_alpha);
     return true;
 }
 
@@ -1056,6 +1080,7 @@ private:
         case Proj::AttnK: return l.attn_k;
         case Proj::AttnV: return l.attn_v;
         case Proj::AttnO: return l.attn_o;
+        case Proj::AttnKRope: return l.attn_k_rope;
         case Proj::FfnUp: return l.mlp_up;
         default: return l.mlp_down;
         }
