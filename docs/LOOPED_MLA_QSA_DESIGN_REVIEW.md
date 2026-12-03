@@ -229,3 +229,54 @@ Evaluate across `<2K`, `2–8K`, and `8–16K` length buckets measuring **KL**, 
 - Looped training VRAM peaks and micro-batch timings above are scaled estimates from Phase B4, not measured runs.
 - Upstream `jasontitus/loopedqwen` benchmark and memory figures (`62.73 GB` H100 @ 2K, dataset counts) are author-reported.
 - The LLA paper itself was not read directly during this review.
+
+---
+
+## 7. 実行ロードマップ概略（次やる流れ 4 ステップ）
+
+コストゼロの実測から順にリスクを潰し、**「そもそも学習が要るか」「ベース MLA 最適化（Phase B5）が先に要るか」** をゲート判定しながら進める：
+
+1. **Step 0a（コード変更ゼロ・既存エンジンだけで実測）**
+   - まだ 1 度も本ベンチを走らせていない `Qwen3.8-27B-QSA-MLA-B4` に現行 `ckpt_200` を載せ、**`T=1 / 2 / 3 × {Full, Skip}`**、`ω=0 vs 0.15`、KV 量子化切替（`--mla-kv-q8` / `--mla-krope-fp16`）を実測する。
+   - 同時に `QSA-GQA`＋`ckpt_200` の **`K/V lora_b` だけをゼロ化**して実行し、「KV LoRA 欠落分の影響」を MLA 誤差から切り分ける。
+2. **Step 0b（PyTorch 検証ハーネス・`G0〜G4` ゲート判定）**
+   - `<2K`（密領域）と `2–8K / 8–16K`（QSA 疎領域）で KL・Top-1・`Δlog p(</think>)` を計測する。
+   - **G0**（PyTorch–エンジン間パリティ KL ≤ `0.008`）→ **G1**（MLA-B4 自体の疎領域健全性）→ **G3**（KV 共有方式：本命 **`Option 2P`** vs 次点 `Option 1 @ T=2`）＋ **`B-kr` ゼロ学習移植** → **G4**（未学習＋`B-kr` だけで十分なら Step 1 学習自体をスキップ）。
+3. **Step 1（G4 未達時のみ・V100×2 対応の条件付き適合学習）**
+   - 凍結区間 `L0〜L23` のアンカー活性と Pass-0 状態を事前キャッシュし、GPU には `L24〜L63 + Head`（`~31 GB`）だけを載せて V100×2（64 GB）で学習する。
+   - **同一 `T`・`ω=0` の QSA-GQA+Loop** を教師、**`T=1` 基準の `Stop-Guard`** を制約にし、Warm-Start＋`B-kr`＋Option A（`q/o/mlp`）を Skip 整合（Prompt 勾配なし / Response `1–2K` のみ勾配＋検証済み Dense `T=3` 軌跡混合）で適合する。
+4. **Step 2（長文仕上げ・エンジン `Option 2P` 実装・出荷判定）**
+   - `4–16K` 実疎プロンプトで仕上げたのち、[`qsa27b_engine.cu`](../engine/src/qsa27b/qsa27b_engine.cu) / [`qsa27b_kernels.cuh`](../engine/src/qsa27b/qsa27b_kernels.cuh) に **`Option 2P`（Prompt 共有・生成のみ独立 KV）** を実装し、1M 空き `≥ 1 GiB`・DFly2 受容率・新設封印テストで最終確認する。
+
+---
+
+## 8. 設計論点：通常最適 MLA (`T=1`) vs Looped 前提 MLA (`T=2/3`) の違いと Phase B5 分岐
+
+Phase B4 は `max_ctx=2048` 密領域・`T=1` 単一パス前提で作られており、**「通常 `T=1` の最適 MLA」自体にも改善余地がある一方、「Looped 前提の最適 MLA」とは以下の 3 点で最適解がずれる**。
+
+### 1. 層別ランク配分 (`alloc_5_6_5_keep59`) の違い
+
+- Phase B4 の配分（`/home/ryu/projects/qsa-mla/configs/b4_rank_alloc.json`: Core 4 層は `L27=256, L31=384, L35=512, L39=512`, 計 `1,664` = 全 `6,144` の `27.1%`）は `T=1` の KL 最小化に基づく。
+- **Looped 前提では重み付けが変わる：**
+  - Core 4 層の潜在近似誤差と `Q4_0` 量子化誤差は `T` 周反復して増幅されるため、**特に `L27=256` がボトルネック**になりやすい。
+  - Option 1（全 Pass 独立）を採る場合、Core 1 ランクあたりの 1M VRAM コストは Prelude/Coda 層の **`T` 倍**重くなるため Core を大きくしにくい。逆に **`Option 2P`（Prompt 共有）を採る場合、長文 Prompt VRAM は Core でも `1×` のまま**なので、`T=1` 最適よりも Core 側（`L27, L31, L35, L39`）へランク予算を厚く振りやすい。
+
+### 2. 凍結 `w_uk` / `w_uv` 基底が張る共分散空間の違い（Opus P1-1 の核心）
+
+- Weight Absorption と Volta WMMA のため推論時は `w_uk` / `w_uv`（`[HKV, R, 192]` / `[HKV, 256, R]`）を凍結する。
+- Opus P1-1 で確認された通り、`T=1` の活性化共分散だけで SVD＋蒸留した B4 の凍結 `w_uk`/`w_uv` は、`Looped v3.1` が学習した K/V LoRA 差分の **`16.8〜29.6%`（ランダム偶然値 `R/1792` と同等）しか張れていない**。
+- **Looped 前提の MLA（または Multi-Pass 共通 MLA）を作る場合：** 最初から **`Pass 0 + Pass 1..T-1` 両方の入力共分散／注意出力を含む混合分布** で SVD 初期化（Weighted Procrustes / データ共分散重み付き SVD）と QAT 蒸留を行うことで、`T=1` 性能をほぼ落とさずに `Looped` 側が求める `K_nope`/`V` 空間を凍結 `w_uk`/`w_uv` 自体へ織り込める。
+
+### 3. QSA 疎アテンション（`> 2,048` トークン）未最適化の残課題
+
+- Phase B4 は `/home/ryu/projects/qsa-mla/scripts/train_phase2_b4.py` (`:199`) の Dense `is_causal=True` SDPA（`max_ctx=2048`）のみで蒸留されており、**`>2,048` トークンの QSA Top-512 疎アテンション下では `T=1` でもまだ最適化されていない**。
+- 疎選択時は Top-512 ブロックだけにソフトマックス重みが集中するため、全トークン平均 MSE とは誤差の効き方が変わる（G1 ゲートで直確認する対象）。
+
+### 4. Phase B5 への 2 戦略とゲート連動の判断基準
+
+| 戦略 | 設計方針 | メリット | デメリット / リスク |
+| --- | --- | --- | --- |
+| **戦略 X（本命・推奨）**<br>**共通ベース Phase B5（Sparse + Multi-Pass 共分散 MLA）** | `T=1` 単体でも B4 を上回り（`>2K` QSA 疎領域対応）、かつ Core `w_uk`/`w_uv` が Pass `0..T-1` 共分散も張る **1 本の MLA ベース** を構築 | モデル 1 本で **`T=1` 高速モード（~80 t/s）** と **`T=2/3` Looped** をフラグ切替可能 | 単体 `T=1` 特化より基底容量をわずかに Pass 1..2 へ割く分、極小幅のトレードオフ余地あり |
+| **戦略 Y**<br>**Looped 専用 MLA + 同時最適化** | `T=1` 互換を割り切り、`T=3` 前提でランク配分・`w_uk`/`w_uv`（`o_proj` マージ含む）・Looped アダプタを端から同時最適化 | `T=3` 単体の理論上限精度が最も高い | GGUF モデルが **`T=1` 用と `T=3` 用の 2 本管理** になり `T=1` フォールバック不可 |
+
+**判断ルール：** まず Step 0a と Step 0b（特に **G1：MLA-B4 疎領域健全性** と **G4：`B-kr` 移植後の QSA-GQA+Loop 対比劣化幅**）を測る。**G1 で MLA ベースの疎領域劣化が見つかった場合、または G4 で Core 凍結基底の表現力不足がボトルネックと確認された場合**に、Step 1（Looped 単独調整）へ進む前段階として **戦略 X（Phase B5：Sparse + Multi-Pass 共分散 MLA 化）** を実施する。
