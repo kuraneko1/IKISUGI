@@ -167,6 +167,12 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-22-rtx4070-inkling2-262k](2026-11-22-rtx4070-inkling2-262k/) | Inkling-2-Mini on RTX 4070 (12 GB): 262K Q8KV (DSpark OFF) Optimization & Roofline | 3 |
 | [2026-11-22-v100-inkling2-800k](2026-11-22-v100-inkling2-800k/) | Inkling-2-Mini on V100 (32GB): 800K (~819,000) Sweep, Kernel Optimizations & 1M Native Capacity | 3 |
 
+## 2026-12
+
+| Folder | What | Files |
+| --- | --- | ---: |
+| [2026-12-03-qwen27b-4model-duel](2026-12-03-qwen27b-4model-duel/) | Qwen3.8-27B 4モデル対決ベンチマーク全記録（QSA有無 × Prefill Loop有無） | 5 |
+
 ## Loose files
 
 | File |
