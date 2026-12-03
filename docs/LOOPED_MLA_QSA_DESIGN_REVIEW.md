@@ -427,3 +427,9 @@ Phase B4 は `max_ctx=2048` 密領域・`T=1` 単一パス前提で作られて�
 2. **`B-kr` 併用効果（`C12` vs `C9`, `C13` vs `C11`）**: 推論レイテンシ・DFly2（`mean_tau=2.000`, `28.30 tok/s`）を一切損なわず一貫して小幅改善し、`C13` で `C9 → C10` ギャップの **`24.5%`（ALL `0.0340`）**・**`27.7%`（8–16K `0.0573` / `84.67%`）** を回復した。
 3. **`T=2` 運用優位性（`C14` vs `C13`）**: `C14`（`T=2`）は `C13`（`T=3`）と同等の `ALL FKL = 0.0341`・上回る `8–16K`（`0.0570` / `84.79%`）・小さい `</think>` バイアス（`+0.8384 / 0.9665`）を示しつつ、評価時間も短く（`203.4 s` vs `213.0 s`）1M 空き VRAM も最大（`5.60 GiB`）となる。
 4. **次マイルストーン**: 残差の主因である共有プロンプト部の `Q4/Q8` 誤差・`L39` 低ランク残差（`0.148–0.160`）・`</think>` 正バイアス（`+0.84–0.85`）を解消するため、予定通りネイティブ CUDA 適応学習（`strata-loop-train` による `EC-MLA` + `Stop-Guard`、必要に応じ `≤512K` 用 `Q8/FP16` ベース選択）へ進む。
+
+---
+
+## 12. ネイティブ CUDA 適応学習（`strata-loop-train`）設計書
+
+Stage 1 適応学習（`EC-MLA` + `Stop-Guard` + `L39` パス収縮 MSE）の PyTorch 非使用ネイティブ CUDA 実装設計書を [STRATA_LOOP_TRAIN_DESIGN.md](STRATA_LOOP_TRAIN_DESIGN.md) にまとめた（2×V100 ライブ FIFO 蒸留、`ckpt_200.safetensors` 完全互換 `62.85M` パラメータ、GDN 16-step BF16 チェックポイント BPTT、Sparse MLA 窓限定逆伝播、`Gemm::dequant_to_f16` 再利用、`MODEL_ADDITION_RULES.md` 準拠）。
