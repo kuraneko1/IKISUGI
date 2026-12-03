@@ -6,7 +6,7 @@
 // reader, the geometry and the layout tables know both.  The ENGINE runs only the families `model_family_runs`
 // names; a recognised family it does not run yet is refused with `model_family_not_supported`, not mis-run.
 //
-// This header and gguf_reader.hpp (`model_family`, `model_variant`) are the ONE place a model is identified, before any
+// This header and gguf_reader.hpp (`classify_model`) are the ONE place a model is identified, before any
 // GPU allocation (docs/MODEL_ADDITION_RULES.md, rule 1).  tools/check_model_boundaries.py reads the enums and the
 // switches below; a variant's name starts with its family's name (ModelFamily::Qwen35 -> ModelVariant::Qwen35Dense).
 //
@@ -119,8 +119,8 @@ inline std::string model_family_not_supported(ModelFamily f) {
     if (f == ModelFamily::Unknown) return "this is not a model family Strata knows";
     if (f == ModelFamily::GigaChat4 || f == ModelFamily::Qwen35)
         return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-               "') is recognised, but this engine path does not run it: the family is run by standalone engines of its "
-               "own. Use the one for this model, or a Qwen3.8-Flash-Next model file";
+               "') is recognised, but this build does not run it here; `strata --families` lists the architectures it "
+               "runs. Use a Qwen3.8-Flash-Next model file";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
            "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";

@@ -14,19 +14,21 @@
 │
 ├─ Q2. trunk は同じで、attention / KV などの計算機構が違う?  (Dense / QSA v2 FP16 / QSA v2 MLA)
 │     └─ はい → Class B (Pattern A): 機構ごとに独立 family
-│                本当に共通な部品だけを engine/src/<trunk>_common/ に置く
+│                共通部品だけを engine/src/<trunk>_common/ (例 qwen35_common) と
+│                engine/src/<subfamily>_common/ (例 qsa_common) に置く
 │
 ├─ Q3. 既存モデルに任意で足す機能?  (Looped Adapter、DFly2、Built-in MTP)
 │     └─ はい → Class C: 自己完結したヘッダ / モジュール。無効時はコスト 0、出力 bit 一致
+│                複数 family で使うなら engine/src/adapters/
 │
 └─ どれでもない (重みや量子化が違うだけ) → コードは増やさない。
-      `model_family` / `model_variant` の判定と既存 family の guard が通ることだけを確認する
+      `classify_model` の判定と既存 family の guard が通ることだけを確認する
 ```
 
 | ルール | 一行でいうと | 強制手段 |
 | --- | --- | --- |
 | [1](#rule-1-モデル判定は一箇所一回矛盾は即失敗) | モデル判定は一箇所で一回。未知・矛盾は GPU 確保前に失敗 | `model_family_test`、registry 検査、レビュー |
-| [2](#rule-2-カーネルはモデルを知らない) | CUDA/HIP カーネルはモデル名を知らない | kernels 検査 |
+| [2](#rule-2-カーネルはモデルを知らない) | `__global__` / `__device__` の device コードはモデル名を知らない | kernels 検査、レビュー |
 | [3](#rule-3-三層の分離境界-pattern-a) | family は別ディレクトリ・別ライブラリ・別バイナリ | includes 検査、レビュー |
 | [4](#rule-4-既存モデルを退行させない) | 既存モデルの hot path に分岐を足さない。共有部の変更は実測 | `tools/check_cuda_spills.py`、実測、レビュー |
 | [5](#rule-5-完了の定義) | 完了の定義 (a)〜(e) を全部満たす | PR チェックリスト |
@@ -51,38 +53,59 @@ python3 tools/check --only model-boundaries
 | THE FAMILY SWITCH | `engine/src/program/generate.cpp` の `main()` 冒頭の分岐。family を選ぶ唯一の場所 |
 | trunk | attention 機構に依存しない共通部分 (GDN、FFN、正規化、残差、埋め込み、LM head) |
 
-名前の注意: `engine/src/qwen35/` (実行ファイル `strata-q36`) は architecture `qwen35moe` (Qwen3.6-35B-A3B) のエンジンです。GGUF の architecture `qwen35` は Qwen3.8-27B で、`ModelFamily::Qwen35` に対応します。
+名前の注意: `engine/src/qwen35/` (実行ファイル `strata-q36`) は architecture `qwen35moe` (Qwen3.6-35B-A3B) のエンジンです。GGUF の architecture `qwen35` は Qwen3.8-27B で、`ModelFamily::Qwen35` に対応します。ビルドマクロも同じです。
+
+| マクロ | dispatch するもの |
+| --- | --- |
+| `STRATA_HAVE_QWEN35` | 歴史的な名前。`ModelFamily::Qwen35Moe` (`qwen35moe`) → `strata::qwen35::run`。architecture `qwen35` のことではない |
+| `STRATA_HAVE_INKLING2` | `ModelFamily::Inkling2` → `strata::inkling2::run` |
+| `STRATA_HAVE_QWEN27B_DENSE` (新規) | `ModelVariant::Qwen35Dense` → `strata::qwen27b_dense::run` |
+| `STRATA_HAVE_QSA27B` (新規) | `ModelVariant::Qwen35Qsa` (と暫定で `Qwen35QsaMla`) → `strata::qsa27b::run` |
+| `STRATA_HAVE_GIGACHAT4` (新規) | `ModelFamily::GigaChat4` → `strata::gigachat4::run` |
 
 ## Rule 1: モデル判定は一箇所・一回、矛盾は即失敗
 
 - すべてのモデルは **GPU メモリを確保する前に一回だけ** 判定します。判定コードは次の二つのヘッダだけに置きます。
   - [engine/include/strata/artifact/model_family.hpp](../engine/include/strata/artifact/model_family.hpp): `ModelFamily`、`ModelVariant`、`model_family_from_arch`、名前と title
-  - [engine/include/strata/artifact/gguf_reader.hpp](../engine/include/strata/artifact/gguf_reader.hpp): `model_family`、`check_architecture`、`classify_model_variant`、`model_variant`
+  - [engine/include/strata/artifact/gguf_reader.hpp](../engine/include/strata/artifact/gguf_reader.hpp): `classify_model` (入口)、`model_family`、`check_architecture`、`model_variant`
 - 判定の根拠は GGUF の metadata と tensor 名の **両方** です。ファイル名、`general.name`、コマンドライン引数から推測してはいけません。
-- 未知の architecture、足りないキー、metadata と tensor の矛盾は、`cudaMalloc` より前に理由を出して終了します。既定値で埋めて続行してはいけません。
+- 未知の architecture、足りない必須キー、metadata と tensor の矛盾は、`cudaMalloc` より前に理由を出して終了します。必須キーを既定値で埋めて続行してはいけません。
+- キーが無いことに意味があるのは次の一つだけです: `<arch>.nextn_predict_layers` が無ければ **0** (MTP block なし)。llama.cpp の converter は `--no-mtp` でこのキーを書きません。エンジンの既定値も **0** にします。`engine/src/qsa27b/qsa27b_engine.cu` の `load_model` は既定値が 1 で、これは導入時点の負債です。Stage 2 で `qsa27b` と `qwen27b_dense` の両方を 0 にします。
 - `general.architecture` を確認せずに metadata の接頭辞を固定すること (`const std::string p = "qwen35.";`) は **禁止** です。
-- 分割 GGUF は `GgufModel::open` で全 shard を開いて判定します。metadata は shard 1 だけ、tensor は別の shard にだけある場合があります。
-- THE FAMILY SWITCH と `strata --families` は常に一致させます。`model_variant` の例外を `catch` で握りつぶしてはいけません。
+- 分割 GGUF は全 shard を開いて判定します (`classify_model` がそうします)。metadata は shard 1 だけ、tensor は別の shard にだけある場合があります。
+- THE FAMILY SWITCH と `strata --families` は、`STRATA_HAVE_*` のどの組み合わせでも一致させます。
+- 判定のエラーを捨ててはいけません。`classify_model` / `model_variant` は例外を投げず、答えと `err` を返します。空の `catch`、使われない戻り値、`Refused` で `return 2` しない switch は検査で失敗します。
 
-`qwen35` (Qwen3.8-27B) の判定表です。キーと tensor 名は実ファイルの header で確認したものです。
+`classify_model(path, family, variant, err)` の答えは三つです。
 
-| Variant | metadata | tensor |
+| 答え | 意味 | 呼ぶ側 |
 | --- | --- | --- |
-| `Qwen35Dense` | `qwen35.attention.indexer.*` も `qwen35.attention.mla_kv_lora_rank` も無い | `blk.N.indexer.*` が無く、`blk.N.attn_k.weight` / `attn_v.weight` を持つ |
-| `Qwen35Qsa` | `qwen35.attention.indexer.head_count` / `key_length` (> 0) | `blk.N.indexer.{q_proj,k_proj,q_norm,k_norm}.weight`、`k_norm.pre_weight` |
-| `Qwen35QsaMla` | 上に加えて `qwen35.attention.mla_kv_lora_rank` > 0 | 上に加えて `blk.N.{attn_kv_a_mqa,attn_k_b,attn_v_b,attn_k_rope}.weight` |
+| `ModelCheck::Identified` | `family` と `variant` が決まった | dispatch する |
+| `ModelCheck::Unreadable` | 開けない、または GGUF ではない (pack フォルダなど) | 今までどおり、option の検査が報告する |
+| `ModelCheck::Refused` | GGUF だが動かしてはいけない。未知の architecture、壊れた header、足りない shard、guard の不合格、variant として不完全 | `strata: <err>` を stderr に出して `return 2` |
 
-拒否する矛盾:
+`qwen35` (Qwen3.8-27B) の判定表です。キーと tensor 名は実ファイルの header で確認したものです。N は trunk の full attention 層 (`(N + 1) % full_attention_interval == 0`、`N < block_count - nextn_predict_layers`) の **すべて** です。
 
-| 状態 | 理由 |
+| Variant | metadata (必須) | 各 N の tensor (必須) |
+| --- | --- | --- |
+| `Qwen35Dense` | なし | `blk.N.{attn_k,attn_v}.weight` |
+| `Qwen35Qsa` | `qwen35.attention.indexer.{head_count,key_length,top_k}` がすべて > 0 | 上の 2 つと `blk.N.indexer.{q_proj,k_proj,q_norm,k_norm}.weight`、`blk.N.indexer.k_norm.pre_weight` |
+| `Qwen35QsaMla` | indexer の 3 つと `qwen35.attention.mla_kv_lora_rank` > 0 | indexer の 5 つと `blk.N.{attn_kv_a_mqa,attn_k_b,attn_v_b,attn_k_rope}.weight`。`attn_k` / `attn_v` は **無い** |
+
+機構のキーか tensor が一つでもあれば、その variant とみなし、その variant の **全部** を要求します。indexer のキーに既定値はありません。キーが無い indexer tensor は拒否します。MTP block (`blk.64`) はどの variant でも普通の `attn_k` / `attn_v` を持ちます。
+
+拒否するもの:
+
+| 状態 | 例 |
 | --- | --- |
-| MLA rank があるのに indexer が無い | MLA は QSA の上でだけ動く |
-| MLA rank があるのに MLA tensor が無い | 読み込みの途中で失敗する |
-| MLA tensor があるのに rank が無い、または 0 | GQA と誤判定される |
-| indexer のキーがあるのに indexer tensor が無い | 読み込みの途中で失敗する |
-| 分割 GGUF の一つの shard だけで判定しようとした | Dense と誤判定される |
+| 必須の tensor やキーが一つでも足りない | MTP だけの sidecar (`blk.64` のみ)、一部の層だけの indexer、`indexer.top_k` が無い |
+| 同じ層に MLA と `attn_k` / `attn_v` が両方ある、または層ごとに混在 | `blk.7.attn_k.weight` と `blk.7.attn_kv_a_mqa.weight` |
+| 表に無い indexer / MLA tensor がどこかにある | `blk.3.indexer.bogus`、`blk.64.indexer.q_proj.weight`、GDN 層の indexer |
+| MLA tensor があるのに rank が無い、または rank があるのに indexer が無い | MLA は QSA の上でだけ動く |
+| 層の分け方が合わない | 65 block で `nextn_predict_layers` が無い、`recurrent_layers` が interval と違う |
+| layer tensor が無い、分割 GGUF の一つの shard だけ | metadata だけのファイル |
 
-indexer tensor があってキーが無いファイルは `Qwen35Qsa` です (エンジンがキーの既定値を持ちます)。layer tensor を一つも持たない header だけのファイルはキーで判定します。
+trunk の残りの tensor (GDN、FFN、正規化) はこの判定では数えません。エンジンの loader が確保の前に確認します。
 
 **禁止** (導入時点の負債: `engine/src/qsa27b/qsa27b_engine.cu` の `load_model`):
 
@@ -96,32 +119,61 @@ m.mla_rank = get_u("attention.mla_kv_lora_rank", 0);
 if (m.mla_rank > 0) { m.is_mla = true; }                  // 判定が読み込みの中にあり、以後の全処理に分岐が広がる
 ```
 
-**準拠** (判定は THE FAMILY SWITCH で一回。移行後の形を示す例です):
+**準拠** (判定は THE FAMILY SWITCH で一回。移行後の形を示す例です。`tools/test_check_model_boundaries.py` がこのコードを検査に通します):
 
 ```cpp
-// engine/src/program/generate.cpp, THE FAMILY SWITCH: GPU に触る前
-if (fam == strata::ModelFamily::Qwen35) {
-    const strata::GgufModel model = strata::GgufModel::open(argv[i + 1]);   // 全 shard
-    const std::string err = strata::check_architecture(model.meta());
-    if (!err.empty()) { std::fprintf(stderr, "strata: %s\n", err.c_str()); return 2; }
-    switch (strata::model_variant(model)) {                                 // 矛盾は例外。握りつぶさない
-#if defined(STRATA_HAVE_QWEN27B)
-    case strata::ModelVariant::Qwen35Dense: return strata::qwen27b_dense::run(argc, argv);
+// engine/src/program/generate.cpp: THE FAMILY SWITCH (GPU に触る前)
+for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
+    strata::ModelFamily fam;
+    strata::ModelVariant variant;
+    std::string err;
+    if (strata::classify_model(argv[i + 1], fam, variant, err) == strata::ModelCheck::Refused) {
+        std::fprintf(stderr, "strata: %s\n", err.c_str());
+        return 2;
+    }
+#if defined(STRATA_HAVE_QWEN35)   // qwen35moe
+    if (fam == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_INKLING2)
+    if (fam == strata::ModelFamily::Inkling2) return strata::inkling2::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_GIGACHAT4)
+    if (fam == strata::ModelFamily::GigaChat4) return strata::gigachat4::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_QWEN27B_DENSE)
+    if (variant == strata::ModelVariant::Qwen35Dense) return strata::qwen27b_dense::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_QSA27B)
-    case strata::ModelVariant::Qwen35Qsa:   return strata::qsa27b::run(argc, argv);
+    if (variant == strata::ModelVariant::Qwen35Qsa || variant == strata::ModelVariant::Qwen35QsaMla)
+        return strata::qsa27b::run(argc, argv);
 #endif
-    default: std::fprintf(stderr, "strata: this build has no engine for this model\n"); return 2;
+    if (fam == strata::ModelFamily::Qwen35 || fam == strata::ModelFamily::GigaChat4) {
+        std::fprintf(stderr, "strata: this build has no engine for %s\n", argv[i + 1]);
+        return 2;
     }
+    break;
 }
 ```
 
-standalone の `strata-<family>` も、同じ `check_architecture` / `model_variant` を自分の入口で呼びます。自分の variant でなければ拒否します。
+- dispatch の条件は `==` か `case` で書きます。`!=`、否定、`else` だけの分岐、`default:` からの dispatch は検査で失敗します。
+- dispatch した family の `ModelVariant` は、すべてどれかのエンジンに割り当てます。
+- エンジンは `--model` と同じ意味で `--native` を受け取ります。switch は両方を見て、`argv` をそのまま渡すからです。`engine/src/qsa27b/qsa27b_engine.cu` は導入時点で `--native` を受け取りません。配線のときに足します。
+- standalone の `strata-<family>` も、自分の入口で `classify_model` を呼びます。自分の variant でなければ拒否します。
 
 ## Rule 2: カーネルはモデルを知らない
 
-- `__global__` カーネル、`__device__` 関数、`*_kernels.cuh` は、モデルの種類を表す名前を template 引数・関数引数に取ってはいけません。カーネル本体でモデルの種類による分岐もしてはいけません。
-- 禁止する名前: `is_dense`、`is_qsa`、`is_mla`、`has_qsa`、`has_mla`、`use_qsa`、`use_mla`、`use_dense`、`is_qwen35`、`is_gigachat`、`ModelFamily`、`ModelVariant`、`model_family`、`model_variant`、その大文字 (`IS_MLA`) と camelCase (`isMla`、`kUseMla`)。`arch`、`family`、`variant` を意味する整数で渡すことも同じ違反です。
+- device コードは、モデルの種類を表す名前を template 引数・関数引数に取ってはいけません。本体や、その `#if` で分岐してもいけません。
+- device コードとは、`__global__` カーネル、`__device__` 関数、そのどちらかに展開されるマクロ (`STRATA_HD`、`FNX_HD` など) が付いた関数、`*_kernels.cuh` の全体です。
+
+| 検査する名前 | 例 |
+| --- | --- |
+| 語幹 `is_` / `has_` / `use_` + `dense` / `qsa` / `mla` / `qwen…` / `gigachat…` / `inkling…`。名前の途中でも、camelCase でも、大文字でも | `is_dense`、`is_qsa`、`is_mla`、`has_qsa`、`has_mla`、`use_qsa`、`use_mla`、`use_dense`、`is_qwen35`、`is_gigachat`、`is_mla_layer`、`kUseMla`、`STRATA_IS_MLA` |
+| 型と識別子 | `ModelFamily`、`ModelVariant`、`model_family`、`model_variant`、`model_arch`、`model_kind`、`model_type`、`model_id`、`family`、`arch` |
+| フラグとしての `mla` / `dense` / `qsa` (`bool`・整数の宣言、`if` / `while` / `?:` の条件) | `template <bool MLA>`、`bool dense`、`if constexpr (kMla)` |
+| device コードがあるファイルの `#if` / `#ifdef` | `#if STRATA_IS_MLA`、`#ifdef IS_DENSE`、`#if MLA` |
+
+- `variant` だけの名前は機械検査しません。カーネル自身の実装の選択にも使う語だからです (`engine/src/kernels/cuda/dflash2.cu` の `attn_part_kernel` の bench 用引数)。`variant` や `mode` がモデルを意味するなら違反で、レビューで確認します。
 - カーネルが表すのは数学的なアルゴリズムと tensor の layout だけです。モデルの選択はホスト側で「どのカーネルを起動するか」で表します。
 - layout、形、index を表す名前は正当です: `mla_rank`、`qsa_idx`、`n_qsa`、`n_gdn`、`use_q8`、`krope_q8`、`top_k`、`n_rot`。
 
@@ -144,7 +196,7 @@ __global__ void k_gqa_block_attn(const __half* k, const __half* v, const int32_t
 __global__ void k_latent_block_attn(const uint8_t* c_kv, int mla_rank, bool use_q8, const int32_t* top_blocks, int n_blocks);
 ```
 
-検査は template 引数、関数引数、カーネル本体、`*_kernels.cuh` 全体を読みます。コメントと文字列は無視します。allowlist はありません。
+検査は template 引数、関数引数、本体の終わりまで、マクロの定義、`#if` の条件を読みます。コメントと文字列は無視します。allowlist はありません。ホスト関数の引数と本体は対象外です (`*_kernels.cuh` の中を除く)。
 
 ## Rule 3: 三層の分離境界 (Pattern A)
 
@@ -153,10 +205,13 @@ __global__ void k_latent_block_attn(const uint8_t* c_kv, int mla_rank, bool use_
 - `engine/src/<family>/`、静的ライブラリ `strata_<family>`、実行ファイル `strata-<family>`、THE FAMILY SWITCH の一行を新しく作ります。
 - 既存 family のエンジンは **一行も変更しません**。family をまたぐ `#include` は **0** です。
 - 共有してよいのは次だけです。
-  - `engine/src/{artifact,core,quant,prefill,kernels,plan,program,spec,ngram,platform,image,split,hip_compat}/`
-  - `engine/include/strata/` (ただし他 family の `engine/include/strata/<family>/` は除く)
-- 共有ディレクトリは family を include しません。例外は dispatch のための `engine/src/program/` → `engine/include/strata/<family>/engine.hpp` だけです。
+  - `engine/src/{artifact,core,quant,prefill,kernels,plan,spec,ngram,platform,image,split,hip_compat}/`
+  - `engine/src/adapters/` (Class C)、`engine/src/*_common/` (Class B)
+  - `engine/include/` (ただし他 family の `engine/include/strata/<family>/` は除く)
+- 共有コードは family を include しません。`engine/src/` や `engine/include/` の直下に置いたファイルも共有コードです。拡張子は問いません (`.ipp`、`.def`、`.inc` も読みます)。
+- `engine/src/program/` は dispatcher です。例外として `engine/include/strata/<family>/` の公開ヘッダを include できます。その代わり、`engine/src/program/` の外からは **誰も** include できません。
 - 共有リストにも `*_common` にも当てはまらない `engine/src/` の新しいディレクトリは、自動的に family とみなします。
+- 新しい family は `tools/check_model_boundaries.py` の `FAMILY_MODELS` に、動かす `ModelFamily` / `ModelVariant` を一行で書きます。switch はそれ以外へ dispatch できません。
 
 ### Class B: 同じ trunk、違う attention / 計算機構 (Pattern A が標準)
 
@@ -165,6 +220,7 @@ __global__ void k_latent_block_attn(const uint8_t* c_kv, int mla_rank, bool use_
 | 置き場所 | 中身 |
 | --- | --- |
 | `engine/src/<trunk>_common/` (例 `engine/src/qwen35_common/`) | attention に依存しない部品だけ: GDN、FFN、正規化、埋め込み、LM head、重みの読み込み補助 |
+| `engine/src/<subfamily>_common/` (例 `engine/src/qsa_common/`) | 一部の family だけが共有する部品。例: `qsa27b` と将来の `qsa27b_mla` が共有する indexer と block 選択のカーネル |
 | `engine/src/<family>/` (例 `qwen27b_dense`、`qsa27b`) | その機構の attention、KV の確保、prefill / decode のループ、カーネル |
 | 実行ファイル (例 `strata-qwen27b`、`strata-qsa27b`) | family ごとに一つ |
 
@@ -195,15 +251,31 @@ namespace strata::qwen35_common { void gdn_layer(/* ... */); void ffn_layer(/* .
 #include "../qwen35_common/trunk.cuh"
 kc[i] = (__half*) dalloc(...);
 
-// engine/src/<MLA family>/<MLA family>_engine.cu   latent KV だけを知る
+// engine/src/qsa27b_mla/qsa27b_mla_engine.cu       latent KV だけを知る
 #include "../qwen35_common/trunk.cuh"
+#include "../qsa_common/indexer_kernels.cuh"
 mla_c_kv[i] = (uint8_t*) dalloc(...);
 ```
 
+#### Stage 2 の範囲 (決定事項)
+
+| 対象 | Stage 2 でやること |
+| --- | --- |
+| `strata-qwen27b` (`engine/src/qwen27b_dense/`) | `strata-qsa27b` から完全に分ける。`engine/src/qwen35_common/` と `engine/src/adapters/` を使い、`engine/src/qsa27b/` は include しない |
+| `strata-qsa27b` (`engine/src/qsa27b/`) | `Qwen35Qsa` を担当する。以前からある `Qwen35QsaMla` の互換は **暫定で** 残す |
+| `qsa27b_mla` (`strata-qsa27b-mla`) | Stage 2 では作らない。後続の作業で `engine/src/qsa_common/` と一緒に分ける |
+
+- 暫定期間中、`engine/src/qsa27b/` に新しい `is_mla` を **一つも** 足してはいけません。`grep -c is_mla engine/src/qsa27b/qsa27b_engine.cu` は 23 から減るだけです。
+- `*_common` と `engine/src/adapters/` に `is_mla` を持ち込んではいけません。
+- これはホスト側の分岐なので機械検査の対象外です。レビューで数を確認します。
+
 ### Class C: 直交する任意の adapter
 
-- Looped Adapter (`engine/src/qsa27b/looped_adapter.cuh`)、DFly2 (`engine/src/qsa27b/dfly2_drafter.cuh`)、Built-in MTP がこの例です。
+- Looped Adapter、DFly2、Built-in MTP がこの例です。
 - 自己完結したヘッダ / モジュールに置きます。読み込みも、状態も、カーネルもその中です。
+- 一つの family だけが使うなら、その family のディレクトリに置きます。複数の variant や family が使うなら `engine/src/adapters/` に置きます。
+- `engine/src/adapters/` が include できるのは `engine/src/{adapters,core,kernels}/`、`engine/src/*_common/`、`engine/include/` (family の公開ヘッダを除く) だけです。family のファイルは **include できません**。
+- adapter が必要とするカーネルは trunk のカーネルです。`<trunk>_common/` に置き、attention 専用のヘッダには依存しません。今の `engine/src/qsa27b/looped_adapter.cuh` と `dfly2_drafter.cuh` は `qsa27b_kernels.cuh` を include しています。`engine/src/adapters/` へ移すときは、使っているカーネルを先に `engine/src/qwen35_common/` (QSA 専用なら `engine/src/qsa_common/`) へ移します。
 - 無効なときは、確保 0 byte、起動カーネル 0、hot path の追加分岐 0 で、出力は baseline と bit 一致です。
 - adapter は variant ではありません。`ModelVariant` に足さず、明示的なフラグ (`--loop-adapter`、`--dfly2`) で有効にします。
 
@@ -247,14 +319,27 @@ cmake --build /tmp/strata-cpu-check --target model_family_test
 
 | 検査 | 違反になるもの | allowlist |
 | --- | --- | --- |
-| includes | family から別 family、共有部や `*_common` から family への `#include`。相対、repo 相対、`<...>`、symlink、`-I` 経由を含む | なし |
-| kernels | Rule 2 の名前 | なし |
-| registry | `strata-<family>` が THE FAMILY SWITCH に無い、マクロ未定義で dispatch が消えている、`model_family.hpp` の表の不整合、`--families` と switch の不一致 (family を一つ外した build も含む) | `LEGACY_DISPATCH_ALLOWLIST` |
+| includes | family から別 family、共有コード・`*_common`・`adapters` から family、dispatcher の外から `engine/src/program/`、`adapters` から許可外への `#include`。相対、repo 相対、`<...>`、symlink、`-I` 経由、任意の拡張子、`engine/src` の外を経由したものを含む | なし |
+| kernels | Rule 2 の表の名前 | なし |
+| registry: 登録 | `model_family.hpp` の表の不整合、`FAMILY_MODELS` に無い family、知らない `strata-*` 実行ファイル | なし |
+| registry: dispatch | `!=`・否定・`else`・`default:` からの dispatch、`FAMILY_MODELS` と違う family / variant / 名前空間、どのエンジンにも割り当てられていない variant、マクロが無くて compile されない dispatch | なし |
+| registry: `--families` | `STRATA_HAVE_*` の全組み合わせのどれかで、`--families` と switch が違う | なし |
+| registry: エラー | `classify_model` / `model_variant` を囲む、エラーを返さない `catch`、使われない戻り値、`Refused` で `return 2` しない switch | なし |
+| registry: 未配線 | `strata-<family>` の dispatch が **まったく無い** | `LEGACY_DISPATCH_ALLOWLIST` |
 
 - `LEGACY_DISPATCH_ALLOWLIST` に入れてよいのは、このルールより前からある負債だけです。導入時点では `strata-gigachat4` と `strata-qsa27b` の二つで、どちらも専用バイナリからしか起動できません。
-- allowlist は **縮むだけ** です。追加は禁止です。dispatch を配線した項目が残っていると、それ自体が違反になります。
-- 検査が見ないもの: ホスト側 (`.cu` の通常関数) の `if (is_mla)`、他 family の実装のコピー、hot path の分岐、数値の一致。これらはレビューで確認します。
+- allowlist は **縮むだけ** です。上限の名前は `tools/test_check_model_boundaries.py` に文字どおり書いてあります。dispatch を配線した項目、存在しない実行ファイルの項目が残っていると、それ自体が違反になります。壊れた dispatch は allowlist では隠れません。
 - 検査を通すための改名 (`is_mla` → `mode == 2`) は Rule 2 / Rule 3 の違反です。
+
+機械では検査せず、レビューで確認するもの:
+
+| ルール | レビューで確認すること |
+| --- | --- |
+| 1 | `gguf_reader.hpp` の外での判定、`"qwen35."` のような固定の接頭辞、エンジンが確保の前に guard を呼んでいること |
+| 2 | モデルを意味する `variant` / `mode` などの中立な名前 |
+| 3 | ホストコードの `if (is_mla)` (層ループ、KV 確保、prefill / decode)、family 間のコードのコピー、CMake のリンクと source の共有、adapter が無効なときのコスト 0 |
+| 4 | 既存モデルの hot path の分岐、parity、spill、速度 |
+| 5 | `terminal/serve` の config、実モデルでの確認 |
 
 ## PR / レビュー用チェックリスト
 
@@ -266,11 +351,12 @@ Class: A (architecture/trunk) / B (same trunk, other mechanism) / C (optional ad
 
 - [ ] Rule 1: classified once, before any GPU allocation, in model_family.hpp + gguf_reader.hpp
 - [ ] Rule 1: unknown / contradictory GGUFs refused with the reason; no hardcoded metadata prefix without an architecture check
-- [ ] Rule 1: THE FAMILY SWITCH and `strata --families` agree; no exception from model_variant swallowed
-- [ ] Rule 2: no model identity in kernel template/function parameters or bodies
+- [ ] Rule 1: THE FAMILY SWITCH and `strata --families` agree; classify_model's Refused returns 2, no error swallowed
+- [ ] Rule 1: the engine accepts --native as --model; an absent nextn_predict_layers is 0
+- [ ] Rule 2: no model identity in __global__ / __device__ template or function parameters, bodies or #if conditions
 - [ ] Rule 3: own directory + static library + strata-<family>; zero cross-family #include
-- [ ] Rule 3 (B): only attention-agnostic code in <trunk>_common; no is_dense / is_mla branches in loops, KV, prefill, decode
-- [ ] Rule 3 (C): disabled = 0 bytes, 0 launches, bit-identical baseline
+- [ ] Rule 3 (B): only attention-agnostic code in <trunk>_common; no new is_dense / is_mla branch in loops, KV, prefill, decode
+- [ ] Rule 3 (C): disabled = 0 bytes, 0 launches, bit-identical baseline; shared by families = engine/src/adapters
 - [ ] Rule 4: no new branch in an existing model's hot path
 - [ ] Rule 4: shared code touched? per affected model: cos >= 0.9999, greedy tokens equal, 0 bytes spill, before/after speed
 - [ ] Rule 5: synthetic GGUF test in engine/tests/core; `model_family_test --real` on the real file

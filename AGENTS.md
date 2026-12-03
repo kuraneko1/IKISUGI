@@ -69,19 +69,23 @@ Read **[docs/MODEL_ADDITION_RULES.md](docs/MODEL_ADDITION_RULES.md)** before you
 a variant or an adapter). These are not negotiable:
 
 1. **One identification point, fail fast.** A model is classified once, before any GPU allocation, in
-   `engine/include/strata/artifact/model_family.hpp` + `gguf_reader.hpp`, from GGUF metadata and tensor names. Unknown or
-   contradictory files are refused. No hardcoded metadata prefix without an architecture check. THE FAMILY SWITCH
-   (`engine/src/program/generate.cpp`) and `strata --families` stay in step.
-2. **Kernels do not know models.** No `is_mla`, `is_dense`, `ModelFamily`, ... in a `__global__` / `*_kernels.cuh` template
-   or function parameter, or in a kernel body.
+   `engine/include/strata/artifact/model_family.hpp` + `gguf_reader.hpp` (`classify_model`), from GGUF metadata and tensor
+   names. Unknown, incomplete or contradictory files are refused: `strata: <why>`, exit 2, no error swallowed. No hardcoded
+   metadata prefix without an architecture check. THE FAMILY SWITCH (`engine/src/program/generate.cpp`) and
+   `strata --families` stay in step.
+2. **Device code does not know models.** No `is_mla`, `is_dense`, `ModelFamily`, ... in a template or function parameter, a
+   body or an `#if` of a `__global__` or `__device__` function (or one behind a macro such as `STRATA_HD`), nor anywhere in
+   a `*_kernels.cuh`.
 3. **Separate families (Pattern A).** Own directory, static library and `strata-<family>` binary per architecture and per
-   attention mechanism; zero cross-family `#include`; shared trunk code in `engine/src/<trunk>_common/`. No `if (is_mla)`
-   scattered over layer loops, KV allocation, prefill or decode. An adapter that is off costs nothing.
+   attention mechanism; zero cross-family `#include`; shared code in `engine/src/<trunk>_common/`, adapters shared by
+   families in `engine/src/adapters/`. No `if (is_mla)` scattered over layer loops, KV allocation, prefill or decode (host
+   code: reviewed, not checked). An adapter that is off costs nothing.
 4. **Existing models do not regress.** No new branch in their hot paths. A shared edit needs measured parity
    (`cos >= 0.9999`, equal greedy tokens) and 0 bytes of register spill on every affected model.
 5. **Done** means every item of the rules' checklist, with what was not run named.
 6. **Enforced.** `python tools/check_model_boundaries.py` passes ([tools/check_model_boundaries.py](tools/check_model_boundaries.py);
-   also `python tools/check --only model-boundaries`). `LEGACY_DISPATCH_ALLOWLIST` only shrinks.
+   also `python tools/check --only model-boundaries`). `LEGACY_DISPATCH_ALLOWLIST` only shrinks. The rules page lists what the
+   check does not see and the review does.
 
 ## Working on the code
 

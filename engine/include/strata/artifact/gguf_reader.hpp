@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -640,26 +642,65 @@ inline ModelFamily model_family(const GgufFile& g) {
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
 
+/// The count under `key` in `out`; absent leaves `out` as it is unless `required`.  "" or the problem: missing, or a value
+/// that is not a whole number from 0 up (a signed key can hold a negative one).
+inline std::string read_count(const GgufFile& g, const std::string& key, bool required, uint64_t& out) {
+    const MetaValue* v = g.get(key);
+    if (!v) return required ? "missing " + key : std::string();
+    if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL ||
+        (int64_t) v->u < 0)
+        return key + " is not a count";
+    out = v->u;
+    return {};
+}
+
+/// How qwen35's blocks divide: `trunk` layers (block_count less the MTP blocks), full attention on every `interval`-th of
+/// them ((N + 1) % interval == 0), GDN on the others.  A file without nextn_predict_layers has no MTP block (llama.cpp's
+/// converter omits the key, --no-mtp).  "" or why the layers cannot be divided.
+inline std::string qwen35_layers(const GgufFile& g, uint64_t& trunk, uint64_t& interval) {
+    uint64_t blocks = 0, mtp = 0;
+    std::string err = read_count(g, "qwen35.block_count", true, blocks);
+    if (err.empty()) err = read_count(g, "qwen35.nextn_predict_layers", false, mtp);
+    if (err.empty()) err = read_count(g, "qwen35.full_attention_interval", true, interval);
+    if (!err.empty()) return err;
+    if (mtp >= blocks) return "qwen35.nextn_predict_layers is not smaller than qwen35.block_count";
+    if (interval < 2) return "qwen35.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+    trunk = blocks - mtp;
+    if (trunk % interval != 0)
+        return "qwen35.block_count - nextn_predict_layers = " + std::to_string(trunk) +
+               " is not a multiple of qwen35.full_attention_interval = " + std::to_string(interval);
+    // a file that lists its layer kinds must list the ones the interval makes (llama.cpp's test fixtures do not)
+    if (const MetaValue* r = g.get("qwen35.attention.recurrent_layers"))
+        for (uint64_t l = 0; l < trunk && l < r->items.size(); ++l)
+            if ((r->items[(size_t) l].u != 0) != ((l + 1) % interval != 0))
+                return "qwen35.attention.recurrent_layers[" + std::to_string(l) + "] = " +
+                       std::to_string(r->items[(size_t) l].u) + ", but qwen35.full_attention_interval = " +
+                       std::to_string(interval) + " makes layer " + std::to_string(l) +
+                       ((l + 1) % interval != 0 ? " a GDN layer" : " an attention layer");
+    return {};
+}
+
 // ---- the variant of a family (ModelVariant): what `general.architecture` does not say.
 
-/// The part of a layer tensor's name after "blk.N.", empty for any other name.
-inline std::string block_tensor_suffix(const std::string& name) {
-    if (name.compare(0, 4, "blk.") != 0) return {};
-    size_t i = 4;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
-    if (i == 4 || i >= name.size() || name[i] != '.') return {};
-    return name.substr(i + 1);
+/// Whether `name` has `part` between its dots ("blk.3.indexer.q_proj.weight" has "indexer").
+inline bool tensor_name_has(const std::string& name, const char* part) {
+    return ("." + name + ".").find("." + std::string(part) + ".") != std::string::npos;
 }
 
 /// The variant of the model whose metadata is `meta` and whose tensors are in `shards` (all of them), in `out`.
-/// Returns "" or why the file has none: an architecture Strata does not know, or a file whose metadata and tensors
-/// contradict each other (it would be mis-run, or fail after the GPU allocations).
+/// Returns "" or why the file has none: an architecture Strata does not know, or a file whose metadata and tensors do not
+/// make up one variant (it would be mis-run, or fail after the GPU allocations).
 ///
-/// For qwen35 the keys and the tensors of the published files decide, which agree with each other:
-///   Dense   no indexer key or tensor, attn_k / attn_v on the attention layers
-///   QSA     qwen35.attention.indexer.* and blk.N.indexer.* (either is enough: the engine has defaults for the keys)
-///   MLA     as QSA, plus qwen35.attention.mla_kv_lora_rank > 0 and blk.N.attn_kv_a_mqa / attn_k_b / attn_v_b / attn_k_rope
-/// A file with no layer tensor at all (metadata only) is classified by its keys.
+/// For qwen35 any key or tensor of a mechanism says the file is of that variant; then the file must be all of it:
+///
+///   variant        keys                                        on every full-attention layer of the trunk
+///   Qwen35Dense    none                                        attn_k, attn_v
+///   Qwen35Qsa      attention.indexer.{head_count,key_length,   attn_k, attn_v, the five indexer tensors
+///                  top_k}, each > 0
+///   Qwen35QsaMla   the indexer's, and                          attn_kv_a_mqa, attn_k_b, attn_v_b, attn_k_rope, the five
+///                  attention.mla_kv_lora_rank > 0              indexer tensors; no attn_k, no attn_v
+///
+/// and it has no indexer or MLA tensor anywhere else.  The MTP block keeps a plain attn_k / attn_v in every variant.
 inline std::string classify_model_variant(const GgufFile& meta, const std::vector<const GgufFile*>& shards,
                                           ModelVariant& out) {
     out = ModelVariant::Default;
@@ -669,73 +710,96 @@ inline std::string classify_model_variant(const GgufFile& meta, const std::vecto
     if (family == ModelFamily::Unknown) return "architecture '" + arch->s + "' is not a model family Strata knows";
     if (family != ModelFamily::Qwen35) return {};   // the other families have one variant each
 
-    const std::string p = std::string(model_family_arch(family)) + ".attention.";
-    std::string err;
-    auto positive = [&](const char* key) -> uint64_t {   // 0 when absent; a value that is not a count is an error
-        const MetaValue* v = meta.get(p + key);
-        if (!v) return 0;
-        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL ||
-            (int64_t) v->u < 0) {
-            if (err.empty()) err = p + key + " is not a count";
-            return 0;
-        }
-        return v->u;
-    };
-    const uint64_t idx_heads = positive("indexer.head_count"), idx_key = positive("indexer.key_length");
-    const uint64_t mla_rank = positive("mla_kv_lora_rank");
+    uint64_t trunk = 0, interval = 0;
+    std::string err = qwen35_layers(meta, trunk, interval);
     if (!err.empty()) return err;
-    const bool indexer_key = idx_heads > 0 || idx_key > 0;
+    const std::string p = "qwen35.attention.";   // the family is Qwen35: checked above
+    struct Key {
+        const char* key;
+        uint64_t value;
+    };
+    Key indexer_keys[] = {{"indexer.head_count", 0}, {"indexer.key_length", 0}, {"indexer.top_k", 0}};
+    uint64_t mla_rank = 0;
+    bool indexer_key = false;
+    for (Key& k : indexer_keys) {
+        err = read_count(meta, p + k.key, false, k.value);
+        if (!err.empty()) return err;
+        indexer_key = indexer_key || k.value > 0;
+    }
+    err = read_count(meta, p + "mla_kv_lora_rank", false, mla_rank);
+    if (!err.empty()) return err;
 
-    bool blocks = false;
+    static const char* const kPlain[] = {"attn_k.weight", "attn_v.weight"};
+    static const char* const kIndexer[] = {"indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight",
+                                           "indexer.k_norm.pre_weight", "indexer.k_norm.weight"};
+    static const char* const kMla[] = {"attn_kv_a_mqa.weight", "attn_k_b.weight", "attn_v_b.weight", "attn_k_rope.weight"};
+    std::set<std::string> have, marked;   // every name; the ones of the indexer or of MLA, wherever they are
     std::string indexer_tensor, mla_tensor;   // the first of each, for the messages
+    bool blocks = false;
     for (const GgufFile* g : shards)
         for (const TensorInfo& t : g->tensors()) {
-            const std::string s = block_tensor_suffix(t.name);
-            if (s.empty()) continue;
-            blocks = true;
-            if (indexer_tensor.empty() && s.compare(0, 8, "indexer.") == 0) indexer_tensor = t.name;
-            if (mla_tensor.empty() && (s == "attn_kv_a_mqa.weight" || s == "attn_k_b.weight" ||
-                                       s == "attn_v_b.weight" || s == "attn_k_rope.weight"))
-                mla_tensor = t.name;
+            have.insert(t.name);
+            blocks = blocks || t.name.compare(0, 4, "blk.") == 0;
+            const bool idx = tensor_name_has(t.name, "indexer");
+            const bool lat = tensor_name_has(t.name, "attn_kv_a_mqa") || tensor_name_has(t.name, "attn_k_b") ||
+                             tensor_name_has(t.name, "attn_v_b") || tensor_name_has(t.name, "attn_k_rope");
+            if (idx && indexer_tensor.empty()) indexer_tensor = t.name;
+            if (lat && mla_tensor.empty()) mla_tensor = t.name;
+            if (idx || lat) marked.insert(t.name);
         }
-    if (blocks && indexer_key && indexer_tensor.empty())
-        return p + "indexer.* is set, but the file has no blk.N.indexer.* tensor";
-    if (mla_rank > 0 && !indexer_key && indexer_tensor.empty())
+    if (!blocks) return "the file has no layer tensor (blk.N.*): it is not a whole model";
+
+    const bool mla = mla_rank > 0 || !mla_tensor.empty();
+    const bool qsa = mla || indexer_key || !indexer_tensor.empty();
+    if (mla && mla_rank == 0)
+        return "the file has " + mla_tensor + " (MLA), but " + p + "mla_kv_lora_rank is missing or 0";
+    if (mla && !indexer_key && indexer_tensor.empty())
         return p + "mla_kv_lora_rank = " + std::to_string(mla_rank) +
                ", but the file has no sparse indexer (" + p + "indexer.*, blk.N.indexer.*): MLA runs on top of QSA only";
-    if (blocks && mla_rank > 0 && mla_tensor.empty())
-        return p + "mla_kv_lora_rank = " + std::to_string(mla_rank) +
-               ", but the file has no blk.N.attn_kv_a_mqa / attn_k_b / attn_v_b / attn_k_rope tensor";
-    if (mla_rank == 0 && !mla_tensor.empty())
-        return "the file has " + mla_tensor + " (MLA), but " + p + "mla_kv_lora_rank is missing or 0";
+    if (qsa)
+        for (const Key& k : indexer_keys)
+            if (k.value == 0) return "the file has a sparse indexer, but " + p + k.key + " is missing or 0";
+    const ModelVariant v = mla ? ModelVariant::Qwen35QsaMla : qsa ? ModelVariant::Qwen35Qsa : ModelVariant::Qwen35Dense;
+    const std::string title = model_variant_title(v);
 
-    out = mla_rank > 0                                    ? ModelVariant::Qwen35QsaMla
-          : indexer_key || !indexer_tensor.empty()        ? ModelVariant::Qwen35Qsa
-                                                          : ModelVariant::Qwen35Dense;
+    for (uint64_t l = interval - 1; l < trunk; l += interval) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        std::vector<std::string> want;
+        if (!mla) want.insert(want.end(), std::begin(kPlain), std::end(kPlain));
+        if (qsa) want.insert(want.end(), std::begin(kIndexer), std::end(kIndexer));
+        if (mla) want.insert(want.end(), std::begin(kMla), std::end(kMla));
+        for (const std::string& w : want) {
+            if (!have.count(b + w)) return "missing " + b + w + " (" + title + ")";
+            marked.erase(b + w);
+        }
+        if (mla)
+            for (const char* w : kPlain)
+                if (have.count(b + w)) return b + w + " beside blk." + std::to_string(l) + "'s MLA tensors: a layer has one of them";
+    }
+    if (!marked.empty()) return *marked.begin() + " is not a tensor of " + title;
+    out = v;
     return {};
 }
 
-/// The variant of a whole model (every shard); throws std::runtime_error with the reason when it has none.
-inline ModelVariant model_variant(const GgufModel& m) {
+/// The variant of a whole model (every shard) in `out`; false with the reason in `err` when it has none.
+[[nodiscard]] inline bool model_variant(const GgufModel& m, ModelVariant& out, std::string& err) {
     std::vector<const GgufFile*> shards;
     for (size_t i = 0; i < m.size(); ++i) shards.push_back(&m.shard(i));
-    ModelVariant v = ModelVariant::Default;
-    const std::string err = classify_model_variant(m.meta(), shards, v);
-    if (!err.empty()) throw std::runtime_error(m.meta().path() + ": " + err);
-    return v;
+    err = classify_model_variant(m.meta(), shards, out);
+    return err.empty();
 }
 
 /// The same for a model in one file.  A shard of a split model is refused when its family has variants: the tensors
-/// that tell them apart may be in another shard (open the model with GgufModel::open).
-inline ModelVariant model_variant(const GgufFile& g) {
+/// that tell them apart may be in another shard (GgufModel::open, or classify_model).
+[[nodiscard]] inline bool model_variant(const GgufFile& g, ModelVariant& out, std::string& err) {
     const MetaValue* count = g.get("split.count");
-    if (count && count->u > 1 && model_family(g) == ModelFamily::Qwen35)
-        throw std::runtime_error(g.path() + ": a shard of a split model (split.count " + std::to_string(count->u) +
-                                 "): its variant is read from every shard, with GgufModel::open");
-    ModelVariant v = ModelVariant::Default;
-    const std::string err = classify_model_variant(g, {&g}, v);
-    if (!err.empty()) throw std::runtime_error(g.path() + ": " + err);
-    return v;
+    if (count && count->u > 1 && model_family(g) == ModelFamily::Qwen35) {
+        out = ModelVariant::Default;
+        err = "a shard of a split model (split.count " + std::to_string(count->u) + "): its variant is read from every shard";
+        return false;
+    }
+    err = classify_model_variant(g, {&g}, out);
+    return err.empty();
 }
 
 /// Qwen3.6-35B-A3B's guard: every key the geometry is read from must be present (core::geometry_from_gguf),
@@ -958,55 +1022,56 @@ inline std::string check_architecture_inkling2(const GgufFile& g) {
     return {};
 }
 
-/// The integer / float keys an engine reads must be in the file: a missing one would be replaced by that engine's
-/// compiled default, which is another model's value.  "" or the first that is absent or not a number.
-inline std::string missing_number(const GgufFile& g, const char* const* keys, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        const MetaValue* v = g.get(keys[i]);
-        if (!v) return std::string("missing ") + keys[i];
-        if (!v->is_num()) return std::string(keys[i]) + " is not a number";
-    }
-    return {};
-}
-
-/// GigaChat 4's guard (src/gigachat4): every key its engine sizes the model from.
+/// GigaChat 4's guard (src/gigachat4): every key its engine sizes the model from.  A missing one would be replaced by
+/// that engine's compiled default, which is another model's value.  A file without nextn_predict_layers has no MTP block.
 inline std::string check_architecture_gigachat4(const GgufFile& g) {
     static const char* const keys[] = {
-        "gigachat4.block_count", "gigachat4.nextn_predict_layers", "gigachat4.embedding_length",
-        "gigachat4.attention.head_count", "gigachat4.attention.head_count_kv", "gigachat4.attention.q_lora_rank",
-        "gigachat4.attention.kv_lora_rank", "gigachat4.attention.key_length_mla",
-        "gigachat4.attention.value_length_mla", "gigachat4.rope.dimension_count",
-        "gigachat4.leading_dense_block_count", "gigachat4.expert_count", "gigachat4.expert_used_count",
-        "gigachat4.expert_feed_forward_length", "gigachat4.expert_shared_feed_forward_length",
-        "gigachat4.norm_gate_rank", "gigachat4.vocab_size", "gigachat4.ssm.conv_kernel", "gigachat4.ssm.state_size",
-        "gigachat4.ssm.group_count", "gigachat4.ssm.time_step_rank", "gigachat4.ssm.inner_size",
-        "gigachat4.attention.indexer.head_count", "gigachat4.attention.indexer.key_length",
-        "gigachat4.attention.indexer.top_k",
+        "gigachat4.embedding_length", "gigachat4.attention.head_count", "gigachat4.attention.head_count_kv",
+        "gigachat4.attention.q_lora_rank", "gigachat4.attention.kv_lora_rank", "gigachat4.attention.key_length_mla",
+        "gigachat4.attention.value_length_mla", "gigachat4.rope.dimension_count", "gigachat4.expert_count",
+        "gigachat4.expert_used_count", "gigachat4.expert_feed_forward_length",
+        "gigachat4.expert_shared_feed_forward_length", "gigachat4.norm_gate_rank", "gigachat4.vocab_size",
+        "gigachat4.ssm.conv_kernel", "gigachat4.ssm.state_size", "gigachat4.ssm.group_count",
+        "gigachat4.ssm.time_step_rank", "gigachat4.ssm.inner_size", "gigachat4.attention.indexer.head_count",
+        "gigachat4.attention.indexer.key_length", "gigachat4.attention.indexer.top_k",
     };
-    std::string err = missing_number(g, keys, sizeof keys / sizeof *keys);
+    uint64_t blocks = 0, mtp = 0, lead = 0;
+    std::string err = read_count(g, "gigachat4.block_count", true, blocks);
+    if (err.empty()) err = read_count(g, "gigachat4.nextn_predict_layers", false, mtp);
+    if (err.empty()) err = read_count(g, "gigachat4.leading_dense_block_count", true, lead);
     if (!err.empty()) return err;
-    if (g.get("gigachat4.nextn_predict_layers")->u >= g.get("gigachat4.block_count")->u)
-        return "gigachat4.nextn_predict_layers is not smaller than gigachat4.block_count";
+    if (mtp >= blocks) return "gigachat4.nextn_predict_layers is not smaller than gigachat4.block_count";
+    for (const char* k : keys) {
+        uint64_t v = 0;
+        err = read_count(g, k, true, v);
+        if (!err.empty()) return err;
+        if (v == 0) return std::string(k) + " is 0";
+    }
     return {};
 }
 
 /// Qwen3.8-27B's guard (qwen35), the keys every variant shares; the variant is `model_variant`'s business.
 inline std::string check_architecture_qwen35(const GgufFile& g) {
-    static const char* const keys[] = {
-        "qwen35.block_count", "qwen35.nextn_predict_layers", "qwen35.embedding_length", "qwen35.feed_forward_length",
-        "qwen35.attention.head_count", "qwen35.attention.head_count_kv", "qwen35.attention.key_length",
-        "qwen35.attention.value_length", "qwen35.attention.layer_norm_rms_epsilon", "qwen35.rope.dimension_count",
-        "qwen35.rope.freq_base", "qwen35.full_attention_interval", "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size",
-        "qwen35.ssm.group_count", "qwen35.ssm.time_step_rank", "qwen35.ssm.inner_size",
+    static const char* const counts[] = {
+        "qwen35.embedding_length", "qwen35.feed_forward_length", "qwen35.attention.head_count",
+        "qwen35.attention.head_count_kv", "qwen35.attention.key_length", "qwen35.attention.value_length",
+        "qwen35.rope.dimension_count", "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size", "qwen35.ssm.group_count",
+        "qwen35.ssm.time_step_rank", "qwen35.ssm.inner_size",
     };
-    std::string err = missing_number(g, keys, sizeof keys / sizeof *keys);
+    uint64_t trunk = 0, interval = 0;
+    std::string err = qwen35_layers(g, trunk, interval);
     if (!err.empty()) return err;
-    const uint64_t blocks = g.get("qwen35.block_count")->u, mtp = g.get("qwen35.nextn_predict_layers")->u;
-    const uint64_t interval = g.get("qwen35.full_attention_interval")->u;
-    if (mtp >= blocks) return "qwen35.nextn_predict_layers is not smaller than qwen35.block_count";
-    if (interval < 2) return "qwen35.full_attention_interval must be at least 2 (the GDN / attention pattern)";
-    if ((blocks - mtp) % interval != 0)
-        return "qwen35.block_count - nextn_predict_layers is not a multiple of qwen35.full_attention_interval";
+    for (const char* k : counts) {
+        uint64_t v = 0;
+        err = read_count(g, k, true, v);
+        if (!err.empty()) return err;
+        if (v == 0) return std::string(k) + " is 0";
+    }
+    for (const char* k : {"qwen35.attention.layer_norm_rms_epsilon", "qwen35.rope.freq_base"}) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num() || !(v->num() > 0)) return std::string(k) + " is not a positive number";
+    }
     return {};
 }
 
@@ -1030,6 +1095,64 @@ inline std::string check_engine_architecture(const GgufFile& g) {
     std::string err = check_architecture(g);
     if (!err.empty()) return err;
     return model_family_not_supported(model_family(g));
+}
+
+// ---- one call from a path to the model's identity, for THE FAMILY SWITCH (src/program/generate.cpp) and the standalone
+// engines: before any GPU call, and without an exception to lose (docs/MODEL_ADDITION_RULES.md, rule 1).
+
+enum class ModelCheck {
+    Identified,   ///< family and variant are set
+    Unreadable,   ///< not there, or not a GGUF (a pack folder, another format): nothing is known; the caller's own option
+                  ///< checks report it as they do today
+    Refused,      ///< a GGUF Strata must not run: say `err` and exit 2
+};
+
+/// The family and the variant of the model at `path` (any shard of a split one).  Does not throw for anything the file or
+/// the file system does.  Refused: an unknown architecture, a malformed header, a missing shard, qwen35 or gigachat4
+/// metadata its engine could not run from (check_architecture), and a qwen35 file that is no variant.  The families with
+/// one variant keep their own engine's guard for the rest.  `family` is Unknown unless the answer is Identified.
+[[nodiscard]] inline ModelCheck classify_model(const std::string& path, ModelFamily& family, ModelVariant& variant,
+                                               std::string& err) {
+    family = ModelFamily::Unknown;
+    variant = ModelVariant::Default;
+    err.clear();
+    try {
+        {
+            std::ifstream f(path, std::ios::binary);
+            if (!f) {
+                err = "cannot open " + path;
+                return ModelCheck::Unreadable;
+            }
+            char magic[4] = {0, 0, 0, 0};
+            if (!f.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) {
+                err = path + " is not a GGUF file";
+                return ModelCheck::Unreadable;
+            }
+        }
+        const std::vector<std::string> paths = gguf_split_paths(path);
+        const GgufFile meta(paths.front());
+        const ModelFamily f = model_family(meta);
+        ModelVariant v = ModelVariant::Default;
+        if (f == ModelFamily::Unknown) {
+            err = classify_model_variant(meta, {}, v);
+        } else if (f == ModelFamily::Qwen35 || f == ModelFamily::GigaChat4) {
+            err = check_architecture(meta);
+            if (err.empty() && f == ModelFamily::Qwen35) {
+                const GgufModel whole(paths);
+                if (!model_variant(whole, v, err) && err.empty()) err = "no variant";
+            }
+        }
+        if (!err.empty()) {
+            err = path + ": " + err;
+            return ModelCheck::Refused;
+        }
+        family = f;
+        variant = v;
+        return ModelCheck::Identified;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return ModelCheck::Refused;
+    }
 }
 
 } // namespace strata
