@@ -70,8 +70,8 @@ a variant or an adapter). These are not negotiable:
 
 1. **One identification point, fail fast.** A model is classified once, before any GPU allocation, in
    `engine/include/strata/artifact/model_family.hpp` + `gguf_reader.hpp` (`classify_model`), from GGUF metadata and tensor
-   names. Unknown, incomplete or contradictory files are refused: `strata: <why>`, exit 2, no error swallowed. No hardcoded
-   metadata prefix without an architecture check. THE FAMILY SWITCH (`engine/src/program/generate.cpp`) and
+   names. Unknown, incomplete or contradictory files are refused: `strata: <why>`, exit 2, no error swallowed. An engine checks
+   every tensor it loads before its first `cudaMalloc`. No hardcoded metadata prefix without an architecture check. THE FAMILY SWITCH (`engine/src/program/generate.cpp`) and
    `strata --families` stay in step.
 2. **Device code does not know models.** No `is_mla`, `is_dense`, `ModelFamily`, ... in a template or function parameter, a
    body or an `#if` of a `__global__` or `__device__` function (or one behind a macro such as `STRATA_HD`), nor anywhere in
@@ -84,7 +84,7 @@ a variant or an adapter). These are not negotiable:
    (`cos >= 0.9999`, equal greedy tokens) and 0 bytes of register spill on every affected model.
 5. **Done** means every item of the rules' checklist, with what was not run named.
 6. **Enforced.** `python tools/check_model_boundaries.py` passes ([tools/check_model_boundaries.py](tools/check_model_boundaries.py);
-   also `python tools/check --only model-boundaries`). `LEGACY_DISPATCH_ALLOWLIST` only shrinks. The rules page lists what the
+   also `python tools/check --only model-boundaries`). `LEGACY_DISPATCH_ALLOWLIST` is empty and stays empty. The rules page lists what the
    check does not see and the review does.
 
 ## Working on the code

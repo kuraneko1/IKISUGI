@@ -171,6 +171,15 @@
 #if defined(STRATA_HAVE_INKLING2)
 #include "strata/inkling2/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_GIGACHAT4)
+#include "strata/gigachat4/engine.hpp"
+#endif
+#if defined(STRATA_HAVE_QWEN27B_DENSE)
+#include "strata/qwen27b_dense/engine.hpp"
+#endif
+#if defined(STRATA_HAVE_QSA27B)
+#include "strata/qsa27b/engine.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -3641,15 +3650,20 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(STRATA_HAVE_QWEN35) && defined(STRATA_HAVE_INKLING2)
-            std::printf("qwen4exp qwen35moe inkling2\n");
-#elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
-#elif defined(STRATA_HAVE_INKLING2)
-            std::printf("qwen4exp inkling2\n");
-#else
-            std::printf("qwen4exp\n");
+            std::printf("qwen4exp");
+#if defined(STRATA_HAVE_QWEN35)
+            std::printf(" qwen35moe");
 #endif
+#if defined(STRATA_HAVE_INKLING2)
+            std::printf(" inkling2");
+#endif
+#if defined(STRATA_HAVE_GIGACHAT4)
+            std::printf(" gigachat4");
+#endif
+#if defined(STRATA_HAVE_QWEN27B_DENSE) || defined(STRATA_HAVE_QSA27B)
+            std::printf(" qwen35");
+#endif
+            std::printf("\n");
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
@@ -3743,25 +3757,46 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
-#if defined(STRATA_HAVE_QWEN35) || defined(STRATA_HAVE_INKLING2)
-    // **THE FAMILY SWITCH.**  Recognised non-Flash-Next families run on their own engine path.
+    // **THE FAMILY SWITCH.**  The one place that picks an engine, from what classify_model says the file is (docs/MODEL_ADDITION_RULES.md,
+    // rule 1).  Flash-Next's families go on below; every other one runs on its own engine path, which takes the same arguments.  A path
+    // that is no GGUF (a pack folder, a typo) is left to the option checks below.
     for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
+        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0 && std::strcmp(argv[i], "-m") != 0) continue;
         strata::ModelFamily fam = strata::ModelFamily::Unknown;
-        try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            fam = strata::model_family(meta);
-        } catch (const std::exception&) {
+        strata::ModelVariant variant = strata::ModelVariant::Default;
+        std::string err;
+        const strata::ModelCheck check = strata::classify_model(argv[i + 1], fam, variant, err);
+        if (check == strata::ModelCheck::Refused) {
+            std::fprintf(stderr, "strata: %s\n", err.c_str());
+            return 2;
         }
-#if defined(STRATA_HAVE_QWEN35)
+        if (check == strata::ModelCheck::Unreadable) continue;
+#if defined(STRATA_HAVE_QWEN35)   // the architecture qwen35moe
         if (fam == strata::ModelFamily::Qwen35Moe) return strata::qwen35::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_INKLING2)
         if (fam == strata::ModelFamily::Inkling2) return strata::inkling2::run(argc, argv);
 #endif
+#if defined(STRATA_HAVE_GIGACHAT4)
+        if (fam == strata::ModelFamily::GigaChat4) return strata::gigachat4::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_QWEN27B_DENSE)
+        if (fam == strata::ModelFamily::Qwen35 && variant == strata::ModelVariant::Qwen35Dense)
+            return strata::qwen27b_dense::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_QSA27B)
+        if (fam == strata::ModelFamily::Qwen35 &&
+            (variant == strata::ModelVariant::Qwen35Qsa || variant == strata::ModelVariant::Qwen35QsaMla))
+            return strata::qsa27b::run(argc, argv);
+#endif
+        if (fam == strata::ModelFamily::Qwen35 || fam == strata::ModelFamily::GigaChat4) {
+            const bool by_variant = fam == strata::ModelFamily::Qwen35;
+            std::fprintf(stderr, "strata: %s is %s: this build has no engine for it (strata --families)\n", argv[i + 1],
+                         by_variant ? strata::model_variant_title(variant) : strata::model_family_title(fam));
+            return 2;
+        }
         break;
     }
-#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     prime_hw_queues();
 #endif

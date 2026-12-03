@@ -15,16 +15,20 @@
                 all.  See `identity` for what counts as a name.
   3  registry   every standalone family executable (strata-<family>) is dispatched by THE FAMILY SWITCH in
                 engine/src/program/generate.cpp, with `==` or `case`, on the ModelFamily / ModelVariant FAMILY_MODELS gives its
-                directory; every ModelVariant of a dispatched family is dispatched; model_family.hpp's tables agree; `strata
-                --families` lists exactly what the switch dispatches for every combination of STRATA_HAVE_* macros; and no
-                error of classify_model / model_variant is dropped (an empty catch, an unused answer).
+                directory; every ModelVariant of a dispatched family is dispatched, and only on classify_model's answer; no family
+                is run or named by `using` anywhere else in that file; model_family.hpp's tables agree; `strata --families` lists
+                exactly what the switch dispatches for every combination of STRATA_HAVE_* macros; and no error of classify_model /
+                model_variant is dropped (an empty catch, an unused answer).
+  4  flags      engine/src/*_common/ and engine/src/adapters/ (and the same under engine/include/strata/) have no is_mla / is_dense /
+                is_qsa in any file, comments included; the directories in FLAG_LINES have at most that many lines with is_mla.
 
-Checks 1 and 2 have no allowlist.  LEGACY_DISPATCH_ALLOWLIST covers one violation of check 3, "no dispatch at all", for the
-executables it names; an entry that is dispatched, or names no family executable, is itself a violation.
+Checks 1, 2 and 4 have no allowlist.  LEGACY_DISPATCH_ALLOWLIST covers one violation of check 3, "no dispatch at all", for the
+executables it names; an entry that is dispatched, or names no family executable, is itself a violation.  It is empty.
 
 Not checked here, reviewed instead: model branches in host code (`if (is_mla)` in an engine's layer loops, KV allocation, prefill or
-decode), an identity under a neutral name (`mode == 2`), code copied between families, what CMake links, classification done outside
-gguf_reader.hpp, that an engine calls the guard before it allocates, branches in existing hot paths, parity, spill and speed.
+decode) beyond check 4's count, an identity under a neutral name (`mode == 2`), code copied between families, what CMake links,
+classification done outside gguf_reader.hpp, that an engine calls the guard before it allocates, branches in existing hot paths,
+parity, spill and speed.
 
 Text is read with comments and string literals blanked; all #if branches are read in checks 1 and 2.  Exit 0 = clean, 1 = a violation.
 """
@@ -36,12 +40,15 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Standalone family executables that existed before the rules and are not wired into THE FAMILY SWITCH yet.  This list only
-# shrinks; a new executable never goes in (docs/MODEL_ADDITION_RULES.md, rule 6; the test holds the literal upper bound).
-LEGACY_DISPATCH_ALLOWLIST = {
-    "strata-gigachat4",  # engine/src/gigachat4: reached only by its own binary; `strata` has no STRATA_HAVE_GIGACHAT4 dispatch
-    "strata-qsa27b",     # engine/src/qsa27b: reached only by its own binary; no dispatch on ModelFamily::Qwen35 / ModelVariant
-}
+# Standalone family executables that existed before the rules and are not wired into THE FAMILY SWITCH.  Every one of them is wired
+# now: the list is empty, and stays empty (docs/MODEL_ADDITION_RULES.md, rule 6; the test holds it).
+LEGACY_DISPATCH_ALLOWLIST = frozenset()
+
+# The lines with is_mla (as `grep -rc` counts them, every file of the directory together) that a family may still have: the transitional
+# Qwen35QsaMla support of qsa27b, 23 lines when the rules came (commit b29c565).  The numbers only shrink.
+FLAG_LINES = {"qsa27b": 13}
+_FLAG = re.compile(r"is_(?:mla|dense|qsa)", re.I)
+_MLA_FLAG = re.compile(r"is_mla", re.I)
 
 # what each family's engine runs: its directory (= its namespace) -> the ModelFamily, and the ModelVariants when that has some.
 # The switch may dispatch a family to nothing else; a new family adds its line here.
@@ -815,6 +822,17 @@ def swallowed(code):
             yield m.start(), "the answer of %s is not used" % m.group().rstrip("( \t\n")
 
 
+def check_outside(code, spans, families):
+    """Family engines that are run, or named by `using`, outside THE FAMILY SWITCH: (position, why)."""
+    inside = lambda pos: any(a <= pos < b for a, b in spans)
+    for m in re.compile(r"\b(\w+)\s*::\s*run\b").finditer(code):
+        if m.group(1) in families and not inside(m.start()):
+            yield m.start(), "%s::run outside %s: the switch is the only place that picks an engine" % (m.group(1), SWITCH_MARK)
+    for m in re.compile(r"\b(?:using\s+(?:namespace\s+)?|namespace\s+\w+\s*=\s*)(?:::)?strata\s*::\s*(\w+)").finditer(code):
+        if m.group(1) in families:
+            yield m.start(), "`%s` hides which engine a call runs" % " ".join(m.group().split())
+
+
 def check_refusal(code, spans):
     """classify_model in the switch: ModelCheck::Refused must lead to a return of 2."""
     for start, end in spans:
@@ -862,6 +880,11 @@ def check_registry(tree):
     why = check_refusal(plain, switch)
     if why:
         out.append(Violation("registry", GENERATE, why))
+    for pos, why in check_outside(plain, switch, tree.families()):
+        out.append(Violation("registry", "%s:%d" % (GENERATE, line_of(code, pos)), why))
+    if not any(re.compile(r"\bclassify_model\s*\(").search(plain, a, b) for a, b in switch):
+        if any(d.variants for d in dispatches(plain, switch)):
+            out.append(Violation("registry", GENERATE, "%s dispatches on a ModelVariant, and does not call classify_model" % SWITCH_MARK))
 
     # the directives of the whole file and the text of the blocks, nothing else: what the configurations below evaluate
     spans = sorted(switch + [listing])
@@ -981,6 +1004,29 @@ def check_registry(tree):
     return out, exes
 
 
+# ------------------------------------------------------------------------------------------------------------ 4: flags
+
+def check_flags(tree):
+    """Model flags in shared code, and how many lines with is_mla a family has."""
+    out, lines = [], {}
+    families = tree.families()
+    for rel in tree.sources():
+        kind, name = owner(rel, families)
+        if kind == "shared":
+            continue
+        for n, line in enumerate(tree.text(rel).split("\n"), 1):
+            m = _FLAG.search(line)
+            if m and kind in ("common", "adapters"):
+                out.append(Violation("flags", "%s:%d" % (rel, n), "shared code has %s" % m.group()))
+            if kind == "family" and name in FLAG_LINES and _MLA_FLAG.search(line):
+                lines.setdefault(name, []).append("%s:%d" % (rel, n))
+    for name, limit in sorted(FLAG_LINES.items()):
+        have = lines.get(name, [])
+        if len(have) > limit:
+            out.append(Violation("flags", have[limit], "engine/src/%s has %d lines with is_mla, at most %d" % (name, len(have), limit)))
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------------- main
 
 def run(root, allowlist=()):
@@ -992,7 +1038,7 @@ def run(root, allowlist=()):
     inc, reached = check_includes(tree)
     ker, kernels = check_kernels(tree, reached)
     reg, exes = check_registry(tree)
-    bad, allowed = inc + ker, []
+    bad, allowed = inc + ker + check_flags(tree), []
     for v in reg:
         (allowed if v.legacy and v.name in allow else bad).append(v)
     for name in sorted(allow):

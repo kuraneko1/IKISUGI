@@ -585,6 +585,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata PRIVATE strata_inkling2)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_INKLING2=1)
 
+  # GigaChat 4 and the two Qwen3.8-27B engines (Dense; QSA v2): libraries, each with a thin standalone program of its own, that `strata`
+  # switches to (THE FAMILY SWITCH at the top of its main).  Their attention is written for Volta's tensor cores (HMMA.884, the sm_70
+  # fragment layout), so `strata` takes them only in a build whose every CUDA architecture is Volta: a package for sm_60 .. sm_120, or a HIP
+  # build, links and dispatches what it did before, and `strata --families` says so (STRATA_HAVE_* guards every use in main()).
+  set(_strata_volta_engines OFF)
+  if(STRATA_ENABLE_CUDA)
+    set(_strata_cuda_archs ${CMAKE_CUDA_ARCHITECTURES})
+    if("${_strata_cuda_archs}" STREQUAL "native")
+      set(_strata_cuda_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+    endif()
+    if(_strata_cuda_archs)
+      set(_strata_volta_engines ON)
+    endif()
+    foreach(_strata_arch ${_strata_cuda_archs})
+      if(NOT _strata_arch MATCHES "^7[02](-real|-virtual)?$")
+        set(_strata_volta_engines OFF)
+      endif()
+    endforeach()
+  endif()
+
   add_library(strata_gigachat4 STATIC src/gigachat4/gigachat4_engine.cu)
   target_include_directories(strata_gigachat4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_gigachat4 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
@@ -592,12 +612,33 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   strata_utf8_manifest(strata-gigachat4)
   target_link_libraries(strata-gigachat4 PRIVATE strata_gigachat4 ${_strata_gpu_runtime_target})
 
+  # the qwen35 trunk (Qwen3.8-27B without its attention) and the adapters its engines share: their kernels are compiled once, here, so
+  # the engines that link them (and `strata`, which links all of them) have one copy of every device symbol and host stub
+  add_library(strata_qwen35_common STATIC src/qwen35_common/qwen35_model.cu src/qwen35_common/qwen35_trunk.cu src/qwen35_common/qwen35_driver.cu)
+  target_include_directories(strata_qwen35_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_qwen35_common PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  add_library(strata_qwen35_adapters STATIC src/adapters/looped_adapter.cu src/adapters/dfly2_drafter.cu)
+  target_include_directories(strata_qwen35_adapters PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_qwen35_adapters PRIVATE strata_qwen35_common strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+
   add_library(strata_qsa27b STATIC src/qsa27b/qsa27b_engine.cu)
   target_include_directories(strata_qsa27b PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata_qsa27b PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  target_link_libraries(strata_qsa27b PRIVATE strata_qwen35_adapters strata_qwen35_common strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
   add_executable(strata-qsa27b src/qsa27b/qsa27b_main.cpp)
   strata_utf8_manifest(strata-qsa27b)
   target_link_libraries(strata-qsa27b PRIVATE strata_qsa27b ${_strata_gpu_runtime_target})
+
+  add_library(strata_qwen27b STATIC src/qwen27b_dense/qwen27b_engine.cu)
+  target_include_directories(strata_qwen27b PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata_qwen27b PRIVATE strata_qwen35_adapters strata_qwen35_common strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+  add_executable(strata-qwen27b src/qwen27b_dense/qwen27b_main.cpp)
+  strata_utf8_manifest(strata-qwen27b)
+  target_link_libraries(strata-qwen27b PRIVATE strata_qwen27b ${_strata_gpu_runtime_target})
+
+  if(_strata_volta_engines)
+    target_link_libraries(strata PRIVATE strata_gigachat4 strata_qsa27b strata_qwen27b)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_GIGACHAT4=1 STRATA_HAVE_QSA27B=1 STRATA_HAVE_QWEN27B_DENSE=1)
+  endif()
 
   if(STRATA_ENABLE_HIP)
     enable_testing()

@@ -249,10 +249,10 @@ Names qsa_names(int layers = 64, bool mtp = true) {
     add_attn(n, kIndexer, layers);
     return n;
 }
-Names mla_names() {
-    Names n = trunk_names();
-    add_attn(n, kIndexer);
-    add_attn(n, kMla);
+Names mla_names(int layers = 64, bool mtp = true) {
+    Names n = trunk_names(layers, mtp);
+    add_attn(n, kIndexer, layers);
+    add_attn(n, kMla, layers);
     return n;
 }
 Names plus(Names n, std::initializer_list<const char*> more) {
@@ -589,12 +589,26 @@ int main(int argc, char** argv) {
                 return without(set(std::move(kv), fixture::u32("qwen35.block_count", 64)), "qwen35.nextn_predict_layers");
             };
             v = variant_of(dir, no_mtp(dense), dense_names(64, false));
-            const std::string w = variant_of(dir, no_mtp(qsa), qsa_names(64, false));
+            std::string w = variant_of(dir, no_mtp(qsa), qsa_names(64, false));
             check(v == "qwen35-dense" && w == "qwen35-qsa", "without an MTP block: 64 blocks, no nextn key (" + v + ", " + w + ")");
-            v = variant_of(dir, no_mtp(set(dense, fixture::u32("qwen35.block_count", 65))), dense_names(64, false));
-            check(v == "qwen35-dense", "and the last attention layer is 63 (" + v + ")");
+            w = variant_of(dir, no_mtp(mla), mla_names(64, false));
+            check(w == "qwen35-qsa-mla", "MLA without an MTP block (" + w + ")");
+            w = variant_of(dir, no_mtp(mla), less(mla_names(64, false), "blk.63.attn_kv_a_mqa.weight"));
+            check(has(w, "refused: missing blk.63.attn_kv_a_mqa.weight"), "and its last attention layer is 63: " + w);
             v = variant_of(dir, no_mtp(dense), less(dense_names(64, false), "blk.63.attn_v.weight"));
-            check(has(v, "refused: missing blk.63.attn_v.weight"), "which is checked too: " + v);
+            check(has(v, "refused: missing blk.63.attn_v.weight"), "which Dense checks too: " + v);
+            // an absent key is 0 MTP blocks, so every block counts: 65 of them do not divide, 68 have a 17th attention layer
+            const auto trunk_of = [&](const std::vector<Kv>& kv, uint32_t blocks) {
+                return without(set(kv, fixture::u32("qwen35.block_count", blocks)), "qwen35.nextn_predict_layers");
+            };
+            for (const auto& kv : {dense, qsa, mla}) {
+                v = variant_of(dir, trunk_of(kv, 65), dense_names(64, false));
+                check(has(v, "refused: qwen35.block_count - nextn_predict_layers = 65 is not a multiple"), "65 blocks and no nextn key: " + v);
+            }
+            v = variant_of(dir, trunk_of(dense, 68), dense_names(68, false));
+            check(v == "qwen35-dense", "68 blocks, no nextn key (" + v + ")");
+            v = variant_of(dir, trunk_of(dense, 68), dense_names(64, false));
+            check(has(v, "refused: missing blk.67.attn_k.weight"), "whose last attention layer is 67: " + v);
         }
 
         // a file that is not the whole of one variant: refused with the reason, not classified by one half of it

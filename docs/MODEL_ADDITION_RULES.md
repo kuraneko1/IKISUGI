@@ -27,18 +27,18 @@
 
 | ルール | 一行でいうと | 強制手段 |
 | --- | --- | --- |
-| [1](#rule-1-モデル判定は一箇所一回矛盾は即失敗) | モデル判定は一箇所で一回。未知・矛盾は GPU 確保前に失敗 | `model_family_test`、registry 検査、レビュー |
+| [1](#rule-1-モデル判定は一箇所一回矛盾は即失敗) | モデル判定は一箇所で一回。未知・矛盾・tensor の不足は GPU 確保前に失敗 | `model_family_test`、registry 検査、レビュー |
 | [2](#rule-2-カーネルはモデルを知らない) | `__global__` / `__device__` の device コードはモデル名を知らない | kernels 検査、レビュー |
 | [3](#rule-3-三層の分離境界-pattern-a) | family は別ディレクトリ・別ライブラリ・別バイナリ | includes 検査、レビュー |
 | [4](#rule-4-既存モデルを退行させない) | 既存モデルの hot path に分岐を足さない。共有部の変更は実測 | `tools/check_cuda_spills.py`、実測、レビュー |
 | [5](#rule-5-完了の定義) | 完了の定義 (a)〜(e) を全部満たす | PR チェックリスト |
-| [6](#rule-6-機械的な強制) | `check_model_boundaries.py` が通る。allowlist は縮むだけ | `tools/check --only model-boundaries`、`tools/test_*.py` |
+| [6](#rule-6-機械的な強制) | `check_model_boundaries.py` が通る。allowlist は空 | `tools/check --only model-boundaries`、`tools/test_*.py` |
 
 実行するコマンド (GPU・モデル・ネットワーク不要):
 
 ```sh
 python3 tools/check_model_boundaries.py                  # 通常の判定。違反があれば exit 1
-python3 tools/check_model_boundaries.py --no-allowlist   # 既存の負債も含めて判定
+python3 tools/check_model_boundaries.py --no-allowlist   # allowlist を使わない判定。allowlist は空なので結果は同じ
 python3 -m unittest discover -s tools -p 'test_check_model_boundaries.py'
 python3 tools/check --only model-boundaries
 ```
@@ -59,9 +59,9 @@ python3 tools/check --only model-boundaries
 | --- | --- |
 | `STRATA_HAVE_QWEN35` | 歴史的な名前。`ModelFamily::Qwen35Moe` (`qwen35moe`) → `strata::qwen35::run`。architecture `qwen35` のことではない |
 | `STRATA_HAVE_INKLING2` | `ModelFamily::Inkling2` → `strata::inkling2::run` |
-| `STRATA_HAVE_QWEN27B_DENSE` (新規) | `ModelVariant::Qwen35Dense` → `strata::qwen27b_dense::run` |
-| `STRATA_HAVE_QSA27B` (新規) | `ModelVariant::Qwen35Qsa` (と暫定で `Qwen35QsaMla`) → `strata::qsa27b::run` |
-| `STRATA_HAVE_GIGACHAT4` (新規) | `ModelFamily::GigaChat4` → `strata::gigachat4::run` |
+| `STRATA_HAVE_QWEN27B_DENSE` | `ModelVariant::Qwen35Dense` → `strata::qwen27b_dense::run` |
+| `STRATA_HAVE_QSA27B` | `ModelVariant::Qwen35Qsa` (と暫定で `Qwen35QsaMla`) → `strata::qsa27b::run` |
+| `STRATA_HAVE_GIGACHAT4` | `ModelFamily::GigaChat4` → `strata::gigachat4::run` |
 
 ## Rule 1: モデル判定は一箇所・一回、矛盾は即失敗
 
@@ -70,7 +70,7 @@ python3 tools/check --only model-boundaries
   - [engine/include/strata/artifact/gguf_reader.hpp](../engine/include/strata/artifact/gguf_reader.hpp): `classify_model` (入口)、`model_family`、`check_architecture`、`model_variant`
 - 判定の根拠は GGUF の metadata と tensor 名の **両方** です。ファイル名、`general.name`、コマンドライン引数から推測してはいけません。
 - 未知の architecture、足りない必須キー、metadata と tensor の矛盾は、`cudaMalloc` より前に理由を出して終了します。必須キーを既定値で埋めて続行してはいけません。
-- キーが無いことに意味があるのは次の一つだけです: `<arch>.nextn_predict_layers` が無ければ **0** (MTP block なし)。llama.cpp の converter は `--no-mtp` でこのキーを書きません。エンジンの既定値も **0** にします。`engine/src/qsa27b/qsa27b_engine.cu` の `load_model` は既定値が 1 で、これは導入時点の負債です。Stage 2 で `qsa27b` と `qwen27b_dense` の両方を 0 にします。
+- キーが無いことに意味があるのは次の一つだけです: `qwen35.nextn_predict_layers` と `gigachat4.nextn_predict_layers` が無ければ **0** (MTP block なし)。llama.cpp の converter は `--no-mtp` でこのキーを書きません。エンジンの既定値も **0** です (`qsa27b`、`qwen27b_dense`、`gigachat4`)。この二つの architecture 以外には当てはまりません。たとえば `qwen35moe` では `nextn_predict_layers` は **必須** のキーで、無ければ拒否します。
 - `general.architecture` を確認せずに metadata の接頭辞を固定すること (`const std::string p = "qwen35.";`) は **禁止** です。
 - 分割 GGUF は全 shard を開いて判定します (`classify_model` がそうします)。metadata は shard 1 だけ、tensor は別の shard にだけある場合があります。
 - THE FAMILY SWITCH と `strata --families` は、`STRATA_HAVE_*` のどの組み合わせでも一致させます。
@@ -105,9 +105,16 @@ python3 tools/check --only model-boundaries
 | 層の分け方が合わない | 65 block で `nextn_predict_layers` が無い、`recurrent_layers` が interval と違う |
 | layer tensor が無い、分割 GGUF の一つの shard だけ | metadata だけのファイル |
 
-trunk の残りの tensor (GDN、FFN、正規化) はこの判定では数えません。エンジンの loader が確保の前に確認します。
+この判定が数えるのは、variant を分ける attention の tensor だけです。trunk の残りの tensor (GDN、FFN、正規化、head、MTP block) は数えません。
 
-**禁止** (導入時点の負債: `engine/src/qsa27b/qsa27b_engine.cu` の `load_model`):
+**エンジンは、最初の `cudaMalloc` より前に**、読み込む tensor を **すべて** 確認しなければなりません。確認するのは、名前があること、形、型がそのエンジンで読めること、データがファイルの中に収まることです。一つでも不合格なら、その tensor 名と理由を出して終了します (`exit 2`)。読み込みの途中で `exit(1)` してはいけません。確認と読み込みは同じ走査で書きます。別々に書くと、確認していない tensor を読み込むことになるからです。
+
+| エンジン | 走査 |
+| --- | --- |
+| `qsa27b`、`qwen27b_dense` | `WeightVisitor` ([qwen35_model.hpp](../engine/src/qwen35_common/qwen35_model.hpp))。`TrunkModel::load` が一回目は確認だけ、二回目に読み込む |
+| `gigachat4` | `load_tensors`。`Model::checking` が立っている一回目は確認だけ |
+
+**禁止** (導入時点の `engine/src/qsa27b/qsa27b_engine.cu` の `load_model`。Stage 2 で解消しました):
 
 ```cpp
 const std::string p = "qwen35.";                          // general.architecture を見ていない
@@ -119,7 +126,7 @@ m.mla_rank = get_u("attention.mla_kv_lora_rank", 0);
 if (m.mla_rank > 0) { m.is_mla = true; }                  // 判定が読み込みの中にあり、以後の全処理に分岐が広がる
 ```
 
-**準拠** (判定は THE FAMILY SWITCH で一回。移行後の形を示す例です。`tools/test_check_model_boundaries.py` がこのコードを検査に通します):
+**準拠** (判定は THE FAMILY SWITCH で一回。`tools/test_check_model_boundaries.py` がこのコードを検査に通します):
 
 ```cpp
 // engine/src/program/generate.cpp: THE FAMILY SWITCH (GPU に触る前)
@@ -158,7 +165,9 @@ for (int i = 1; i + 1 < argc; ++i) {
 
 - dispatch の条件は `==` か `case` で書きます。`!=`、否定、`else` だけの分岐、`default:` からの dispatch は検査で失敗します。
 - dispatch した family の `ModelVariant` は、すべてどれかのエンジンに割り当てます。
-- エンジンは `--model` と同じ意味で `--native` を受け取ります。switch は両方を見て、`argv` をそのまま渡すからです。`engine/src/qsa27b/qsa27b_engine.cu` は導入時点で `--native` を受け取りません。配線のときに足します。
+- `ModelVariant` で dispatch する switch は、その場で `classify_model` を呼びます。
+- エンジンを選ぶのは THE FAMILY SWITCH だけです。`generate.cpp` の他の場所で `<family>::run` を呼ぶこと、`using` や名前空間の別名で family を隠すことは検査で失敗します。
+- エンジンは `--model` と同じ意味で `--native` を受け取ります。switch は両方を見て、`argv` をそのまま渡すからです。
 - standalone の `strata-<family>` も、自分の入口で `classify_model` を呼びます。自分の variant でなければ拒否します。
 
 ## Rule 2: カーネルはモデルを知らない
@@ -228,7 +237,7 @@ __global__ void k_latent_block_attn(const uint8_t* c_kv, int mla_rank, bool use_
 - 二つの family に同じコードが必要なら、まず「モデル名なしで意味が説明できるか」を確認します。できれば `*_common` へ、できなければ各 family に持たせます。
 - `if (is_dense)` / `if (is_mla)` を層ループ、KV 確保、prefill / decode、カーネルに散らすことは **禁止** です。
 
-**禁止** (導入時点の負債: `engine/src/qsa27b/qsa27b_engine.cu`。commit `b29c565` で `is_mla` を含む行は 23 行):
+**禁止** (commit `b29c565` の `engine/src/qsa27b/qsa27b_engine.cu`。`is_mla` を含む行は 23 行でした):
 
 ```cpp
 if (m->is_mla) {                                   // KV 確保
@@ -241,33 +250,37 @@ if (!m->is_mla) { apply(L.wk, kx, T); apply(L.wv, vx, T); k_attn_prep_f16<<<...>
 else            { apply(L.w_dkv, mla_c_raw, T); apply(L.w_kr, mla_kr_raw, T); /* ... */ }
 ```
 
-**準拠** (Pattern A。移行後の形を示す例です):
+**準拠** (Pattern A):
 
 ```cpp
-// engine/src/qwen35_common/trunk.cuh          attention を知らない trunk
-namespace strata::qwen35_common { void gdn_layer(/* ... */); void ffn_layer(/* ... */); }
+// engine/src/qwen35_common/qwen35_trunk.hpp    attention を知らない trunk。family は hook を実装する
+class TrunkEngine {
+    virtual bool attn_init(int n_slots) = 0;
+    virtual void attn_forward(const Layer& L, const ForwardArgs& a, int slot, LayerPatch* patch) = 0;
+};
 
-// engine/src/qsa27b/qsa27b_engine.cu          FP16 の KV だけを知る
-#include "../qwen35_common/trunk.cuh"
-kc[i] = (__half*) dalloc(...);
+// engine/src/qwen27b_dense/qwen27b_engine.cu   連続した FP16 の KV だけを知る
+class Engine : public TrunkEngine { bool attn_init(int n_slots) override { kc.push_back((__half*) dalloc(...)); /* ... */ } };
 
-// engine/src/qsa27b_mla/qsa27b_mla_engine.cu       latent KV だけを知る
-#include "../qwen35_common/trunk.cuh"
+// engine/src/qsa27b_mla/qsa27b_mla_engine.cu   (後続の作業) latent KV だけを知る
+#include "../qwen35_common/qwen35_trunk.hpp"
 #include "../qsa_common/indexer_kernels.cuh"
-mla_c_kv[i] = (uint8_t*) dalloc(...);
+class Engine : public TrunkEngine { bool attn_init(int n_slots) override { mla_c_kv.push_back((uint8_t*) dalloc(...)); /* ... */ } };
 ```
+
+- `*_common` と `engine/src/adapters/` の **device コードは一度だけ compile します**。kernel を持つ `.cu` は静的ライブラリ (`strata_qwen35_common`、`strata_qwen35_adapters`) に一つだけ置き、family の翻訳単位は host の関数 (`qwen35_ops.hpp`、`TrunkEngine`) から起動します。kernel を定義したヘッダを二つの family が include すると、`strata` に両方を link したとき、kernel の host stub が二重定義になります。
 
 #### Stage 2 の範囲 (決定事項)
 
-| 対象 | Stage 2 でやること |
+| 対象 | Stage 2 の結果 |
 | --- | --- |
-| `strata-qwen27b` (`engine/src/qwen27b_dense/`) | `strata-qsa27b` から完全に分ける。`engine/src/qwen35_common/` と `engine/src/adapters/` を使い、`engine/src/qsa27b/` は include しない |
+| `strata-qwen27b` (`engine/src/qwen27b_dense/`) | `Qwen35Dense` を担当する。`strata-qsa27b` から完全に分かれ、`engine/src/qwen35_common/` と `engine/src/adapters/` だけを使う |
 | `strata-qsa27b` (`engine/src/qsa27b/`) | `Qwen35Qsa` を担当する。以前からある `Qwen35QsaMla` の互換は **暫定で** 残す |
 | `qsa27b_mla` (`strata-qsa27b-mla`) | Stage 2 では作らない。後続の作業で `engine/src/qsa_common/` と一緒に分ける |
 
-- 暫定期間中、`engine/src/qsa27b/` に新しい `is_mla` を **一つも** 足してはいけません。`grep -c is_mla engine/src/qsa27b/qsa27b_engine.cu` は 23 から減るだけです。
-- `*_common` と `engine/src/adapters/` に `is_mla` を持ち込んではいけません。
-- これはホスト側の分岐なので機械検査の対象外です。レビューで数を確認します。
+- 暫定期間中、`engine/src/qsa27b/` に新しい `is_mla` を **一つも** 足してはいけません。数えるのは **`engine/src/qsa27b/` のディレクトリ全体で `is_mla` を含む行の合計** で (`grep -rc is_mla engine/src/qsa27b/` の和)、一つのファイルの行数ではありません。`<= 23` (導入時点の数) で、減るだけです。Stage 2 で 13 になり、検査の上限 (`FLAG_LINES`) も 13 です。
+- `*_common` と `engine/src/adapters/` に `is_mla` / `IS_MLA` を持ち込んではいけません。コメントも含めて **0** です (`is_dense`、`is_qsa` も同じ)。
+- この二つは `check_model_boundaries.py` の flags 検査が判定します。分岐そのもの (ホスト側の `if`) の良し悪しはレビューで確認します。
 
 ### Class C: 直交する任意の adapter
 
@@ -275,7 +288,13 @@ mla_c_kv[i] = (uint8_t*) dalloc(...);
 - 自己完結したヘッダ / モジュールに置きます。読み込みも、状態も、カーネルもその中です。
 - 一つの family だけが使うなら、その family のディレクトリに置きます。複数の variant や family が使うなら `engine/src/adapters/` に置きます。
 - `engine/src/adapters/` が include できるのは `engine/src/{adapters,core,kernels}/`、`engine/src/*_common/`、`engine/include/` (family の公開ヘッダを除く) だけです。family のファイルは **include できません**。
-- adapter が必要とするカーネルは trunk のカーネルです。`<trunk>_common/` に置き、attention 専用のヘッダには依存しません。今の `engine/src/qsa27b/looped_adapter.cuh` と `dfly2_drafter.cuh` は `qsa27b_kernels.cuh` を include しています。`engine/src/adapters/` へ移すときは、使っているカーネルを先に `engine/src/qwen35_common/` (QSA 専用なら `engine/src/qsa_common/`) へ移します。
+- adapter が必要とする trunk のカーネルは `<trunk>_common/` に置きます。adapter は attention 専用のヘッダに依存しません。attention に触れる必要があるときは、adapter が interface を定義し、family が実装します。
+
+| adapter | interface | 実装するもの |
+| --- | --- | --- |
+| Looped ([looped_adapter.cuh](../engine/src/adapters/looped_adapter.cuh)) | `PassPlan` (追加の pass と state slot)、`LayerPatch` (projection への加算) | adapter が実装し、trunk が呼ぶ。attention からは KV slot の番号と `LayerPatch` だけが見える |
+| DFly2 ([dfly2_drafter.cuh](../engine/src/adapters/dfly2_drafter.cuh)) | `DFly2Context` (drafter が読む target の context) | `qsa27b` が FP16 の KV と latent KV の二つを実装する |
+| Built-in MTP (`blk.64`) | なし | 普通の GQA attention なので `engine/src/qwen35_common/` にある |
 - 無効なときは、確保 0 byte、起動カーネル 0、hot path の追加分岐 0 で、出力は baseline と bit 一致です。
 - adapter は variant ではありません。`ModelVariant` に足さず、明示的なフラグ (`--loop-adapter`、`--dfly2`) で有効にします。
 
@@ -321,14 +340,15 @@ cmake --build /tmp/strata-cpu-check --target model_family_test
 | --- | --- | --- |
 | includes | family から別 family、共有コード・`*_common`・`adapters` から family、dispatcher の外から `engine/src/program/`、`adapters` から許可外への `#include`。相対、repo 相対、`<...>`、symlink、`-I` 経由、任意の拡張子、`engine/src` の外を経由したものを含む | なし |
 | kernels | Rule 2 の表の名前 | なし |
+| flags | `*_common` と `engine/src/adapters/` の `is_mla` / `is_dense` / `is_qsa` (コメントを含む)、`FLAG_LINES` の上限を超える `engine/src/qsa27b/` の `is_mla` の行 | なし |
 | registry: 登録 | `model_family.hpp` の表の不整合、`FAMILY_MODELS` に無い family、知らない `strata-*` 実行ファイル | なし |
-| registry: dispatch | `!=`・否定・`else`・`default:` からの dispatch、`FAMILY_MODELS` と違う family / variant / 名前空間、どのエンジンにも割り当てられていない variant、マクロが無くて compile されない dispatch | なし |
+| registry: dispatch | `!=`・否定・`else`・`default:` からの dispatch、`FAMILY_MODELS` と違う family / variant / 名前空間、どのエンジンにも割り当てられていない variant、マクロが無くて compile されない dispatch、`classify_model` を呼ばない `ModelVariant` の dispatch、THE FAMILY SWITCH の外の `<family>::run`、family を隠す `using` | なし |
 | registry: `--families` | `STRATA_HAVE_*` の全組み合わせのどれかで、`--families` と switch が違う | なし |
 | registry: エラー | `classify_model` / `model_variant` を囲む、エラーを返さない `catch`、使われない戻り値、`Refused` で `return 2` しない switch | なし |
-| registry: 未配線 | `strata-<family>` の dispatch が **まったく無い** | `LEGACY_DISPATCH_ALLOWLIST` |
+| registry: 未配線 | `strata-<family>` の dispatch が **まったく無い** | `LEGACY_DISPATCH_ALLOWLIST` (空) |
 
-- `LEGACY_DISPATCH_ALLOWLIST` に入れてよいのは、このルールより前からある負債だけです。導入時点では `strata-gigachat4` と `strata-qsa27b` の二つで、どちらも専用バイナリからしか起動できません。
-- allowlist は **縮むだけ** です。上限の名前は `tools/test_check_model_boundaries.py` に文字どおり書いてあります。dispatch を配線した項目、存在しない実行ファイルの項目が残っていると、それ自体が違反になります。壊れた dispatch は allowlist では隠れません。
+- `LEGACY_DISPATCH_ALLOWLIST` は **空** です。導入時点の負債 (`strata-gigachat4` と `strata-qsa27b`) は Stage 2 で配線しました。
+- 二度と足しません。空であることを `tools/test_check_model_boundaries.py` が確認します。dispatch を配線した項目、存在しない実行ファイルの項目は、それ自体が違反です。壊れた dispatch は allowlist では隠れません。
 - 検査を通すための改名 (`is_mla` → `mode == 2`) は Rule 2 / Rule 3 の違反です。
 
 機械では検査せず、レビューで確認するもの:
@@ -337,7 +357,7 @@ cmake --build /tmp/strata-cpu-check --target model_family_test
 | --- | --- |
 | 1 | `gguf_reader.hpp` の外での判定、`"qwen35."` のような固定の接頭辞、エンジンが確保の前に guard を呼んでいること |
 | 2 | モデルを意味する `variant` / `mode` などの中立な名前 |
-| 3 | ホストコードの `if (is_mla)` (層ループ、KV 確保、prefill / decode)、family 間のコードのコピー、CMake のリンクと source の共有、adapter が無効なときのコスト 0 |
+| 3 | ホストコードの `if (is_mla)` (層ループ、KV 確保、prefill / decode。行数は flags 検査)、family 間のコードのコピー、CMake のリンクと source の共有、adapter が無効なときのコスト 0 |
 | 4 | 既存モデルの hot path の分岐、parity、spill、速度 |
 | 5 | `terminal/serve` の config、実モデルでの確認 |
 
@@ -352,7 +372,8 @@ Class: A (architecture/trunk) / B (same trunk, other mechanism) / C (optional ad
 - [ ] Rule 1: classified once, before any GPU allocation, in model_family.hpp + gguf_reader.hpp
 - [ ] Rule 1: unknown / contradictory GGUFs refused with the reason; no hardcoded metadata prefix without an architecture check
 - [ ] Rule 1: THE FAMILY SWITCH and `strata --families` agree; classify_model's Refused returns 2, no error swallowed
-- [ ] Rule 1: the engine accepts --native as --model; an absent nextn_predict_layers is 0
+- [ ] Rule 1: the engine accepts --native as --model; an absent nextn_predict_layers is 0 (qwen35, gigachat4 only)
+- [ ] Rule 1: every tensor the engine loads is checked (name, shape, type, inside the file) before the first cudaMalloc; exit 2
 - [ ] Rule 2: no model identity in __global__ / __device__ template or function parameters, bodies or #if conditions
 - [ ] Rule 3: own directory + static library + strata-<family>; zero cross-family #include
 - [ ] Rule 3 (B): only attention-agnostic code in <trunk>_common; no new is_dense / is_mla branch in loops, KV, prefill, decode
@@ -361,7 +382,7 @@ Class: A (architecture/trunk) / B (same trunk, other mechanism) / C (optional ad
 - [ ] Rule 4: shared code touched? per affected model: cos >= 0.9999, greedy tokens equal, 0 bytes spill, before/after speed
 - [ ] Rule 5: synthetic GGUF test in engine/tests/core; `model_family_test --real` on the real file
 - [ ] Rule 5: terminal/serve config JSON starts it; existing configs unchanged
-- [ ] Rule 6: `python3 tools/check_model_boundaries.py` passes; LEGACY_DISPATCH_ALLOWLIST not extended
+- [ ] Rule 6: `python3 tools/check_model_boundaries.py` passes; LEGACY_DISPATCH_ALLOWLIST is empty, FLAG_LINES not raised
 
 Passed: <command, revision, output>
 Failed: <command and failure, or none>

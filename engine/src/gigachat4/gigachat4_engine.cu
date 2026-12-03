@@ -149,7 +149,7 @@ struct Profiler {
 
 struct Hparams {
     int64_t n_layer = 32;
-    int64_t n_nextn = 1;
+    int64_t n_nextn = 0;
     int64_t n_embd = 2560;
     int64_t n_head = 32;
     int64_t n_head_kv = 1;
@@ -305,7 +305,35 @@ struct Model {
         return p;
     }
 
+    // load_model walks the tensors twice: first `checking` (names, types and that the data is inside the file; nothing on the GPU), then to
+    // upload them, so that a missing or cut-off tensor is reported before anything is allocated.
+    bool checking = false;
+    std::string problem;   // the checking walk's first finding
+
+    void found(const std::string& what) {
+        if (problem.empty()) problem = what;
+    }
+    const strata::TensorInfo* check_tensor(const char* name) {
+        size_t shard = 0;
+        const strata::TensorInfo* t = gguf->find(name, &shard);
+        if (!t) {
+            found(std::string("missing tensor: ") + name);
+            return nullptr;
+        }
+        if (!gguf->in_bounds(*t, shard)) {
+            found(std::string(name) + ": its data is not inside the file, or its type is unknown");
+            return nullptr;
+        }
+        return t;
+    }
+
     float* upload_f32(const char* name) {
+        if (checking) {
+            const strata::TensorInfo* t = check_tensor(name);
+            if (t && t->type != 0 && !strata::quant::can_dequant((strata::quant::Type) t->type))
+                found(std::string(name) + ": type " + std::to_string(t->type) + " cannot be read as fp32");
+            return nullptr;
+        }
         const strata::TensorInfo* t = nullptr;
         const uint8_t* raw = find_tensor(name, &t);
         if (!raw || !t) {
@@ -329,10 +357,16 @@ struct Model {
 
     DenseMat upload_mat(const char* name) {
         const strata::TensorInfo* t = nullptr;
-        const uint8_t* raw = find_tensor(name, &t);
-        if (!raw || !t) {
-            std::fprintf(stderr, "strata-gigachat4: missing tensor %s\n", name);
-            std::exit(1);
+        const uint8_t* raw = nullptr;
+        if (checking) {
+            t = check_tensor(name);
+            if (!t) return {};
+        } else {
+            raw = find_tensor(name, &t);
+            if (!raw || !t) {
+                std::fprintf(stderr, "strata-gigachat4: missing tensor %s\n", name);
+                std::exit(1);
+            }
         }
         DenseMat m;
         m.type = (int) t->type;
@@ -342,6 +376,14 @@ struct Model {
         m.bytes = (m.type == 0)
             ? ((size_t) t->elements() * sizeof(float))
             : K::native_mmvq_weight_bytes(m.type, (int) m.n_in, (int) m.n_out);
+        if (checking) {
+            if (m.type != 0 && !K::native_mmvq_supported(m.type))
+                found(std::string(name) + ": type " + std::to_string(m.type) + " is not supported for a matrix");
+            else if (m.bytes != (size_t) strata::tensor_payload_bytes(*t))
+                found(std::string(name) + ": " + std::to_string(m.bytes) + " bytes expected, the file has " +
+                      std::to_string(strata::tensor_payload_bytes(*t)));
+            return m;
+        }
         m.d = gpu_malloc(m.bytes);
         CK(cudaMemcpy(m.d, raw, m.bytes, cudaMemcpyHostToDevice));
         return m;
@@ -2854,77 +2896,9 @@ void load_mla_dsa_weights(Model& m, LayerWeights& L, const std::string& p) {
     L.idx_proj = m.upload_mat((p + "indexer.proj.weight").c_str());
 }
 
-bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& err) {
-    try {
-        m.gguf = std::make_unique<strata::GgufModel>(strata::gguf_split_paths(path));
-    } catch (const std::exception& ex) {
-        err = ex.what();
-        return false;
-    }
-    const strata::GgufFile& meta = m.gguf->meta();
-    const auto* arch_v = meta.get("general.architecture");
-    std::string arch = arch_v ? arch_v->s : "";
-    if (arch != "gigachat4") {
-        err = "Expected general.architecture == 'gigachat4', got '" + arch + "'";
-        return false;
-    }
-
+/// Every tensor of the model, one after another: checked (m.checking) or uploaded.
+void load_tensors(Model& m, bool load_mtp) {
     auto& hp = m.hp;
-    auto get_i = [&](const char* k, int64_t def) -> int64_t {
-        if (const auto* kv = meta.get(k)) return kv->is_num() ? (int64_t) kv->num() : def;
-        return def;
-    };
-    auto get_f = [&](const char* k, float def) -> float {
-        if (const auto* kv = meta.get(k)) return (float) kv->num();
-        return def;
-    };
-
-    const int64_t block_count = get_i("gigachat4.block_count", 33);
-    hp.n_nextn = get_i("gigachat4.nextn_predict_layers", 1);
-    hp.n_layer = block_count - hp.n_nextn;
-    hp.n_embd = get_i("gigachat4.embedding_length", 2560);
-    hp.n_head = get_i("gigachat4.attention.head_count", 32);
-    hp.n_head_kv = get_i("gigachat4.attention.head_count_kv", 1);
-    hp.n_lora_q = get_i("gigachat4.attention.q_lora_rank", 1536);
-    hp.n_lora_kv = get_i("gigachat4.attention.kv_lora_rank", 512);
-    hp.head_k_mla = get_i("gigachat4.attention.key_length_mla", 192);
-    hp.head_v_mla = get_i("gigachat4.attention.value_length_mla", 128);
-    hp.n_rot = get_i("gigachat4.rope.dimension_count", 64);
-    hp.n_dense_lead = get_i("gigachat4.leading_dense_block_count", 1);
-    hp.n_expert = get_i("gigachat4.expert_count", 192);
-    hp.n_expert_used = get_i("gigachat4.expert_used_count", 8);
-    hp.n_ff_exp = get_i("gigachat4.expert_feed_forward_length", 768);
-    hp.n_ff_shexp = get_i("gigachat4.expert_shared_feed_forward_length", 768);
-    hp.norm_gate_rank = get_i("gigachat4.norm_gate_rank", 16);
-    hp.vocab_size = get_i("gigachat4.vocab_size", 128256);
-
-    hp.ssm_d_conv = get_i("gigachat4.ssm.conv_kernel", 4);
-    hp.ssm_d_state = get_i("gigachat4.ssm.state_size", 128);
-    hp.ssm_n_group = get_i("gigachat4.ssm.group_count", 16);
-    hp.ssm_dt_rank = get_i("gigachat4.ssm.time_step_rank", 32);
-    hp.ssm_d_inner = get_i("gigachat4.ssm.inner_size", 4096);
-
-    hp.idx_n_head = get_i("gigachat4.attention.indexer.head_count", 64);
-    hp.idx_head_dim = get_i("gigachat4.attention.indexer.key_length", 128);
-    hp.idx_top_k = get_i("gigachat4.attention.indexer.top_k", 2048);
-
-    hp.rms_eps = get_f("gigachat4.attention.layer_norm_rms_epsilon", 1e-6f);
-    hp.expert_weights_scale = get_f("gigachat4.expert_weights_scale", 2.5f);
-    hp.final_logit_softcap = get_f("gigachat4.final_logit_softcapping", 30.0f);
-    hp.rope_freq_base = get_f("gigachat4.rope.freq_base", 100000.0f);
-    hp.rope_factor = get_f("gigachat4.rope.scaling.factor", 32.0f);
-    hp.rope_orig_ctx = get_i("gigachat4.rope.scaling.original_context_length", 32768);
-    hp.yarn_beta_fast = get_f("gigachat4.rope.scaling.yarn_beta_fast", 32.0f);
-    hp.yarn_beta_slow = get_f("gigachat4.rope.scaling.yarn_beta_slow", 1.0f);
-    hp.yarn_log_mul = get_f("gigachat4.rope.scaling.yarn_log_multiplier", 0.1f);
-
-    hp.is_recurrent.assign((size_t) hp.n_layer, true);
-    if (const auto* kv = meta.get("gigachat4.attention.recurrent_layers")) {
-        for (int i = 0; i < hp.n_layer && i < (int) kv->items.size(); ++i) {
-            hp.is_recurrent[i] = kv->items[i].u != 0;
-        }
-    }
-
     // Upload embedding + output head directly to GPU
     m.tok_embd = m.upload_mat("token_embd.weight");
     m.output_norm = m.upload_gated_norm("output_norm", hp.n_embd);
@@ -2977,8 +2951,8 @@ bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& e
         }
     }
 
-    // Load MTP (layer 32)
-    if (load_mtp && hp.n_nextn > 0 && m.find_tensor("blk.32.nextn.eh_proj.weight") != nullptr) {
+    // Load MTP (the block behind the trunk)
+    if (load_mtp && hp.n_nextn > 0 && m.find_tensor(("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight").c_str()) != nullptr) {
         const std::string p = "blk." + std::to_string(hp.n_layer) + ".";
         auto& M = m.mtp;
         M.present = true;
@@ -3001,6 +2975,87 @@ bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& e
         M.shared_head_norm = m.upload_gated_norm(p + "nextn.shared_head_norm", hp.n_embd);
         M.shared_head_head = m.upload_mat((p + "nextn.shared_head_head.weight").c_str());
     }
+}
+
+bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& err) {
+    try {
+        m.gguf = std::make_unique<strata::GgufModel>(strata::gguf_split_paths(path));
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        return false;
+    }
+    const strata::GgufFile& meta = m.gguf->meta();
+    const auto* arch_v = meta.get("general.architecture");
+    std::string arch = arch_v ? arch_v->s : "";
+    if (arch != "gigachat4") {
+        err = "Expected general.architecture == 'gigachat4', got '" + arch + "'";
+        return false;
+    }
+
+    auto& hp = m.hp;
+    auto get_i = [&](const char* k, int64_t def) -> int64_t {
+        if (const auto* kv = meta.get(k)) return kv->is_num() ? (int64_t) kv->num() : def;
+        return def;
+    };
+    auto get_f = [&](const char* k, float def) -> float {
+        if (const auto* kv = meta.get(k)) return (float) kv->num();
+        return def;
+    };
+
+    const int64_t block_count = get_i("gigachat4.block_count", 33);
+    hp.n_nextn = get_i("gigachat4.nextn_predict_layers", 0);   // no key: no MTP block
+    hp.n_layer = block_count - hp.n_nextn;
+    hp.n_embd = get_i("gigachat4.embedding_length", 2560);
+    hp.n_head = get_i("gigachat4.attention.head_count", 32);
+    hp.n_head_kv = get_i("gigachat4.attention.head_count_kv", 1);
+    hp.n_lora_q = get_i("gigachat4.attention.q_lora_rank", 1536);
+    hp.n_lora_kv = get_i("gigachat4.attention.kv_lora_rank", 512);
+    hp.head_k_mla = get_i("gigachat4.attention.key_length_mla", 192);
+    hp.head_v_mla = get_i("gigachat4.attention.value_length_mla", 128);
+    hp.n_rot = get_i("gigachat4.rope.dimension_count", 64);
+    hp.n_dense_lead = get_i("gigachat4.leading_dense_block_count", 1);
+    hp.n_expert = get_i("gigachat4.expert_count", 192);
+    hp.n_expert_used = get_i("gigachat4.expert_used_count", 8);
+    hp.n_ff_exp = get_i("gigachat4.expert_feed_forward_length", 768);
+    hp.n_ff_shexp = get_i("gigachat4.expert_shared_feed_forward_length", 768);
+    hp.norm_gate_rank = get_i("gigachat4.norm_gate_rank", 16);
+    hp.vocab_size = get_i("gigachat4.vocab_size", 128256);
+
+    hp.ssm_d_conv = get_i("gigachat4.ssm.conv_kernel", 4);
+    hp.ssm_d_state = get_i("gigachat4.ssm.state_size", 128);
+    hp.ssm_n_group = get_i("gigachat4.ssm.group_count", 16);
+    hp.ssm_dt_rank = get_i("gigachat4.ssm.time_step_rank", 32);
+    hp.ssm_d_inner = get_i("gigachat4.ssm.inner_size", 4096);
+
+    hp.idx_n_head = get_i("gigachat4.attention.indexer.head_count", 64);
+    hp.idx_head_dim = get_i("gigachat4.attention.indexer.key_length", 128);
+    hp.idx_top_k = get_i("gigachat4.attention.indexer.top_k", 2048);
+
+    hp.rms_eps = get_f("gigachat4.attention.layer_norm_rms_epsilon", 1e-6f);
+    hp.expert_weights_scale = get_f("gigachat4.expert_weights_scale", 2.5f);
+    hp.final_logit_softcap = get_f("gigachat4.final_logit_softcapping", 30.0f);
+    hp.rope_freq_base = get_f("gigachat4.rope.freq_base", 100000.0f);
+    hp.rope_factor = get_f("gigachat4.rope.scaling.factor", 32.0f);
+    hp.rope_orig_ctx = get_i("gigachat4.rope.scaling.original_context_length", 32768);
+    hp.yarn_beta_fast = get_f("gigachat4.rope.scaling.yarn_beta_fast", 32.0f);
+    hp.yarn_beta_slow = get_f("gigachat4.rope.scaling.yarn_beta_slow", 1.0f);
+    hp.yarn_log_mul = get_f("gigachat4.rope.scaling.yarn_log_multiplier", 0.1f);
+
+    hp.is_recurrent.assign((size_t) hp.n_layer, true);
+    if (const auto* kv = meta.get("gigachat4.attention.recurrent_layers")) {
+        for (int i = 0; i < hp.n_layer && i < (int) kv->items.size(); ++i) {
+            hp.is_recurrent[i] = kv->items[i].u != 0;
+        }
+    }
+
+    m.checking = true;
+    load_tensors(m, load_mtp);
+    m.checking = false;
+    if (!m.problem.empty()) {
+        err = m.problem;
+        return false;
+    }
+    load_tensors(m, load_mtp);
     return true;
 }
 
@@ -3101,7 +3156,7 @@ int run(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--model" || a == "--native") model_path = next();
+        if (a == "--model" || a == "--native" || a == "-m") model_path = next();
         else if (a == "--tokens") tokens_str = next();
         else if (a == "--max-context") max_ctx = std::atoi(next());
         else if (a == "--max-new" || a == "-n") max_new = std::atoi(next());
@@ -3141,11 +3196,23 @@ int run(int argc, char** argv) {
     }
 
     auto t_load0 = Clock::now();
-    Model model;
     std::string err;
+    // what the file is, before any GPU allocation (docs/MODEL_ADDITION_RULES.md, rule 1)
+    strata::ModelFamily fam;
+    strata::ModelVariant variant;
+    if (strata::classify_model(model_path, fam, variant, err) != strata::ModelCheck::Identified) {
+        std::fprintf(stderr, "strata-gigachat4: %s\n", err.c_str());
+        return 2;
+    }
+    if (fam != strata::ModelFamily::GigaChat4) {
+        std::fprintf(stderr, "strata-gigachat4: %s holds %s; this program runs %s only (use `strata`)\n", model_path.c_str(),
+                     strata::model_family_title(fam), strata::model_family_title(strata::ModelFamily::GigaChat4));
+        return 2;
+    }
+    Model model;
     if (!load_model(model_path, model, test_mtp, err)) {
         std::fprintf(stderr, "strata-gigachat4: load failed: %s\n", err.c_str());
-        return 1;
+        return 2;
     }
     const char* env_skip_mtp = std::getenv("STRATA_MTP_SKIP_PREFILL");
     const bool force_full_mtp_pp = (env_skip_mtp && env_skip_mtp[0] == '0');

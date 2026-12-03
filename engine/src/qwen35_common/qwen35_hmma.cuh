@@ -1,4 +1,5 @@
 #pragma once
+// src/qwen35_common/qwen35_hmma.cuh - included by qwen35_trunk.cu only (see qwen35_common_kernels.cuh).
 // ============================================================================
 // Extensible Coalesced Volta HMMA.884 (wmma 16x16x16 FP16->FP32) Verify GEMM.
 //
@@ -16,11 +17,11 @@
 #include <mma.h>
 #include <stdint.h>
 
-namespace strata::qsa27b {
+namespace strata::qwen35_common {
 
 using namespace nvcuda;
 
-__device__ __constant__ int8_t kQsaIq4nlTable[16] = {
+static __device__ __constant__ int8_t kIq4nlTable[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
@@ -112,7 +113,7 @@ struct TraitIQ4XS {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint8_t idx = hi ? (qs[j] >> 4) : (qs[j] & 0x0F);
-            out8[j] = __float2half(dl * (float) kQsaIq4nlTable[idx]);
+            out8[j] = __float2half(dl * (float) kIq4nlTable[idx]);
         }
     }
 };
@@ -224,4 +225,4 @@ inline void launch_hmma_verify_gemm(int ggml_type, const void* W, const __half* 
     }
 }
 
-}  // namespace strata::qsa27b
+}  // namespace strata::qwen35_common

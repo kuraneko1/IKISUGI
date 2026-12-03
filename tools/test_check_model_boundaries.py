@@ -582,8 +582,16 @@ class RegistryCheck(Repo):
         rc, out = self.cli("--no-allowlist")
         self.assertEqual(rc, 1)
         self.assertEqual([line.split()[2] for line in out.splitlines() if line.startswith("FAIL")], ["strata-gigachat4:", "strata-qsa27b:"])
-        B.LEGACY_DISPATCH_ALLOWLIST = {}
+        B.LEGACY_DISPATCH_ALLOWLIST = frozenset()
         self.assertEqual(self.cli()[0], 1)
+
+    def test_the_empty_allowlist_changes_nothing(self):
+        self.assertEqual(B.LEGACY_DISPATCH_ALLOWLIST, frozenset())
+        self.assertEqual(self.cli(), self.cli("--no-allowlist"))                                  # clean
+        self.registry(cmake=self.add_family("gigachat4", "strata-gigachat4"))
+        self.assertEqual(self.cli(), self.cli("--no-allowlist"))                                  # and with a violation
+        self.assertEqual(self.cli()[0], 1)
+        self.assertNotIn("allowed (legacy)", self.cli()[1])
 
     def test_the_allowlist_takes_no_new_name(self):
         self.registry(cmake=self.add_family("newmodel", "strata-newmodel"))
@@ -644,8 +652,10 @@ class RegistryCheck(Repo):
                  + self.add_family("gigachat4", "strata-gigachat4") + self.DEFINE % "QWEN27B" + self.DEFINE % "GIGACHAT4")
         self.registry(cmake=cmake, guard=" || defined(STRATA_HAVE_QWEN27B) || defined(STRATA_HAVE_GIGACHAT4)",
                       families='#ifdef STRATA_HAVE_QWEN27B\n            std::printf(" qwen35");\n#endif\n' + self.GIGA["families"],
-                      dispatch="#ifdef STRATA_HAVE_QWEN27B\n" + body + "#endif\n" + self.GIGA["dispatch"])
+                      dispatch=(self.CLASSIFY if classify else "") + "#ifdef STRATA_HAVE_QWEN27B\n" + body + "#endif\n" + self.GIGA["dispatch"])
 
+    CLASSIFY = ("        strata::ModelVariant variant;\n        std::string err;\n"
+                "        if (strata::classify_model(argv[i + 1], fam, variant, err) == strata::ModelCheck::Refused) return 2;\n")
     DENSE = "        if (variant == strata::ModelVariant::Qwen35Dense) return strata::qwen27b_dense::run(argc, argv);\n"
     QSA = ("        if (variant == strata::ModelVariant::Qwen35Qsa || variant == strata::ModelVariant::Qwen35QsaMla)\n"
            "            return strata::qsa27b::run(argc, argv);\n")
@@ -671,6 +681,35 @@ class RegistryCheck(Repo):
     def test_a_variant_nobody_runs(self):
         self.variants(self.DENSE + self.QSA.replace(" || variant == strata::ModelVariant::Qwen35QsaMla", ""))
         self.fails("ModelFamily::Qwen35 is dispatched, and ModelVariant::Qwen35QsaMla to no engine")
+
+    def test_a_variant_dispatch_needs_classify_model(self):
+        self.variants(self.DENSE + self.QSA, classify=False)
+        self.fails("THE FAMILY SWITCH dispatches on a ModelVariant, and does not call classify_model")
+
+    def outside(self, code):
+        p = self.root / "engine/src/program/generate.cpp"
+        text = GENERATE_CPP % {"families": "", "dispatch": "", "guard": ""}
+        self.write("engine/src/program/generate.cpp", text.replace("    return 0;\n}\n", code + "    return 0;\n}\n"))
+        self.assertIn(code, p.read_text(encoding="utf-8"))
+
+    def test_an_engine_run_outside_the_switch(self):
+        self.outside("    if (argc > 9) return strata::inkling2::run(argc, argv);\n")
+        self.fails("inkling2::run outside THE FAMILY SWITCH")
+        self.outside("    auto f = &strata::qwen35::run;\n")                # not called, but taken
+        self.fails("qwen35::run outside THE FAMILY SWITCH")
+        self.outside("    return other::run(argc, argv);\n")                # nobody's engine
+        self.passes()
+        self.outside("    // strata::inkling2::run(argc, argv)\n")
+        self.passes()
+
+    def test_using_hides_an_engine(self):
+        for code in ("    using namespace strata::inkling2;\n", "    using strata::inkling2::run;\n", "    namespace e = strata::qwen35;\n"):
+            with self.subTest(code):
+                self.outside(code)
+                bad, _ = self.check()
+                self.assertTrue(any("hides which engine a call runs" in b for b in bad), bad)
+        self.outside("    using namespace strata::core;\n")
+        self.passes()
 
     def test_not_equal_is_not_a_dispatch(self):
         self.variants(self.DENSE.replace("==", "!=") + self.QSA)
@@ -754,19 +793,19 @@ class RegistryCheck(Repo):
     REFUSE = "        if (check == strata::ModelCheck::Refused) { std::fprintf(stderr, \"strata: %s\\n\", err.c_str()); return 2; }\n"
 
     def test_the_refusal_is_returned(self):
-        self.variants(self.CHECK + self.REFUSE + self.DENSE + self.QSA)
+        self.variants(self.CHECK + self.REFUSE + self.DENSE + self.QSA, classify=False)
         self.passes()
-        self.variants(self.CHECK + self.REFUSE.replace("{ std::fprintf", "{\n            std::fprintf").replace("return 2; }", "return 2;\n        }") + self.DENSE + self.QSA)
+        self.variants(self.CHECK + self.REFUSE.replace("{ std::fprintf", "{\n            std::fprintf").replace("return 2; }", "return 2;\n        }") + self.DENSE + self.QSA, classify=False)
         self.passes()
         self.variants("        std::string err;\n        switch (strata::classify_model(argv[i + 1], fam, variant, err)) {\n"
-                      "        case strata::ModelCheck::Refused: std::fprintf(stderr, \"%s\", err.c_str()); return 2;\n        default: break;\n        }\n" + self.DENSE + self.QSA)
+                      "        case strata::ModelCheck::Refused: std::fprintf(stderr, \"%s\", err.c_str()); return 2;\n        default: break;\n        }\n" + self.DENSE + self.QSA, classify=False)
         self.passes()
 
     def test_the_refusal_is_ignored(self):
         for body in (self.CHECK, self.CHECK + self.REFUSE.replace(" return 2;", ""), self.CHECK + self.REFUSE.replace("Refused", "Unreadable"),
                      self.CHECK + self.REFUSE.replace("return 2", "return 0")):
             with self.subTest(body):
-                self.variants(body + self.DENSE + self.QSA)
+                self.variants(body + self.DENSE + self.QSA, classify=False)
                 self.fails("nothing returns 2 on ModelCheck::Refused")
 
     def test_a_catch_that_swallows(self):
@@ -861,6 +900,31 @@ class RegistryCheck(Repo):
         self.fails("no `--families` block")
 
 
+class Flags(Repo):
+    def test_shared_code_has_no_model_flag(self):
+        for rel in ("engine/src/qwen35_common/trunk.hpp", "engine/src/adapters/loop.cu", "engine/include/strata/qwen35_common/x.hpp"):
+            for text in ("bool is_mla = false;\n", "#define IS_MLA 1\n", "// is_mla\n", "if (m.is_dense) {}\n", "int kIS_QSA;\n"):
+                with self.subTest(rel=rel, text=text):
+                    self.write(rel, text)
+                    bad, _ = self.check()
+                    self.assertTrue(any(b.startswith("[flags] %s:1: shared code has" % rel) for b in bad), bad)
+            self.write(rel, "int mla_rank, qsa_idx, full_attn;\n")
+            self.passes()
+
+    def test_a_family_keeps_the_lines_it_has(self):
+        n = B.FLAG_LINES["qsa27b"]
+        self.write("engine/src/qsa27b/a.cu", "if (m->is_mla) x();\n" * (n - 1))
+        self.write("engine/src/qsa27b/b.cuh", "// is_mla, is_mla\n")          # a line counts once, in whatever file
+        self.passes()
+        self.write("engine/src/qsa27b/c.hpp", "bool is_mla;\n")
+        self.fails("[flags] engine/src/qsa27b/c.hpp:1: engine/src/qsa27b has %d lines with is_mla, at most %d" % (n + 1, n))
+        self.assertEqual(self.cli()[0], 1)
+
+    def test_other_families_are_not_counted(self):
+        self.write("engine/src/inkling2/host.cpp", "bool is_mla;\n")
+        self.passes()
+
+
 class Preprocessor(unittest.TestCase):
     def test_values(self):
         on = {"STRATA_HAVE_A"}
@@ -884,18 +948,29 @@ class Preprocessor(unittest.TestCase):
 
 
 class ThisRepository(unittest.TestCase):
-    def test_the_allowlist_only_shrinks(self):
-        # literal names, not the list itself: adding one to the list must not pass.  Remove a name here when it goes there.
-        self.assertLessEqual(set(B.LEGACY_DISPATCH_ALLOWLIST), {"strata-gigachat4", "strata-qsa27b"})
+    def test_the_allowlist_is_empty(self):
+        # literally: no name may come back
+        self.assertEqual(set(B.LEGACY_DISPATCH_ALLOWLIST), set())
+
+    def test_the_flag_lines_only_shrink(self):
+        self.assertEqual(set(B.FLAG_LINES), {"qsa27b"})
+        self.assertLessEqual(B.FLAG_LINES["qsa27b"], 13)
 
     @unittest.skipUnless(os.path.isdir(os.path.join(B.ROOT, "engine", "src")), "engine/ is not in this checkout")
-    def test_only_the_allowlisted_debt_is_left(self):
-        bad, allowed, _ = B.run(B.ROOT, B.LEGACY_DISPATCH_ALLOWLIST)
-        self.assertEqual([str(v) for v in bad], [])
-        self.assertEqual({v.name for v in allowed}, set(B.LEGACY_DISPATCH_ALLOWLIST))
-        strict, none, _ = B.run(B.ROOT)
-        self.assertEqual({v.name for v in strict}, set(B.LEGACY_DISPATCH_ALLOWLIST))
-        self.assertEqual(none, [])
+    def test_nothing_is_left(self):
+        for allow in (B.LEGACY_DISPATCH_ALLOWLIST, ()):
+            bad, allowed, _ = B.run(B.ROOT, allow)
+            self.assertEqual([str(v) for v in bad], [])
+            self.assertEqual(allowed, [])
+
+    @unittest.skipUnless(os.path.isdir(os.path.join(B.ROOT, "engine", "src", "qsa27b")), "engine/ is not in this checkout")
+    def test_the_flag_lines_are_the_ones_there_are(self):
+        top = os.path.join(B.ROOT, "engine", "src", "qsa27b")
+        n = 0
+        for name in os.listdir(top):
+            with open(os.path.join(top, name), encoding="utf-8") as f:
+                n += sum("is_mla" in line for line in f)
+        self.assertEqual(n, B.FLAG_LINES["qsa27b"])    # a line that went is taken off the number, too
 
     @unittest.skipUnless(os.path.isdir(os.path.join(B.ROOT, "engine", "src")), "engine/ is not in this checkout")
     def test_the_rules_page_agrees(self):
