@@ -171,7 +171,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 
 | Folder | What | Files |
 | --- | --- | ---: |
-| [2026-12-03-qwen27b-4model-duel](2026-12-03-qwen27b-4model-duel/) | Qwen3.8-27B 4モデル対決ベンチマーク全記録（QSA有無 × Prefill Loop有無） | 5 |
+| [2026-12-03-qwen27b-4model-duel](2026-12-03-qwen27b-4model-duel/) | Qwen3.8-27B 4モデル対決＋通常Dense(No-Loop)ベースライン比較ベンチマーク全記録 | 6 |
 
 ## Loose files
 

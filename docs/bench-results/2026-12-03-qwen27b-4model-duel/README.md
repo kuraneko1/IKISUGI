@@ -1,6 +1,6 @@
-# Qwen3.8-27B 4モデル対決ベンチマーク全記録（QSA有無 × Prefill Loop有無）
+# Qwen3.8-27B 4モデル対決 + 通常Dense(No-Loop)比較ベンチマーク全記録
 
-2026-12-03 に `z170-desktop1729`（GPU 0 単体）で実施した、Qwen3.8-27B QSA v2（`strata-qsa27b`）とオリジナル Dense（`strata-qwen27b`）× Prefill Loop あり（`T=3`）／Skip（`--loop-skip-prefill`）の完全同一条件比較（本番 12問×4モデル=48試技、スモーク 4問×4モデル=16試技、および Stage 2 同一GPUマイクロベンチマーク）の全記録。
+2026-12-03 に `z170-desktop1729`（GPU 0 単体）で実施した、Qwen3.8-27B QSA v2（`strata-qsa27b`）とオリジナル Dense（`strata-qwen27b`）× Prefill Loop あり（`T=3`）／Skip（`--loop-skip-prefill`）の 4モデル対決に、同一 Dense モデル＋バイナリでの **通常 Dense Loop なし（`M0_dense_noloop`）** を同一条件・同一セッション後続計測で追加した 5構成比較（本番 12問×5構成=60試技、スモーク 4問×4モデル=16試技、および Stage 2 同一GPUマイクロベンチマーク）の全記録。
 
 ## 計測環境・共通条件
 
@@ -8,24 +8,28 @@
 | --- | --- |
 | ホスト / GPU | `z170-desktop1729` / GPU 0 `Tesla V100-PCIE-32GB`（SM 1380 MHz / HBM2 877 MHz、`CUDA_VISIBLE_DEVICES=0` 統一） |
 | リポジトリリビジョン | `ca944e6`（`feat/qsa27b-looped-v31`、Stage 2 マイクロベンチは `2b25b18` 時計測＋`ca944e6` でスピル 0B・パリティ 124/124 再確認） |
-| Looped Adapter | `Looped-Qwen3.8-27B v3.1/ckpt_200.safetensors`（`--loop-passes 3 --loop-cd-omega 0.15`） |
+| Looped Adapter | `M1..M4`: `Looped-Qwen3.8-27B v3.1/ckpt_200.safetensors`（`--loop-passes 3 --loop-cd-omega 0.15`） / `M0`: Adapter 未指定（素の Dense） |
 | Speculative Decoding | Qwen3.8 Built-in MTP `blk.64`（`--mtp-k 3 --draft-vocab-file /mnt/data2/qsa27b/draft_vocab_48k_v2.txt`） |
 | 推論共通設定 | `--serve --max-context 24576 --chunk 1024` / Greedy（`temperature=0`） / コールドキャッシュ（全問 `reuse=0` アサート） |
 | 生成上限 | 本番 12問: `max_new = 5120` / スモーク 4問: `max_new = 2560` |
 
-| モデルID | 表示名 | バイナリ | モデルGGUF | Prefillモード |
+`M0_dense_noloop` 実行コマンド：`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 /home/ryu/projects/IKISUGI/engine/build-sm70/strata-qwen27b -m /mnt/data1/models/Qwen3.8-27B-UD-Q4_K_M/Qwen3.8-27B-UD-Q4_K_M.gguf --serve --mtp-k 3 --draft-vocab-file /mnt/data2/qsa27b/draft_vocab_48k_v2.txt --max-context 24576 --chunk 1024`（`M1..M4` 本番直後に同一 GPU 0・同一 `run_full.py` タスク/採点器で実施）。
+
+| モデルID | 表示名 | バイナリ | モデルGGUF | Loop / Prefillモード |
 | --- | --- | --- | --- | --- |
+| `M0_dense_noloop` | M0: Dense + Loopなし (基準) | `strata-qwen27b` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | Loopなし (`T=1` PP / `T=1` Decode) |
 | `M1_qsa_full` | M1: QSA + Loopあり | `strata-qsa27b` | `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf` | `T=3, CD=0.15` (Full Prefill) |
 | `M2_qsa_skip` | M2: QSA + LoopSkip | `strata-qsa27b` | `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf` | `--loop-skip-prefill` (`T=1` PP, `T=3` Decode) |
 | `M3_dense_full` | M3: Dense + Loopあり | `strata-qwen27b` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `T=3, CD=0.15` (Full Prefill) |
 | `M4_dense_skip` | M4: Dense + LoopSkip | `strata-qwen27b` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `--loop-skip-prefill` (`T=1` PP, `T=3` Decode) |
 
-再現スクリプトおよび生JSON結果：[`run_full.py`](run_full.py)、[`full_results.json`](full_results.json)、[`run_smoke.py`](run_smoke.py)、[`smoke_results.json`](smoke_results.json)。
+再現スクリプトおよび生JSON結果：[`run_full.py`](run_full.py)、[`full_results.json`](full_results.json)、[`dense_noloop_results.json`](dense_noloop_results.json)、[`run_smoke.py`](run_smoke.py)、[`smoke_results.json`](smoke_results.json)。
 
-## Table 1: 本番 12問 総合リーダーボード（4モデル比較）
+## Table 1: 本番 12問 総合リーダーボード（5構成比較: 通常Dense vs Looped 4構成）
 
 | モデル | 総合スコア (/12) | 得点率 | 完全正解 | `length`打切 | MTP受容率 (加重) | MTP受容率 (平均) | Accepted / Offered | Decode (加重 tok/s) | Decode (平均 tok/s) | Prefill 全体 (tok/s) | Prefill 10-16K (tok/s) | 思考長 (平均 / 中央値) | 出力長 (平均 / 中央値) | 合計PP (s) | 合計TG (s) | 合計Wall (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `M0_dense_noloop` | 9.17 | 76.4% | 9/12 | 3 | 83.48% | 82.63% | 22,159/26,543 | 87.86 | 86.57 | 913.0 | 958.8 | 2341.9 / 1871.5 | 308.9 / 358.5 | 45.9 | 362.1 | 408.8 |
 | `M1_qsa_full` | 10.00 | 83.3% | 10/12 | 2 | 83.30% | 82.92% | 18,025/21,638 | 53.44 | 53.13 | 576.6 | 603.9 | 1766.8 / 731.5 | 379.4 / 387.0 | 72.6 | 482.1 | 556.0 |
 | `M2_qsa_skip` | 9.17 | 76.4% | 9/12 | 3 | 84.11% | 83.30% | 21,374/25,411 | 53.31 | 53.11 | 870.0 | 917.6 | 2172.6 / 1205.0 | 386.8 / 404.5 | 48.1 | 576.2 | 625.6 |
 | `M3_dense_full` | 10.94 | 91.1% | 9/12 | 1 | 84.19% | 82.99% | 15,910/18,897 | 56.34 | 55.62 | 597.1 | 627.0 | 1440.1 / 745.5 | 445.8 / 460.0 | 70.1 | 401.8 | 473.2 |
@@ -35,6 +39,7 @@
 
 | モデル | A:数理 (/3) | B:実装 (/3) | C:長文 (/3) | D:日本語 (/3) | C1 10,320t PP (tok/s) | C2 13,060t PP (tok/s) | C3 16,321t PP (tok/s) | C群 Decode平均 (tok/s) | C群 MTP加重 (%) | C群 思考平均 (tok) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `M0_dense_noloop` | 2.00 | 2.00 | 3.00 | 2.17 | 962.2 | 970.4 | 947.7 | 83.49 | 82.97% | 773.3 |
 | `M1_qsa_full` | 2.00 | 2.00 | 3.00 | 3.00 | 597.1 | 607.5 | 605.2 | 52.47 | 85.10% | 641.3 |
 | `M2_qsa_skip` | 2.00 | 2.00 | 3.00 | 2.17 | 906.7 | 923.1 | 920.3 | 52.56 | 85.19% | 724.0 |
 | `M3_dense_full` | 3.00 | 2.77 | 3.00 | 2.17 | 629.7 | 633.7 | 620.0 | 54.12 | 82.91% | 717.3 |
@@ -44,15 +49,28 @@
 
 | モデル | 完走数 (`stop`) | 完走平均思考長 (tok) | 完走平均出力長 (tok) | 完走MTP受容率 (%) |
 | --- | ---: | ---: | ---: | ---: |
+| `M0_dense_noloop` | 9/12 | 1415.9 | 411.9 | 81.39% |
 | `M1_qsa_full` | 10/12 | 1155.0 | 396.6 | 84.93% |
 | `M2_qsa_skip` | 9/12 | 1260.7 | 445.2 | 85.06% |
 | `M3_dense_full` | 11/12 | 1105.5 | 486.4 | 82.98% |
 | `M4_dense_skip` | 11/12 | 1534.0 | 418.8 | 83.28% |
 
-## Table 4: 本番 12問 × 4モデル 全48試技 詳細記録
+## Table 4: 本番 12問 × 5構成 全60試技 詳細記録
 
 | タスク | 入力長 (tok) | モデル | Score | PP (ms) | PP (tok/s) | TG (ms) | Decode (tok/s) | Wall (s) | 思考長 | 出力長 | 総生成 | MTP Accepted/Offered | MTP (%) | Finish | 判定詳細 |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `A1_modular_system` | 123 | `M0_dense_noloop` | 1.00 | 509.2 | 241.6 | 19770.6 | 91.55 | 20.33 | 1264 | 545 | 1811 | 1287/1513 | 85.1% | `stop` | `final='ANSWER: 3897'` |
+| `A2_dp_combinatorics` | 109 | `M0_dense_noloop` | 0.00 | 411.8 | 264.7 | 53415.9 | 95.83 | 53.89 | 5120 | 0 | 5120 | 3704/4021 | 92.1% | `length` | `mismatch last=''` |
+| `A3_probability_game` | 109 | `M0_dense_noloop` | 1.00 | 413.5 | 263.6 | 36042.7 | 87.67 | 36.52 | 2479 | 680 | 3161 | 2181/2636 | 82.7% | `stop` | `final='ANSWER: 129/4'` |
+| `B1_interval_weighted` | 156 | `M0_dense_noloop` | 1.00 | 442.3 | 352.7 | 34343.6 | 87.03 | 34.85 | 2553 | 435 | 2990 | 2057/2524 | 81.5% | `stop` | `12/12` |
+| `B2_bugfix_lru_ttl` | 459 | `M0_dense_noloop` | 1.00 | 624.7 | 734.8 | 34799.4 | 83.71 | 35.49 | 2586 | 326 | 2914 | 1956/2489 | 78.6% | `stop` | `12/12` |
+| `B3_expr_eval_compiler` | 207 | `M0_dense_noloop` | 0.00 | 448.9 | 461.1 | 60169.5 | 85.08 | 60.69 | 5120 | 0 | 5120 | 3495/4395 | 79.5% | `length` | `no python block` |
+| `C1_longctx_10k_ledger` | 10,320 | `M0_dense_noloop` | 1.00 | 10725.4 | 962.2 | 19877.2 | 81.75 | 30.67 | 1097 | 527 | 1626 | 1118/1396 | 80.1% | `stop` | `final='FINAL: POOL-14 / 2937'` |
+| `C2_longctx_14k_codebase` | 13,060 | `M0_dense_noloop` | 1.00 | 13458.8 | 970.4 | 12533.8 | 86.65 | 26.06 | 694 | 391 | 1087 | 777/893 | 87.0% | `stop` | `final='FINAL: 1207'` |
+| `C3_longctx_16k_timeline` | 16,321 | `M0_dense_noloop` | 1.00 | 17221.6 | 947.7 | 11476.2 | 82.08 | 28.77 | 529 | 412 | 943 | 662/793 | 83.5% | `stop` | `exact FINAL: INC-104,INC-219,INC-588,INC-731 / 460` |
+| `D1_ja_logic_zebra` | 331 | `M0_dense_noloop` | 1.00 | 538.5 | 614.7 | 8317.9 | 84.40 | 8.92 | 616 | 85 | 703 | 478/604 | 79.1% | `stop` | `5/5 exact pure JSON` |
+| `D2_ja_strict_format` | 351 | `M0_dense_noloop` | 0.17 | 543.4 | 646.0 | 56385.8 | 90.79 | 57.00 | 5120 | 0 | 5120 | 3621/4196 | 86.3% | `length` | `1/6 (lines=0 lens=[] req=False forbid=True period=False)` |
+| `D3_ja_spec_audit` | 338 | `M0_dense_noloop` | 1.00 | 539.3 | 626.7 | 14972.4 | 82.28 | 15.58 | 925 | 306 | 1233 | 823/1083 | 76.0% | `stop` | `exact CONFLICTS: (2,6); (3,7); (4,8)` |
 | `A1_modular_system` | 123 | `M1_qsa_full` | 1.00 | 742.1 | 165.8 | 59418.3 | 56.36 | 60.24 | 2766 | 582 | 3350 | 2405/2727 | 88.2% | `stop` | `final='ANSWER: 3897'` |
 | `A2_dp_combinatorics` | 109 | `M1_qsa_full` | 0.00 | 636.2 | 171.3 | 94773.0 | 54.01 | 95.51 | 5120 | 0 | 5120 | 3603/4282 | 84.1% | `length` | `mismatch last=''` |
 | `A3_probability_game` | 109 | `M1_qsa_full` | 1.00 | 635.4 | 171.6 | 52514.8 | 53.15 | 53.25 | 2054 | 736 | 2792 | 1935/2372 | 81.6% | `stop` | `final='ANSWER: 129/4'` |
@@ -102,10 +120,13 @@
 | `D2_ja_strict_format` | 351 | `M4_dense_skip` | 1.00 | 576.6 | 608.7 | 56103.5 | 57.29 | 56.78 | 3116 | 97 | 3215 | 2269/2666 | 85.1% | `stop` | `6/6 (lines=4 lens=[47, 40, 39, 48] req=True forbid=True period=True)` |
 | `D3_ja_spec_audit` | 338 | `M4_dense_skip` | 1.00 | 572.1 | 590.8 | 21387.4 | 53.54 | 22.06 | 745 | 399 | 1146 | 779/1002 | 77.7% | `stop` | `exact CONFLICTS: (2,6); (3,7); (4,8)` |
 
-## Table 5: 本番 12問 失点・部分点ケース全9件の内訳
+## Table 5: 本番 12問 失点・部分点ケース全12件の内訳
 
 | モデル | タスク | Score | Finish | 思考長 / 出力長 | 失点原因分類 | 判定詳細 |
 | --- | --- | ---: | --- | ---: | --- | --- |
+| `M0_dense_noloop` | `A2_dp_combinatorics` | 0.00 | `length` | 5120 / 0 | `max_new=5120` 打ち切り（`<think>` 内で `384-211=173` 等 DP 遷移の再検証中に上限到達） | `mismatch last=''` |
+| `M0_dense_noloop` | `B3_expr_eval_compiler` | 0.00 | `length` | 5120 / 0 | `max_new=5120` 打ち切り（`<think>` 内で `-2**2` 優先順位 `parse_unary`/`parse_power` 追跡中に上限到達） | `no python block` |
+| `M0_dense_noloop` | `D2_ja_strict_format` | 0.17 | `length` | 5120 / 0 | `max_new=5120` 打ち切り（`<think>` 内の1文字ずつ文字数数え直し中に上限到達） | `1/6 (lines=0 lens=[] req=False forbid=True period=False)` |
 | `M1_qsa_full` | `A2_dp_combinatorics` | 0.00 | `length` | 5120 / 0 | `max_new=5120` 打ち切り（`<think>` 内で状態定義検証中に上限到達） | `mismatch last=''` |
 | `M1_qsa_full` | `B3_expr_eval_compiler` | 0.00 | `length` | 4532 / 587 | `max_new=5120` 打ち切り（思考 `4532t` 後にコード書出途中で上限到達） | `no python block` |
 | `M2_qsa_skip` | `A2_dp_combinatorics` | 0.00 | `length` | 4485 / 634 | `max_new=5120` 打ち切り（思考 `4485t` 後にDP表出力途中で上限到達） | `mismatch last='よって (A,0)=19+2'` |
@@ -116,7 +137,7 @@
 | `M3_dense_full` | `D2_ja_strict_format` | 0.17 | `length` | 5120 / 0 | `max_new=5120` 打ち切り（`<think>` 内の1文字ずつ文字数数えループで上限到達） | `1/6 (lines=0 lens=[] req=False forbid=True period=False)` |
 | `M4_dense_skip` | `A2_dp_combinatorics` | 0.00 | `length` | 4821 / 298 | `max_new=5120` 打ち切り（思考 `4821t` 後にDP表出力途中で上限到達） | `mismatch last='/ 5 / 6 / 6 / 6 / 2 /'` |
 
-## Table 6: スモーク対決（4問 × 4モデル = 16試技, `max_new=2560`）
+## Table 6: スモーク対決（4問 × Looped 4モデル = 16試技, `max_new=2560`, `M1..M4`）
 
 ### スモーク 総合サマリー
 
@@ -163,6 +184,8 @@
 
 ## 総合結論
 
-1. **総合順位（`24K` コンテキスト範囲・Looped v3.1）**: **`M3_dense_full` ≒ `M4_dense_skip` ＞ `M1_qsa_full` ＞ `M2_qsa_skip`**。
-2. **Dense vs QSA**: 10K〜16K 長文 C群では全4モデル `3.00/3` で精度劣化なし。総合スコア（Dense `11.00 / 10.94` vs QSA `10.00 / 9.17`）、PP（`+3.6〜3.9%`）、Decode（`+5.1〜5.4%`）はいずれも Dense（`strata-qwen27b`）が優位。
-3. **Full vs LoopSkip の時間逆転**: Skip は PP を **1.52×** 短縮（`16K`: `26.3s → 17.3s`）する一方、思考長中央値が **1.65〜2.08×** 増加するため、12問総時間では Full `T=3` が最短（Dense `473.2s` vs `522.5s`、QSA `556.0s` vs `625.6s`）。
+1. **総合順位（精度面, `24K` コンテキスト範囲）**: **`M4_dense_skip` (`11.00/12`, `91.7%`) ≒ `M3_dense_full` (`10.94/12`, `91.1%`) ＞ `M1_qsa_full` (`10.00/12`, `83.3%`) ＞ `M2_qsa_skip` (`9.17/12`, `76.4%`) ＝ `M0_dense_noloop` (`9.17/12`, `76.4%`)**。
+2. **Looped v3.1 (`T=3`) vs 通常 Dense Loop なし（同一 Dense GGUF `M0` vs `M3`/`M4`）**: 素の `M0_dense_noloop` は平均思考長が **5構成中最長（`2341.9` tok）** となり `A2` / `B3` / `D2` の **3問で `5120t` 上限打ち切り**（`9.17/12`, 完全正解 `9/12`）。同一モデルへ `--loop-adapter v3.1` (`T=3`) を適用するだけで、`M3_dense_full`（`10.94/12`, 打ち切り1問, 平均思考 `1440.1t`）および `M4_dense_skip`（`11.00/12`, 打ち切り1問, 完全正解 `11/12`, 平均思考 `1807.9t`）へ **+1.77〜+1.83点（+14.7〜+15.3pt）** 大幅向上した。
+3. **速度トレードオフ**: `M0_dense_noloop` は Decode **`87.86 tok/s`**（`M3`: `56.34`, `M4`: `56.02 tok/s` の **1.56〜1.57×**）と最速で、合計 Wall も **`408.8s`**（`M3`: `473.2s` +15.8%, `M4`: `522.5s` +27.8%）。長文 10〜16K PP では **`M4_dense_skip` (`955.2 tok/s`) が `M0` (`958.8 tok/s`) と同等**であり、`--loop-skip-prefill` により Prefill オーバーヘッドを相殺しつつ Looped の精度向上を獲得できる。
+4. **Dense vs QSA**: 10K〜16K 長文 C群では全5構成 `3.00/3` で精度劣化なし。Looped 構成間では総合スコア（Dense `11.00 / 10.94` vs QSA `10.00 / 9.17`）、PP（`+3.6〜3.9%`）、Decode（`+5.1〜5.4%`）はいずれも Dense（`strata-qwen27b`）が優位。
+5. **Full vs LoopSkip の時間逆転**: Skip は PP を **1.52×** 短縮（`16K`: `26.3s → 17.3s`）する一方、思考長中央値が **1.65〜2.08×** 増加するため、12問総時間では Full `T=3` が最短（Dense `473.2s` vs `522.5s`、QSA `556.0s` vs `625.6s`）。
