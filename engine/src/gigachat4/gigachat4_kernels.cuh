@@ -1,6 +1,10 @@
-#include <mma.h>
-// src/gigachat4/gigachat4_kernels.cuh - Full-GPU CUDA kernels for GigaChat 4 (zero CPU fallback).
 #pragma once
+// src/gigachat4/gigachat4_kernels.cuh - Full-GPU CUDA kernels for GigaChat 4 (zero CPU fallback).
+#include <mma.h>
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 720
+#error "Volta SM70/SM72 WMMA fragment mapping required"
+#endif
 
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>

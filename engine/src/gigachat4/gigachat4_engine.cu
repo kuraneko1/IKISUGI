@@ -24,8 +24,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <sstream>
@@ -330,7 +332,10 @@ struct Model {
     float* upload_f32(const char* name) {
         if (checking) {
             const strata::TensorInfo* t = check_tensor(name);
-            if (t && t->type != 0 && !strata::quant::can_dequant((strata::quant::Type) t->type))
+            if (!t) return nullptr;
+            if (t->shape.empty() || t->elements() == 0)
+                found(std::string(name) + ": empty tensor shape");
+            else if (t->type != 0 && !strata::quant::can_dequant((strata::quant::Type) t->type))
                 found(std::string(name) + ": type " + std::to_string(t->type) + " cannot be read as fp32");
             return nullptr;
         }
@@ -368,20 +373,65 @@ struct Model {
                 std::exit(1);
             }
         }
+        if (t->shape.size() < 2) {
+            if (checking) {
+                found(std::string(name) + ": expected matrix (at least 2 dims), got " + std::to_string(t->shape.size()) + "D");
+                return {};
+            }
+            std::fprintf(stderr, "strata-gigachat4: %s has %zu dims (expected >= 2)\n", name, t->shape.size());
+            std::exit(1);
+        }
         DenseMat m;
         m.type = (int) t->type;
+        if (t->shape[0] == 0 || t->shape[0] > (uint64_t) std::numeric_limits<int>::max()) {
+            if (checking) {
+                found(std::string(name) + ": invalid matrix input dimension " + std::to_string(t->shape[0]));
+                return {};
+            }
+            std::fprintf(stderr, "strata-gigachat4: invalid n_in for %s\n", name);
+            std::exit(1);
+        }
         m.n_in = (int64_t) t->shape[0];
-        m.n_out = 1;
-        for (size_t i = 1; i < t->shape.size(); ++i) m.n_out *= (int64_t) t->shape[i];
-        m.bytes = (m.type == 0)
-            ? ((size_t) t->elements() * sizeof(float))
-            : K::native_mmvq_weight_bytes(m.type, (int) m.n_in, (int) m.n_out);
-        if (checking) {
-            if (m.type != 0 && !K::native_mmvq_supported(m.type))
+        uint64_t n_out_u = 1;
+        for (size_t i = 1; i < t->shape.size(); ++i) {
+            if (t->shape[i] == 0 || n_out_u > (uint64_t) std::numeric_limits<int>::max() / t->shape[i]) {
+                if (checking) {
+                    found(std::string(name) + ": invalid matrix output dimensions");
+                    return {};
+                }
+                std::fprintf(stderr, "strata-gigachat4: invalid n_out for %s\n", name);
+                std::exit(1);
+            }
+            n_out_u *= t->shape[i];
+        }
+        m.n_out = (int64_t) n_out_u;
+        if (m.type != 0 && !K::native_mmvq_supported(m.type)) {
+            if (checking) {
                 found(std::string(name) + ": type " + std::to_string(m.type) + " is not supported for a matrix");
-            else if (m.bytes != (size_t) strata::tensor_payload_bytes(*t))
+                return {};
+            }
+            std::fprintf(stderr, "strata-gigachat4: %s has unsupported matrix type %d\n", name, m.type);
+            std::exit(1);
+        }
+        if (m.type == 0) {
+            m.bytes = (size_t) t->elements() * sizeof(float);
+        } else {
+            try {
+                m.bytes = K::native_mmvq_weight_bytes(m.type, (int) m.n_in, (int) m.n_out);
+            } catch (const std::exception& ex) {
+                if (checking) {
+                    found(std::string(name) + ": " + ex.what());
+                    return {};
+                }
+                std::fprintf(stderr, "strata-gigachat4: %s: %s\n", name, ex.what());
+                std::exit(1);
+            }
+        }
+        if (checking) {
+            const uint64_t payload = strata::tensor_payload_bytes(*t);
+            if ((uint64_t) m.bytes != payload)
                 found(std::string(name) + ": " + std::to_string(m.bytes) + " bytes expected, the file has " +
-                      std::to_string(strata::tensor_payload_bytes(*t)));
+                      std::to_string(payload));
             return m;
         }
         m.d = gpu_malloc(m.bytes);
@@ -3041,6 +3091,11 @@ bool load_model(const std::string& path, Model& m, bool load_mtp, std::string& e
     hp.yarn_beta_slow = get_f("gigachat4.rope.scaling.yarn_beta_slow", 1.0f);
     hp.yarn_log_mul = get_f("gigachat4.rope.scaling.yarn_log_multiplier", 0.1f);
 
+    if (hp.n_layer <= 0 || hp.n_head <= 0 || hp.n_expert <= 0) {
+        err = "invalid gigachat4 dimensions (n_layer=" + std::to_string(hp.n_layer) +
+              ", n_head=" + std::to_string(hp.n_head) + ", n_expert=" + std::to_string(hp.n_expert) + ")";
+        return false;
+    }
     hp.is_recurrent.assign((size_t) hp.n_layer, true);
     if (const auto* kv = meta.get("gigachat4.attention.recurrent_layers")) {
         for (int i = 0; i < hp.n_layer && i < (int) kv->items.size(); ++i) {

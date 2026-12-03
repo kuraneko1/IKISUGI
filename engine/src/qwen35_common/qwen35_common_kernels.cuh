@@ -16,6 +16,10 @@
 #include <mma.h>
 #include <stdint.h>
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#error "SM70+ WMMA tensor cores required"
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 

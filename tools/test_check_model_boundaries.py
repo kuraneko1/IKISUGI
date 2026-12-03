@@ -965,11 +965,12 @@ class ThisRepository(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isdir(os.path.join(B.ROOT, "engine", "src", "qsa27b")), "engine/ is not in this checkout")
     def test_the_flag_lines_are_the_ones_there_are(self):
-        top = os.path.join(B.ROOT, "engine", "src", "qsa27b")
+        tree = B.Tree(B.ROOT)
+        families = tree.families()
         n = 0
-        for name in os.listdir(top):
-            with open(os.path.join(top, name), encoding="utf-8") as f:
-                n += sum("is_mla" in line for line in f)
+        for rel in tree.sources():
+            if B.owner(rel, families) == ("family", "qsa27b"):
+                n += sum(bool(B._MLA_FLAG.search(line)) for line in tree.text(rel).split("\n"))
         self.assertEqual(n, B.FLAG_LINES["qsa27b"])    # a line that went is taken off the number, too
 
     @unittest.skipUnless(os.path.isdir(os.path.join(B.ROOT, "engine", "src")), "engine/ is not in this checkout")

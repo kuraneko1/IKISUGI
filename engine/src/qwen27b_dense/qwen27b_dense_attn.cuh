@@ -21,6 +21,10 @@
 #include <mma.h>
 #include <stdint.h>
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 720
+#error "Volta SM70/SM72 WMMA fragment mapping required"
+#endif
+
 namespace strata::qwen27b_dense {
 
 static constexpr int kDenseG = 6;         // query heads per KV head
@@ -112,7 +116,7 @@ __device__ __forceinline__ void score_tile(const __half* sh_q, const __half* sh_
 /// ROWS / 8 rows side by side.
 template <int ROWS>
 __device__ __forceinline__ void softmax_tile(const float* sh_s, __half* sh_p, float* sh_m, float* sh_l, float* sh_alpha,
-                                             int row0, int n_rows, int pos, int k0, float scale) {
+                                             int row0, int n_rows, int pos, int k0, int kv_len, float scale) {
     constexpr int N = ROWS / 8;
     const int warp = threadIdx.x >> 5;
     const int key = threadIdx.x & 31;
@@ -121,7 +125,7 @@ __device__ __forceinline__ void softmax_tile(const float* sh_s, __half* sh_p, fl
     for (int i = 0; i < N; ++i) {
         const int r = warp + i * 8;
         const int gr = row0 + r;
-        const bool on = gr < n_rows && k0 + key <= pos + gr / kDenseG;
+        const bool on = gr < n_rows && k0 + key < kv_len && k0 + key <= pos + gr / kDenseG;
         score[i] = on ? (sh_s[r * kSRow + key] + sh_s[(ROWS + r) * kSRow + key]) * scale : -1e30f;
         rmax[i] = score[i];
     }
@@ -247,7 +251,7 @@ k_dense_flash_prefill_f16(const float* __restrict__ q,      // [T, H, 256]
         score_tile<ROWS>(sh_q, sh_kv, sh_s);
         __syncthreads();
         fetch_kv_tile(Vh, tile, k0, kv_len);
-        softmax_tile<ROWS>(sh_s, sh_p, sh_m, sh_l, sh_alpha, row0, n_rows, pos, k0, scale);
+        softmax_tile<ROWS>(sh_s, sh_p, sh_m, sh_l, sh_alpha, row0, n_rows, pos, k0, kv_len, scale);
         put_kv_tile(sh_kv, tile);
         __syncthreads();
         accumulate_tile<MT>(o, sh_p, sh_kv, sh_alpha);
@@ -348,7 +352,7 @@ k_dense_flash_decode_f16(const float* __restrict__ q,      // [T, H, 256]
         score_tile<ROWS>(sh_q, sh_kv, sh_s);
         __syncthreads();
         fetch_kv_tile(Vh, tile, k0, kv_len);
-        softmax_tile<ROWS>(sh_s, sh_p, sh_m, sh_l, sh_alpha, row0, n_rows, pos, k0, scale);
+        softmax_tile<ROWS>(sh_s, sh_p, sh_m, sh_l, sh_alpha, row0, n_rows, pos, k0, kv_len, scale);
         put_kv_tile(sh_kv, tile);
         __syncthreads();
         accumulate_tile<MT>(o, sh_p, sh_kv, sh_alpha);

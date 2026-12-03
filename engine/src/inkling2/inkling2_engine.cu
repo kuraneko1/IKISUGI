@@ -9740,7 +9740,7 @@ int run(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--native" || a == "--model") model_path = next_arg();
+        if (a == "--native" || a == "--model" || a == "-m") model_path = next_arg();
         else if (a == "--draft" || a == "--draft-model") draft_path = next_arg();
         else if (a == "--draft-max" || a == "--spec") draft_max = std::clamp(std::atoi(next_arg()), 1, 7);
         else if (a == "--max-context") max_ctx = std::atoi(next_arg());

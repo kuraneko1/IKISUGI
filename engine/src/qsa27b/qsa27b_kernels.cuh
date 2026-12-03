@@ -11,6 +11,10 @@
 #include <mma.h>
 #include <stdint.h>
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 720
+#error "Volta SM70/SM72 WMMA fragment mapping required"
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
