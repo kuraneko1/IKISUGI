@@ -280,3 +280,51 @@ Phase B4 は `max_ctx=2048` 密領域・`T=1` 単一パス前提で作られて�
 | **戦略 Y**<br>**Looped 専用 MLA + 同時最適化** | `T=1` 互換を割り切り、`T=3` 前提でランク配分・`w_uk`/`w_uv`（`o_proj` マージ含む）・Looped アダプタを端から同時最適化 | `T=3` 単体の理論上限精度が最も高い | GGUF モデルが **`T=1` 用と `T=3` 用の 2 本管理** になり `T=1` フォールバック不可 |
 
 **判断ルール：** まず Step 0a と Step 0b（特に **G1：MLA-B4 疎領域健全性** と **G4：`B-kr` 移植後の QSA-GQA+Loop 対比劣化幅**）を測る。**G1 で MLA ベースの疎領域劣化が見つかった場合、または G4 で Core 凍結基底の表現力不足がボトルネックと確認された場合**に、Step 1（Looped 単独調整）へ進む前段階として **戦略 X（Phase B5：Sparse + Multi-Pass 共分散 MLA 化）** を実施する。
+
+---
+
+## 9. 方針確定：PyTorch 全面廃止（ネイティブ CUDA 一貫）＋ 誤差修正込みループ前提 MLA (`EC-MLA`) 設計 & Step 0a 実測反映
+
+ユーザー方針および [Step 0a 実測結果（108 試技）](bench-results/2026-12-03-qwen27b-step0a-mla-loop/README.md) を受け、本プロジェクトの実装・評価・学習基盤を以下に確定する。
+
+### 9.1 絶対原則：PyTorch 全面廃止（評価・学習とも `IKISUGI` ネイティブ CUDA 一貫）
+
+- **PyTorch は今後一切使用しない**（低速・Volta V100 非最適・FP16 64 層 55.8 GB 分散ロードのオーバーヘッド・推論カーネルとのパリティ誤差源を根絶するため）。
+- 評価（Step 0b）も適応学習（Step 1/2）もすべて `z170-desktop1729:/home/ryu/projects/IKISUGI` 内の **ネイティブ CUDA / cuBLAS / C++** で実装し、`Q4_K_M-Q8W` 凍結バックボーン上で直接動作させる：
+  - **速度・メモリ**: V100 上で推論時そのままの **600〜940 tok/s**・16 GB 級（`L24..63` のみなら約 10 GB）に収まり、V100×2 で余裕を持って並列実行できる。
+  - **パリティ保証**: 学習時 Forward と推論カーネルが同一 CUDA 実装（`Q4_0` / `Q8_0` / Exact 256-dim KNorm / QSA Top-512 疎ブロック / Weight Absorption）を共有するため、PyTorch–エンジン間ギャップ **G0 は原理的に 0**。
+
+### 9.2 Step 0a 実測で確定した根拠
+
+| モデル / 実験 | スコア (/12) | 完全正解 | `length`打切 | Decode / 10-16K PP | 確定した事実 |
+| --- | ---: | ---: | ---: | --- | --- |
+| `S0_mla_t1` (`MLA-B4 T=1`) | 7.17 (59.7%) | 7/12 | 4 | 78.38 / 940.8 t/s | 素の `MLA-B4` は `M0_qsa_noloop` (`9.00`) 比 `-1.83` 点 |
+| `S2_mla_t2_skip` (`MLA-B4 T=2 Skip`) | **10.75 (89.6%)** | **10/12** | **1** | **62.54 / 938.2 t/s** | 未学習の `T=2 Skip` で急回復、かつ Option 1 独立 KV でも 1M 枠（+2.29 GiB）に収まる |
+| `S3_mla_t3_full` (`Q4_0`/`Q8_0`) | 8.92 (74.3%) | 7/12 | 3 | 52.67 / 617.0 t/s | `T=3` では量子化誤差蓄積が効く |
+| `S5_mla_t3_full_q8fp16` (GPU 1) | **10.33 (86.1%)** | **9/12** | **1** | 46.90 / 561.4 t/s *(GPU 1)* | **`Q8_0/FP16` 化だけで `+1.41` 点・打切 `3→1`**（量子化誤差のパス蓄積を実証） |
+| `S6_mla_t3_full_w0` (GPU 1) | 8.40 (70.0%) | 7/12 | 1 | 47.96 / 555.3 t/s *(GPU 1)* | 未学習状態でも `LoopCD ω=0.15` (`8.92`) ＞ `ω=0.0` (`8.40`) |
+| `S7/S8_qsa_t3_*_zerokv` (GPU 1) | **9.83 / 10.00** | 9/12, 10/12 | 1, 2 | 48.68 / 46.51 t/s *(GPU 1)* | `QSA-GQA` で K/V `lora_b=0` でも崩れず（対 `M1 10.00` / `M2 9.17`）**Gap 1 主因説を棄却** |
+
+### 9.3 誤差修正込みループ前提 MLA（`EC-MLA`: Error-Correcting Looped MLA）の 4 本柱
+
+通常 MLA（`T=1` 単発圧縮）と異なり、ループ前提 MLA は **「Pass 0（1M 用粗圧縮予測）→ Pass 1 / Pass 2（落ちた低ランク成分と量子化誤差を物理的に足し戻す反復補正器：Predictor–Corrector）」** として設計する。
+
+1. **2 段階残差 MLA（`Option 2P-Mixed` ＋ 直交誤差基底 $U_{\text{err}}$）**
+   - **Pass 0（1M 長文共有バンク）**: 現行 `Q4_0 c_kv + Q8_0 k_rope`（Prompt 共有 `7.88 GiB` 維持）。
+   - **Pass 1/2 生成専用バンク（`Option 2P`）**: Prompt 区間は Pass 0 エイリアス、生成区間 `floor(P/4)*4` 以降だけ独立確保し、① **混合精度 `Q8_0 c_kv + FP16 k_rope`**（`3,880 B/tok/pass` → 64K 生成 × 2 パスでも **`+0.47 GiB`**）を採用し、さらに ② 必要に応じて **直交誤差基底 $U_{\text{err}}$**（残差ランク `+128〜256`）を追加して $K_{\text{nope}} \approx U_{k,0} c_0 + U_{k,\text{err}} c_{\text{err}}$ を復元する。1M Prompt VRAM は 1 バイトも増えない。
+2. **`T=3` ネイティブ Core ランク配分＆マルチパス共分散 $U_0$**
+   - `Option 2P` により Prompt の Core VRAM は `1×` のままにできるため、`L27=256` ボトルネックを解消する Core 厚め配分へ見直し、凍結 $U_0$（`w_uk`/`w_uv`）自体を **Pass 0 + Pass 1 + Pass 2 混合共分散 × 実 QSA 疎選択マスク** 下で最適化する。
+3. **GDN 12 層 + MLP + `CrossPassMixer` のデノイザ化（誤差フィードバック収縮）**
+   - Core 16 層中 12 層（GDN）と全 MLP は量子化 KV を持たない。非圧縮 `QSA-GQA T=3 (ω=0)` 教師に対し、**Core 出口 (`L39` Pass 1 / Pass 2) の中間隠れ状態 MSE** と収縮正則化を掛け、Pass を追うごとに MLA 誤差を増幅ではなく**打ち消す（収束させる）フィルタ**として学習する。
+4. **`B-kr` 厳密移植（`L51` 除外）＋ `o_proj` 出力残差補償**
+   - `K_rope`（`dr=4`, 256-dim）は Dense K-LoRA 先頭 64 行/head から `w_kr` へ厳密移植し、`o_proj` LoRA を $\text{Attn}_{\text{GQA}} - \text{Attn}_{\text{MLA}}$ の残差補償へ特化させる（DFly2 ペア層 `L51` は干渉回避のため対象外）。
+
+### 9.4 ネイティブ CUDA 実行手順（改訂版 Step 0b / Step 1 / Step 2）
+
+1. **Step 0b（ネイティブ CUDA 評価：`TEACH` / `SCORE`）**
+   - [`qwen35_driver.cu`](../engine/src/qwen35_common/qwen35_driver.cu) `--serve` へ `TEACH` / `SCORE` コマンドを追加し、`mm_head` バッチ化＋GPU 上 `log_softmax`／`double` 精度厳密 FKL・RKL・Top-1・`</think>` 確率変化・`L39` Pass 0/1/2 隠れ状態ドリフト (`rel_l2`, `cos`) を `/dev/shm` FIFO 経由で 2-GPU 並列ストリーミング計測する。
+   - `<2K / 2–8K / 8–16K` で **G1（疎領域 MLA-B4 健全性）**・**`T=2` vs `T=3`・`Q4` vs `Q8` の Pass 別誤差増幅率**・**G4（適応学習の要否）** を数分で確定する。
+2. **構造改善の即時反映（推論先行）**
+   - [`qsa27b_engine.cu`](../engine/src/qsa27b/qsa27b_engine.cu) / [`qsa27b_kernels.cuh`](../engine/src/qsa27b/qsa27b_kernels.cuh) へ **`Option 2P-Mixed`（Prompt 共有・生成のみ `Q8_0/FP16` 独立 KV）** ＋ **`B-kr` 移植フック** を実装し、`S3 → S5` の `+1.41` 点回復が 1M 枠内で再現することを確認。
+3. **Step 1/2（ネイティブ CUDA 誤差修正学習 `strata-loop-train` → Phase B5 判断）**
+   - `L0..L23` アンカー活性と Pass 0 状態をネイティブ CUDA で事前書き出し、`L24..L63 + Head`（`Q4_K_M-Q8W` 約 10 GB）だけを V100 上に載せて CUDA/cuBLAS で Looped / `EC-MLA` アダプタを更新し、4K–16K 実 QSA 疎条件仕上げ・1M VRAM（`≥ 1 GiB` 空き）・DFly2 受理率検証を経て出荷する。
