@@ -30,6 +30,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace strata::kernels::cpu {
 namespace {
@@ -452,6 +455,64 @@ bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_Q8K_AVX1") == nullptr;
     return on && type == (int) kTQ8_K;
 }
+
+// Q8_0 activation quantizer (used by NVFP4 / Q4_0 / Q5_0 / IQ4_NL): direct AVX2 + F16C path so builds with
+// GGML_AVX2=OFF never fall back to scalar quantization when cpu_avx2_ok() is true.  STRATA_NO_Q80_AVX2=1 disables.
+struct Q80Block {
+    uint16_t d;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q80Block) == 34, "Q8_0 block must be 34 bytes");
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma,f16c")))
+void q80_quant_avx2_impl(const float* __restrict x, void* __restrict vy, int64_t k) {
+    const int64_t nb = k / 32;
+    auto* __restrict y = reinterpret_cast<Q80Block*>(vy);
+    const __m256 sign_bit = _mm256_set1_ps(-0.0f);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int64_t i = 0; i < nb; ++i) {
+        const __m256 v0 = _mm256_loadu_ps(x + 0);
+        const __m256 v1 = _mm256_loadu_ps(x + 8);
+        const __m256 v2 = _mm256_loadu_ps(x + 16);
+        const __m256 v3 = _mm256_loadu_ps(x + 24);
+        x += 32;
+
+        __m256 amax = _mm256_andnot_ps(sign_bit, v0);
+        amax = _mm256_max_ps(amax, _mm256_andnot_ps(sign_bit, v1));
+        amax = _mm256_max_ps(amax, _mm256_andnot_ps(sign_bit, v2));
+        amax = _mm256_max_ps(amax, _mm256_andnot_ps(sign_bit, v3));
+
+        __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(amax, 1), _mm256_castps256_ps128(amax));
+        max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+        max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+        const float max_s = _mm_cvtss_f32(max4);
+
+        const float d = max_s / 127.0f;
+        y[i].d = (uint16_t) _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT));
+        const float id = (max_s != 0.0f) ? (127.0f / max_s) : 0.0f;
+        const __m256 mul = _mm256_set1_ps(id);
+
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+        i0 = _mm256_packs_epi32(i0, i1);
+        i2 = _mm256_packs_epi32(i2, i3);
+        i0 = _mm256_packs_epi16(i0, i2);
+        i0 = _mm256_permutevar8x32_epi32(i0, perm);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y[i].qs), i0);
+    }
+}
+bool q80_avx2(int type) {
+    static const bool on = cpu_avx2_ok() && std::getenv("STRATA_NO_Q80_AVX2") == nullptr;
+    return on && type == (int) kTQ8_0;
+}
+#else
+bool q80_avx2(int) { return false; }
+void q80_quant_avx2_impl(const float*, void*, int64_t) {}
+#endif
 }  // namespace
 
 // STRATA_ACT_DUMP=<prefix> (research, off by default): the second moments of the vectors that enter the CPU experts, in the
@@ -545,6 +606,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
     if (f.gu_act == 0) { std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float)); return; }
+    if (q80_avx2(f.gu_act)) { q80_quant_avx2_impl(x, dst, f.n_embd); return; }
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act).from_float(x, dst, f.n_embd);
@@ -559,6 +621,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
     if (f.d_act == 0) { std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float)); return; }
+    if (q80_avx2(f.d_act)) { q80_quant_avx2_impl(h, dst, f.n_ff); return; }
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act).from_float(h, dst, f.n_ff);

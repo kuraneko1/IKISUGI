@@ -46,12 +46,16 @@ constexpr Ue4m3Table kUe4m3;
 
 // software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
 // (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
-inline int prefetch_distance() {
-    static const int v = [] {
+inline int prefetch_distance(size_t row_bytes = 2048) {
+    static const struct {
+        bool set;
+        int val;
+    } env = [] {
         const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
-        return e ? std::atoi(e) : 2048;
+        return (e && e[0] != '\0') ? decltype(env){true, std::atoi(e)} : decltype(env){false, 0};
     }();
-    return v;
+    if (env.set) return env.val;
+    return row_bytes <= 1024 ? 1024 : 2048;
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -128,7 +132,7 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     __m256 acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const block_nvfp4* x = (const block_nvfp4*) row;
-    const int prefetch_ahead = prefetch_distance();
+    const int prefetch_ahead = prefetch_distance((size_t) a.nb * sizeof(block_nvfp4));
     for (int ib = 0; ib < a.nb; ++ib) {
         if (prefetch_ahead > 0 && (ib & 1) == 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
         __m256i v01, a01, v23, a23;
@@ -160,7 +164,7 @@ inline void row_dot_pair(const uint8_t* row0, const uint8_t* row1, const Acts& a
     for (int t = 0; t < NT; ++t) { acc0[t] = _mm256_setzero_ps(); acc1[t] = _mm256_setzero_ps(); }
     const block_nvfp4* x0 = (const block_nvfp4*) row0;
     const block_nvfp4* x1 = (const block_nvfp4*) row1;
-    const int prefetch_ahead = prefetch_distance();
+    const int prefetch_ahead = prefetch_distance((size_t) a.nb * sizeof(block_nvfp4));
     if constexpr (NT == 1) {
         // Sequential row0 -> row1 per block keeps peak live YMMs <= 13 (zero stack spills) while sharing q01/q23 loads!
         for (int ib = 0; ib < a.nb; ++ib) {

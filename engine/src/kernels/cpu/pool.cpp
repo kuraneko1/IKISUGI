@@ -1458,8 +1458,19 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         if (dep_on_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
+            const int threads = n_ + (host_works_ ? 1 : 0);
+            bool single_tok = true;
+            for (int e = 0; e < nb; ++e) {
+                if (mjobs_[e].nt != 1) { single_tok = false; break; }
+            }
             dep_nb_ = nb;
-            dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
+            // T == 1 decode with nb >= threads (e.g. 8 experts on 3-4 threads): keep each expert's gate/up on one core
+            // (dep_k_gu_ = 1) so sb.ff stays in L1/L2 without cross-core transfers or gu_left spin-waiting.
+            if (tasks_ == 0 && single_tok && nb >= threads) {
+                dep_k_gu_ = 1;
+            } else {
+                dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
+            }
             dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
             for (int e = 0; e < nb; ++e) {
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);

@@ -4184,7 +4184,10 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     CK(cudaMalloc((void**) &E.d_miss, T * Kp * 4));
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
-    E.pool = std::make_unique<C::ExpertPool>(threads);
+    // `threads` is total CPU threads (including the host thread when host_works=true):
+    // 0 -> engine default; 1 -> 1 worker with host_works=false; >= 2 -> (threads - 1) workers + host.
+    E.pool = threads == 1 ? std::make_unique<C::ExpertPool>(1, true, false)
+                          : std::make_unique<C::ExpertPool>(threads > 1 ? threads - 1 : 0);
     CK(cudaDeviceSynchronize());
     std::fprintf(stderr, "strata-q36: layer-split experts: %d layers on device %d (%.2f GiB), %d on device %d (%.2f GiB, "
                  "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads; %.1f s\n", n_main, dev,
@@ -5247,7 +5250,7 @@ double env_gib(const char* name, double dflt) {
 //   STRATA_HARU_RESERVE_GIB=<x>         VRAM left free on the engine's card (default: 14.5 if PyTorch's, else 1.0)
 //   STRATA_HARU_PEER_RESERVE_GIB=<x>    VRAM left free on the peer card (default: 14.5 if PyTorch's, else 1.0)
 //   STRATA_HARU_GPU_LAYERS=<n>          at most n layers' experts in VRAM (default: as many as fit); the rest on the CPU pool
-//   STRATA_HARU_THREADS=<n>             CPU pool workers (default 0: the engine's choice; -1: the caller's `threads`)
+//   STRATA_HARU_THREADS=<n>             total CPU pool threads including host (default 0: engine choice; -1: caller's `threads`)
 // The C ABI's gpu_expert_layers (llama.cpp's split, 3 by default in haru_llama) is not used: the placement fills the cards.
 HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int context, int batch, int gpu_expert_layers,
                                      std::string& err) {
