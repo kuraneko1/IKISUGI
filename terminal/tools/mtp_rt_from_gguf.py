@@ -52,19 +52,22 @@ def quant_q2_0_blocks(x: np.ndarray) -> np.ndarray:
     n = x.shape[-1]
     b = x.reshape(-1, 64).astype(np.float32)
     amax = np.abs(b).max(axis=1, keepdims=True)
-    # Fast vectorized grid search (9 steps across [0.5, 1.0])
+    # Signed grid search (±d across [0.3, 1.0], 15 steps each): asymmetric {-1,0,1,2}*d benefits from signed d
     best_err = np.full((b.shape[0], 1), np.inf, dtype=np.float32)
     best_d = np.zeros_like(amax)
-    for f in np.linspace(0.5, 1.0, 9, dtype=np.float32):
+    grid = np.concatenate([np.linspace(0.3, 1.0, 15, dtype=np.float32), -np.linspace(0.3, 1.0, 15, dtype=np.float32)])
+    for f in grid:
         d = (amax * f).astype(np.float16).astype(np.float32)
-        inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
+        nz = d != 0
+        inv = np.where(nz, 1.0 / np.where(nz, d, 1.0), 0.0)
         q = np.clip(np.rint(b * inv), -1.0, 2.0)
         err = np.sum((b - q * d) ** 2, axis=1, keepdims=True)
         better = err < best_err
         best_err = np.where(better, err, best_err)
         best_d = np.where(better, d, best_d)
     d = best_d
-    inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
+    nz = d != 0
+    inv = np.where(nz, 1.0 / np.where(nz, d, 1.0), 0.0)
     codes = (np.clip(np.rint(b * inv), -1.0, 2.0).astype(np.int32) + 1).astype(np.uint8)  # 0..3
     c4 = codes.reshape(-1, 16, 4)
     packed = c4[:, :, 0] | (c4[:, :, 1] << 2) | (c4[:, :, 2] << 4) | (c4[:, :, 3] << 6)

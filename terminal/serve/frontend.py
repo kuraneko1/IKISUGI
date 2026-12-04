@@ -66,6 +66,9 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        if "('xhigh', 'high', 'low', 'off')" in self.source:
+            EFFORT.clear()
+            EFFORT.update(_EFFORT_QWEN4)
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -74,7 +77,8 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not m.get("tool_calls")
+                                                      and not m.get("reasoning_content") and not m.get("reasoning"))]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -149,6 +153,8 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 
 
 _EFFORT_QWEN = dict(EFFORT)
+_EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                 "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 def use_family(family: str | None) -> None:
@@ -176,7 +182,7 @@ def budget_effort(tokens) -> dict:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
+    return {"reasoning_effort": "low" if n < 2048 else EFFORT["medium"] if n < 8192 else EFFORT["xhigh"]}
 
 
 def _has_image(content) -> bool:
@@ -626,8 +632,15 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
-        if m.get("reasoning_content"):
-            out["reasoning_content"] = m["reasoning_content"]
+        rc = m.get("reasoning_content") or m.get("reasoning")
+        if rc:
+            out["reasoning_content"] = rc
+        elif role == "assistant" and isinstance(out.get("content"), str):
+            m_th = re.match(r"^<think>(.*?)</think>\s*(.*)$", out["content"], re.DOTALL)
+            if m_th:
+                if m_th.group(1).strip():
+                    out["reasoning_content"] = m_th.group(1)
+                out["content"] = m_th.group(2)
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):
@@ -659,6 +672,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+        elif k == "preserve_thinking" and isinstance(v, bool):
+            kwargs["preserve_thinking"] = v
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 

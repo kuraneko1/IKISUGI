@@ -434,7 +434,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre")
+        w.add("tokenizer.ggml.pre", "unknown-pre")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -466,7 +466,7 @@ class PreTokenizerType(unittest.TestCase):
         # if a byte-mapped pre-token piece is directly in the vocab, emit it without running BPE merges.
         toks = ["a", "b", "c", "ab", "abc"]
         merges = ["a b"]  # 'abc' is in vocab, but no merge produces 'abc' from 'ab'+'c'
-        t4 = ST.Tokenizer(toks, merges, None)
+        t4 = ST.Tokenizer(toks, merges, None, "qwen4")
         self.assertTrue(t4.ignore_merges)
         self.assertEqual(t4.encode("abc"), [4])
         # Non-vocab piece still falls back to BPE merges

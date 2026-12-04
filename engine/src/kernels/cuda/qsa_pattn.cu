@@ -413,6 +413,7 @@ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* i
 bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                               int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                               int64_t n_q, void* stream) {
+    if constexpr (G != 12) return false;   // ps_score_x_kernel is specialized for G=12; non-12 falls back cleanly
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||

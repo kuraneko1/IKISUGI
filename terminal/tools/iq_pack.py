@@ -342,9 +342,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 problems.append(f"{name} has ne1={t.shape[1]}, expected {ra}+{rb}")
                 continue
             for sub_name, r0, r1 in ((na, 0, ra), (nb, ra, ra + rb)):
-                if t.type_name not in FLOAT and not compat_bf16:
+                sub_form = form_of(sub_name)
+                sub_native = (t.type_name not in FLOAT and sub_form is None)
+                if t.type_name not in FLOAT and not sub_native and not compat_bf16:
                     problems.append(f"{name} ({sub_name}) is {t.type_name}; use --compat-bf16")
-                todo.append((sub_name, g, t, mm, p, False, (r0, r1)))
+                todo.append((sub_name, g, t, mm, p, sub_native, (r0, r1)))
             continue
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
@@ -370,7 +372,9 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
             if native:
                 served += 1
-                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                if row_slice is not None:
+                    ne1 = row_slice[1] - row_slice[0]
+                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
             if row_slice is not None:

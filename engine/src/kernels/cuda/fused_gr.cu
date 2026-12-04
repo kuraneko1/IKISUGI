@@ -3654,6 +3654,7 @@ bool env_on() {
 }  // namespace
 
 void fused_gr_persist_init() {
+    if constexpr (LR != 320) return;   // persist_kernel up-projection is specialized for LR=320 (20 uint4/half)
     if (!hcp::env_on()) return;
     int dev = 0;
     cudaGetDevice(&dev);

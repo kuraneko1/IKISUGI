@@ -530,7 +530,7 @@ def extract(gguf_path, out_dir) -> dict:
     tk = Tokenizer.from_gguf(gguf_path)
     cfg = {
         "model": "gpt2",
-        "pre": tk.pre,
+        "pre": tk.pre, "ignore_merges": tk.ignore_merges,
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,

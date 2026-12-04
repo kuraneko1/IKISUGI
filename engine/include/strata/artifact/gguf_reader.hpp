@@ -780,7 +780,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
         const uint64_t total_layers = (uint64_t) (g.n_layers + g.n_mtp_layers);
-        if (v->type != MetaType::ARRAY || v->count != total_layers || v->items.size() != v->count)
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != total_layers) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(total_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

@@ -6071,6 +6071,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // Verify PLE head ranges fit inside the opened table's row count (catches mismatched table/constants).
+        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {
+            if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                std::fprintf(stderr, "strata generate: PLE head %d range [%llu, %llu) exceeds table rows %llu\n",
+                             h, (unsigned long long) ple_consts_run.offset[h],
+                             (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]),
+                             (unsigned long long) ple_table.rows());
+                return 1;
+            }
+        }
         // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
         // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
         // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
