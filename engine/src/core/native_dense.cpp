@@ -243,6 +243,20 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                             total += alloc_bytes((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
                     }
                 }
+                if (tensor.name.ends_with(".attn_qkv_gate.weight") && tensor.type == 30 && tensor.shape.size() == 2) {
+                    const std::string pfx = tensor.name.substr(0, tensor.name.size() - std::strlen(".attn_qkv_gate.weight"));
+                    const long l = std::strtol(pfx.c_str() + 4, nullptr, 10);
+                    if (l >= lb && l < le && l < strata::core::kCompiledGeometry.n_layers) {
+                        for (const char* sub : {".attn_qkv.weight", ".attn_gate.weight"}) {
+                            auto fsub = table.table_.find(pfx + sub);
+                            if (fsub != table.table_.end() && seen.insert(pfx + sub).second) {
+                                const auto& ref = fsub->second;
+                                total += alloc_bytes((uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
@@ -328,9 +342,11 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi) {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
+    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers (or in-file MTP >= n_layers)
+        if (name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+        if (l >= strata::core::kCompiledGeometry.n_layers) return true;
+        if (layer_hi < 0) return false;
         return l < layer_lo || l >= layer_hi;
     };
     auto layer_of = [&](const std::string& name) -> int64_t {   // the layer of a blk.<l>. tensor, -1 otherwise
@@ -411,6 +427,44 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (tensor.name.ends_with(".attn_qkv_gate.weight") && tensor.type == 30 && tensor.shape.size() == 2 && !outside(tensor.name)) {
+                    if (!in_range(tensor.name)) continue;
+                    const std::string pfx = tensor.name.substr(0, tensor.name.size() - std::strlen(".attn_qkv_gate.weight"));
+                    auto fqkv = table.table_.find(pfx + ".attn_qkv.weight");
+                    auto fgate = table.table_.find(pfx + ".attn_gate.weight");
+                    if (fqkv != table.table_.end() && fgate != table.table_.end()) {
+                        auto& rqkv = fqkv->second;
+                        auto& rgate = fgate->second;
+                        if (tensor.shape[0] == (uint64_t) rqkv.ne0 && tensor.shape[0] == (uint64_t) rgate.ne0 &&
+                            tensor.shape[1] == (uint64_t) (rqkv.ne1 + rgate.ne1) && rqkv.ne0 % 32 == 0) {
+                            const uint16_t* base = (const uint16_t*) gguf.tensor_data(tensor);
+                            const uint64_t n_qkv = (uint64_t) rqkv.ne0 * (uint64_t) rqkv.ne1;
+                            const uint64_t n_gate = (uint64_t) rgate.ne0 * (uint64_t) rgate.ne1;
+                            struct Part { WeightRef* ref; const uint16_t* ptr; uint64_t n; const char* sub; };
+                            Part parts[2] = {
+                                {&rqkv, base, n_qkv, ".attn_qkv.weight"},
+                                {&rgate, base + n_qkv, n_gate, ".attn_gate.weight"},
+                            };
+                            for (const auto& pt : parts) {
+                                if (!seen.insert(pfx + pt.sub).second) continue;
+                                const std::vector<uint8_t> q8 = q8_0_of_bf16(pt.ptr, pt.n);
+                                void* allocation = nullptr;
+                                auto status = cudaMalloc(&allocation, q8.size());
+                                DevicePtr data(allocation);
+                                if (status == cudaSuccess) status = cudaMemcpy(data.get(), q8.data(), q8.size(), cudaMemcpyHostToDevice);
+                                if (status != cudaSuccess) {
+                                    err = "native dense upload " + pfx + pt.sub + ": " + cudaGetErrorString(status);
+                                    return false;
+                                }
+                                max_in = (std::max)(max_in, (int) pt.ref->ne0);
+                                total += q8.size();
+                                allocated += alloc_bytes(q8.size());
+                                pending.push_back(Pending{pt.ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {

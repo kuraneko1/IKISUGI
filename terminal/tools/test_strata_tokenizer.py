@@ -419,7 +419,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q2, ["a", "\u0301-"])
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +434,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -460,3 +460,18 @@ class PreTokenizerType(unittest.TestCase):
         seq = [ST.regex.compile(x) for x in ST.DEEPSEEK3_PATTERNS]
         self.assertEqual(d._split(text), ST._sequence_findall(seq, text))
         self.assertEqual(ST.Tokenizer(toks, [], None, "deepseek-v3")._split(text), d._split(text))
+
+    def test_qwen4_ignore_merges(self):
+        # Qwen4 uses QWEN35_PATTERN + ignore_merges=True (llama.cpp src/llama-vocab.cpp L740, L2585):
+        # if a byte-mapped pre-token piece is directly in the vocab, emit it without running BPE merges.
+        toks = ["a", "b", "c", "ab", "abc"]
+        merges = ["a b"]  # 'abc' is in vocab, but no merge produces 'abc' from 'ab'+'c'
+        t4 = ST.Tokenizer(toks, merges, None)
+        self.assertTrue(t4.ignore_merges)
+        self.assertEqual(t4.encode("abc"), [4])
+        # Non-vocab piece still falls back to BPE merges
+        self.assertEqual(t4.encode("ab"), [3])
+        # qwen35 stays unchanged (runs BPE merges, so 'abc' -> ['ab', 'c'])
+        t35 = ST.Tokenizer(toks, merges, None, "qwen35")
+        self.assertFalse(t35.ignore_merges)
+        self.assertEqual(t35.encode("abc"), [3, 2])

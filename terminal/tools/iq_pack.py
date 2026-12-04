@@ -227,6 +227,53 @@ def tensor_bytes(mm, g, t) -> np.ndarray:
 def is_expert(name: str) -> bool:
     return name.startswith("blk.") and name.endswith(("_exps.weight",))
 
+def trunk_layers(meta: dict) -> int | None:
+    """Trunk layer count when the GGUF includes in-file MTP blocks (e.g. Qwen4-35B-A3B: block_count=41, nextn=1 -> 40)."""
+    arch = meta.get("general.architecture")
+    if not arch:
+        return None
+    bc = meta.get(f"{arch}.block_count")
+    n_mtp = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
+    if bc is not None and n_mtp > 0 and n_mtp < int(bc):
+        return int(bc) - n_mtp
+    return None
+
+
+
+def merged_split_spec(name: str, meta: dict):
+    """If `name` is one of llama.cpp's merged Qwen4Exp tensors, return ((name_a, rows_a), (name_b, rows_b)); else None."""
+    arch = meta.get("general.architecture", "qwen4exp")
+    if name.endswith(".hc_attn_down_inject.weight"):
+        pfx = name[:-len(".hc_attn_down_inject.weight")]
+        hc = int(meta[f"{arch}.hyper_connection.count"])
+        lr = int(meta[f"{arch}.hyper_connection.low_rank"])
+        return (f"{pfx}.hc_attn_down.weight", lr), (f"{pfx}.hc_attn_inject.weight", hc)
+    if name.endswith(".hc_ffn_down_inject.weight"):
+        pfx = name[:-len(".hc_ffn_down_inject.weight")]
+        hc = int(meta[f"{arch}.hyper_connection.count"])
+        lr = int(meta[f"{arch}.hyper_connection.low_rank"])
+        return (f"{pfx}.hc_ffn_down.weight", lr), (f"{pfx}.hc_ffn_inject.weight", hc)
+    if name.endswith(".ssm_beta_alpha.weight"):
+        pfx = name[:-len(".ssm_beta_alpha.weight")]
+        vh = int(meta[f"{arch}.ssm.time_step_rank"])
+        return (f"{pfx}.ssm_beta.weight", vh), (f"{pfx}.ssm_alpha.weight", vh)
+    if name.endswith(".attn_qkv_gate.weight"):
+        pfx = name[:-len(".attn_qkv_gate.weight")]
+        st = int(meta[f"{arch}.ssm.state_size"])
+        kh = int(meta[f"{arch}.ssm.group_count"])
+        vd = int(meta[f"{arch}.ssm.inner_size"])
+        conv_dim = 2 * st * kh + vd
+        return (f"{pfx}.attn_qkv.weight", conv_dim), (f"{pfx}.attn_gate.weight", vd)
+    return None
+
+
+def is_mtp_block(name: str, n_trunk: int | None) -> bool:
+    if n_trunk is None or not name.startswith("blk."):
+        return False
+    parts = name.split(".")
+    return len(parts) >= 3 and parts[1].isdigit() and int(parts[1]) >= n_trunk
+
+
 
 def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     """The pack form of one tensor the engine reads from dense.bin: (kind, stored bytes, destination bytes,
@@ -279,13 +326,26 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
+    meta0 = G.GGUFFile(src).metadata
+    n_trunk = trunk_layers(meta0)
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK:
+        if is_expert(t.name) or t.name in NOT_IN_PACK or is_mtp_block(t.name, n_trunk):
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
+        mspec = merged_split_spec(name, meta0)
+        if mspec is not None:
+            (na, ra), (nb, rb) = mspec
+            if int(t.shape[1]) != ra + rb:
+                problems.append(f"{name} has ne1={t.shape[1]}, expected {ra}+{rb}")
+                continue
+            for sub_name, r0, r1 in ((na, 0, ra), (nb, ra, ra + rb)):
+                if t.type_name not in FLOAT and not compat_bf16:
+                    problems.append(f"{name} ({sub_name}) is {t.type_name}; use --compat-bf16")
+                todo.append((sub_name, g, t, mm, p, False, (r0, r1)))
+            continue
         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
         # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
@@ -293,7 +353,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-        todo.append((name, g, t, mm, p, native))
+        todo.append((name, g, t, mm, p, native, None))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -305,7 +365,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native in todo:
+        for name, g, t, mm, p, native, row_slice in todo:
             ne0 = int(t.shape[0])
             ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
             if native:
@@ -313,6 +373,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
+            if row_slice is not None:
+                r0, r1 = row_slice
+                row_bytes = len(raw) // ne1
+                raw = raw[r0 * row_bytes : r1 * row_bytes]
+                ne1 = r1 - r0
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -329,7 +394,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
@@ -436,7 +501,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
-    T = {n: w[1] for n, w in model.where.items()}
+    n_trunk = trunk_layers(G.GGUFFile(src).metadata)
+    T = {n: w[1] for n, w in model.where.items() if not is_mtp_block(n, n_trunk)}
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
