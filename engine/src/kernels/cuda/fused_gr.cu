@@ -3392,6 +3392,18 @@ struct PArgs {
 // Returns false when the read was aborted: a block waited longer than `ticks` (the 80 blocks were not all resident - the
 // start-up check finds that out by running every T with a short timeout) or another block aborted.  Then every block
 // leaves the kernel; the outputs are not written completely and bar[48] stays set until the host clears the words.
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+__device__ __forceinline__ unsigned grid_sync_ld_acq_gpu(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *reinterpret_cast<const volatile unsigned*>(p);
+#endif
+}
+#endif
+
 __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long ticks) {
 #if defined(__GFX11__) || defined(__GFX12__)
     // gfx11 and gfx12 have no s_memrealtime (clang: "needs target feature s-memrealtime"), so no barrier clock: this read is not
@@ -3400,15 +3412,14 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
     (void) ticks;
     if (threadIdx.x == 0) __hip_atomic_store(&bar[48], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     return false;
-#elif defined(__CUDACC__)
+#elif defined(__CUDACC__) && !defined(__HIPCC__)
     // CUDA: the same generation barrier.  clock64() counts SM clocks (~2 GHz), so the tick constants below are scaled;
     // the timeout turns a card that cannot hold all NB blocks resident into a wrong-but-slow read rather than a hang.
     __shared__ int s_abort;
-    volatile unsigned* vb = bar;
     __syncthreads();
     if (threadIdx.x == 0) {
         int ab = 0;
-        const unsigned gen = vb[32];
+        const unsigned gen = grid_sync_ld_acq_gpu(&bar[32]);
         __threadfence();
         const unsigned arrived = atomicAdd(&bar[0], 1u);
         if (arrived == NB - 1) {
@@ -3417,15 +3428,15 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
             atomicAdd(&bar[32], 1u);
         } else {
             const long long t0 = clock64();
-            while (vb[32] == gen) {
-                if (vb[48] != 0u) { ab = 1; break; }
+            while (grid_sync_ld_acq_gpu(&bar[32]) == gen) {
+                if (grid_sync_ld_acq_gpu(&bar[48]) != 0u) { ab = 1; break; }
                 if (clock64() - t0 > (long long) ticks) { atomicExch(&bar[48], 1u); ab = 1; break; }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
                 __nanosleep(64);   // (sm_60 has no nanosleep: the barrier spins)
 #endif
             }
         }
-        if (vb[48] != 0u) ab = 1;
+        if (grid_sync_ld_acq_gpu(&bar[48]) != 0u) ab = 1;
         s_abort = ab;
     }
     __syncthreads();
@@ -3746,8 +3757,9 @@ __global__ void __launch_bounds__(THREADS) persist_q8_kernel(PArgs f) {
     {
         constexpr int HALF_BLKS = (LR / 32) / 2;   // 5 for LR=320, 4 for LR=256
         const int d0 = b * UPC;
-        const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint8_t* row_q8 = a0.q8_up + (size_t) ui * (LR / 32) * Q8B + (size_t) (uh * HALF_BLKS) * Q8B;
+        const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC;
+        const uint8_t* row_q8 =
+            a0.q8_up + (size_t) (uc * N + d0 + udd) * (LR / 32) * Q8B + (size_t) (uh * HALF_BLKS) * Q8B;
         float v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0.0f;
@@ -3774,6 +3786,7 @@ __global__ void __launch_bounds__(THREADS) persist_q8_kernel(PArgs f) {
 #pragma unroll
         for (int k = 0; k < T; ++k) acc[k] = v[k] + shfl_xor_persist(v[k], 1);
         if (uh == 0) {
+            const int ui = uc * N + d0 + udd;
             const float wn = a0.w_norm[ui];
 #pragma unroll
             for (int k = 0; k < T; ++k) {

@@ -5783,6 +5783,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = std::getenv("STRATA_PF_GPU_GROUP");
                             return v != nullptr && std::atoi(v) != 0;
                         }();
+                        static const bool pf_q8h_volta_env = [] {
+                            const char* v = std::getenv("STRATA_PF_Q8H_VOLTA");
+                            return v != nullptr && std::atoi(v) != 0 &&
+                                   strata::kernels::native_expert_q8h_volta_available();
+                        }();
                         static const bool i8_gpu_group_gather = [] {
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
                             return v == nullptr || std::atoi(v) != 0;
@@ -5790,14 +5795,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static const char* pf_gpu_dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
                         strata::kernels::NativeExpertLayout gpu_i8_L{};
                         bool gpu_grp_i8 = false;
-                        if (pf_gpu_group_env && fused::built() && !stream_all && !m.pp && !on_routes && !rs_on &&
+                        bool gpu_grp_q8h = false;
+                        if ((pf_gpu_group_env || pf_q8h_volta_env) && fused::built() &&
+                            (!stream_all || seq_start[(size_t) l] == seq_start[(size_t) l + 1]) &&
+                            !m.pp && !on_routes && !rs_on &&
                             pf_gpu_dump_moe == nullptr && lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off &&
                             ws::mode() == 0 && m.group_cap == 0 && !(m.cache && mmq_plan().direct[(size_t) l]) &&
                             i8_gpu_group_gather && m.cache != nullptr && m.host_res != nullptr &&
                             m.GU != nullptr && m.Dm != nullptr && m.src_dev != nullptr && m.slot_dev != nullptr &&
                             m.ids_identity != nullptr && m.g->n_expert >= 1 && m.g->n_expert <= 1024 &&
                             (!m.fused_bufs || T <= (m.tail_req >= 0 ? m.tail_req : stream_all_min() - 1)) &&
-                            (!strata::kernels::native_expert_i8_floor_gated() ||
+                            (pf_q8h_volta_env || !strata::kernels::native_expert_i8_floor_gated() ||
                              strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min())) &&
 #if STRATA_EXPERT_NIBBLE_BUILT
                             !nib_l.on &&
@@ -5816,35 +5824,47 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int64_t i8_groups = (ne + MMQ_GROUP - 1) / MMQ_GROUP;
                                 const bool i8_same = gpu_i8_L.up_off == f.up_off && gpu_i8_L.down_off == f.down_off &&
                                                      gpu_i8_L.bytes == f.bytes && f.n_embd == N && f.n_ff == kFF;
+                                const bool q8h_ok = pf_q8h_volta_env && m.mixed_h != nullptr && i8_same &&
+                                                    strata::kernels::native_expert_q8h_volta_supported(gpu_i8_L) &&
+                                                    strata::kernels::native_expert_q8h_volta_scratch_bytes(T * K, ne, kFF) <=
+                                                        (size_t) (T * K) * (size_t) kFF2 * sizeof(float);
                                 const int i8_fr = i8_same ? strata::kernels::native_expert_i8_few_rows_limit() : 0;
-                                const bool i8_ok = i8_same &&
+                                const bool i8_ok = !q8h_ok && pf_gpu_group_env && i8_same &&
                                                    T * K >= strata::kernels::kI8MinGroupEntries &&
                                                    strata::kernels::native_expert_i8_prompt(
                                                        gpu_i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : (T * K) / i8_groups) &&
                                                    strata::kernels::native_expert_i8_scratch_bytes(T * K, ne, kFF) <=
                                                        (size_t) (T * K) * (size_t) kFF2 * sizeof(float);
-                                if (i8_ok) {
+                                if (q8h_ok || i8_ok) {
                                     bool all_res = true;
                                     const int32_t* lres = m.host_res + (size_t) l * (size_t) ne;
                                     for (int64_t e = 0; e < ne; ++e) {
                                         if (lres[(size_t) e] < 0) { all_res = false; break; }
                                     }
+                                    gpu_grp_q8h = q8h_ok && all_res;
                                     gpu_grp_i8 = all_res;
                                 }
                             }
                         }
                         if (gpu_grp_i8) {
                             gpu_grp_i8_l = true;
-                            if (static bool said_gpu_grp = false; !said_gpu_grp) {
-                                said_gpu_grp = true;
-                                std::fprintf(stderr, "strata: prompt experts on GPU-side routing grouping + native_expert_i8 (STRATA_PF_GPU_GROUP=1)\n");
+                            if (gpu_grp_q8h) {
+                                if (static bool said_gpu_q8h = false; !said_gpu_q8h) {
+                                    said_gpu_q8h = true;
+                                    std::fprintf(stderr, "strata: prompt experts on Volta HMMA.884 Q8_0 FP16-act (STRATA_PF_Q8H_VOLTA=1)\n");
+                                }
+                            } else {
+                                if (static bool said_gpu_grp = false; !said_gpu_grp) {
+                                    said_gpu_grp = true;
+                                    std::fprintf(stderr, "strata: prompt experts on GPU-side routing grouping + native_expert_i8 (STRATA_PF_GPU_GROUP=1)\n");
+                                }
                             }
                             if (defer_shared) {
                                 pt.mark(kPfRouter, cs);
                                 if (!shared_expert()) return false;
                             }
                             const int64_t ne = m.g->n_expert;
-                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
+                            if (!gpu_grp_q8h && (m.fr_xq == nullptr || m.fr_xq_rows < T)) {
                                 if (m.fr_xq) cudaFree(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
@@ -5894,14 +5914,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             pt.mark(kPfGather, cs);
                             fused::group(m.ids, T * K, (int) K, (int) ne, m.pf_gpu_grp, m.slot_dev, m.src_dev, m.cs);
-                            strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.fr_xq, m.cs);
+                            if (!gpu_grp_q8h) {
+                                strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.fr_xq, m.cs);
+                            }
                             pt.mark(kPfGemmGU, cs);
                             const int32_t* grp_start = (const int32_t*) m.pf_gpu_grp + ne;
                             const unsigned long long* grp_ptr = (const unsigned long long*) m.pf_gpu_ptrs;
                             const int32_t* n_groups = (const int32_t*) (m.pf_gpu_ptrs + ptrs_bytes);
-                            strata::kernels::native_expert_i8(gpu_i8_L, grp_ptr, grp_start, n_groups,
-                                                              m.ids_identity, m.src_dev, ne, T * K,
-                                                              m.fr_xq, (void*) m.GU, m.Dm, m.cs);
+                            if (gpu_grp_q8h) {
+                                strata::kernels::native_expert_q8h_volta(gpu_i8_L, grp_ptr, grp_start, n_groups,
+                                                                         m.ids_identity, m.src_dev, ne, T * K,
+                                                                         m.mixed_h, (void*) m.GU, m.Dm, m.cs);
+                            } else {
+                                strata::kernels::native_expert_i8(gpu_i8_L, grp_ptr, grp_start, n_groups,
+                                                                  m.ids_identity, m.src_dev, ne, T * K,
+                                                                  m.fr_xq, (void*) m.GU, m.Dm, m.cs);
+                            }
                             stats_.experts_resident += ne;
                             n_order = (size_t) ne;
                             if (i8_count_on()) {

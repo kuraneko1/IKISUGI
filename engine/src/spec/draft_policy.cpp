@@ -17,6 +17,19 @@ namespace {
 // (sizes 9-16, above the measured curves: +0.4 a token)
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
                                                    4.0, 4.4, 4.8, 5.2, 5.6, 6.0, 6.4, 6.8};
+// Opt-in flat all-VRAM cost prior (STRATA_SPEC_ALL_VRAM=1): +0.08 per extra token when every expert fits in VRAM.
+constexpr double kShapeAllVram[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.08, 1.16, 1.24, 1.32, 1.40, 1.48, 1.56,
+                                                          1.64, 1.72, 1.80, 1.88, 1.96, 2.04, 2.12, 2.20};
+bool spec_all_vram() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SPEC_ALL_VRAM");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+const double* cost_shape() {
+    return spec_all_vram() ? kShapeAllVram : kShape;
+}
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -165,8 +178,9 @@ std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
             if (u > t && hi == 0) hi = u;
         }
         if (lo > 0 && hi > 0) return got[(size_t) lo] + (got[(size_t) hi] - got[(size_t) lo]) * (t - lo) / (double) (hi - lo);
-        if (hi > 0) return got[(size_t) hi] * kShape[t] / kShape[hi];
-        if (seen.size() < 2) return got[(size_t) lo] * kShape[t] / kShape[lo];
+        const double* shape = cost_shape();
+        if (hi > 0) return got[(size_t) hi] * shape[t] / shape[hi];
+        if (seen.size() < 2) return got[(size_t) lo] * shape[t] / shape[lo];
         const int u2 = seen.back(), u1 = seen[seen.size() - 2], u0 = seen.front();
         const double slope = std::max({0.0, (got[(size_t) u2] - got[(size_t) u1]) / (double) (u2 - u1), (got[(size_t) u2] - got[(size_t) u0]) / (double) (u2 - u0)});
         return got[(size_t) u2] + slope * (t - u2);
@@ -496,14 +510,15 @@ double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
     // scale from the measured sizes, weighting each by how often it was seen
+    const double* shape = cost_shape();
     double num = 0.0, den = 0.0;
     for (int u = 1; u <= kMaxT; ++u)
         if (cost_n_[bk_][u] > 0) {
             const double w = std::min(cost_n_[bk_][u], 20.0);
-            num += w * cost_[bk_][u] * kShape[t] / kShape[u];
+            num += w * cost_[bk_][u] * shape[t] / shape[u];
             den += w;
         }
-    return den > 0 ? num / den : kShape[t];
+    return den > 0 ? num / den : shape[t];
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {
@@ -994,9 +1009,10 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
     st.kept = st.best_rows - 1;
     if (rows + 1 > cap) return false;                       // no row left for another draft
     // one or two more drafts, each as likely to hold as this one did, could they beat the best width so far?
-    const double v1 = (st.e + st.q * a) / cost_ms(rows + 1);
-    const double v2 = rows + 2 <= cap ? (st.e + st.q * a + st.q * a * a) / cost_ms(rows + 2) : 0.0;
-    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a >= 0.15);
+    const double a_next = spec_all_vram() ? std::max(a, 0.55) : a;
+    const double v1 = (st.e + st.q * a_next) / cost_ms(rows + 1);
+    const double v2 = rows + 2 <= cap ? (st.e + st.q * a_next + st.q * a_next * a_next) / cost_ms(rows + 2) : 0.0;
+    return std::max(v1, v2) > st.best_v * (1.0 + margin_ / 3.0) || (!fixed_ && cost_n_[bk_][rows + 1] < kProbes && st.q * a_next >= 0.15);
 }
 
 double DraftPolicy::chain_rate(int match) const {

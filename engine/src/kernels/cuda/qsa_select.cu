@@ -835,6 +835,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
 constexpr int TK_T = 1024;
+constexpr int TK_PER_SM = 12;   // up to 4 * 1024 * 12 = 48K cells with 0 register spill
 constexpr int TK_PER = 33;
 #if defined(__HIPCC__)
 // AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
@@ -2431,6 +2432,16 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                     return v == nullptr || v[0] != '0';
                 }();
                 if (v70_on) {
+#if !defined(__HIPCC__)
+                    static bool carveout_set[64] = {};
+                    if (!carveout_set[dev]) {
+                        cudaFuncSetAttribute(block_scores_v70_kernel,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared);
+                        cudaGetLastError();
+                        carveout_set[dev] = true;
+                    }
+#endif
                     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
                     const int64_t per = (int64_t) V70_NB * V70_ITER;
                     if (reach > 0) {
@@ -3155,11 +3166,13 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         } else
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    } else
-    if (reach <= (int64_t) TK_T * TK_PER)
+    } else if (reach <= (int64_t) TK_T * TK_PER_SM) {
+        block_topk_reg_kernel<TK_PER_SM><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    } else if (reach <= (int64_t) TK_T * TK_PER) {
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    else
+    } else {
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

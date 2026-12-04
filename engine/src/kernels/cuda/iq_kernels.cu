@@ -19,6 +19,10 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#if !defined(__HIPCC__)
+#include "q8h_volta.cuh"
+#endif
+
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
@@ -8108,6 +8112,79 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
     check("native_expert_i8/down");
+}
+
+bool native_expert_q8h_volta_available() noexcept {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return q8h_volta_available();
+#endif
+}
+
+bool native_expert_q8h_volta_supported(const NativeExpertLayout& L) noexcept {
+#if defined(__HIPCC__)
+    (void) L;
+    return false;
+#else
+    return q8h_volta_layout_supported(L);
+#endif
+}
+
+size_t native_expert_q8h_volta_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) noexcept {
+#if defined(__HIPCC__)
+    (void) cap_entries;
+    (void) cap_groups;
+    (void) n_ff;
+    return 0;
+#else
+    if (cap_entries <= 0 || cap_groups <= 0 || n_ff <= 0) return 0;
+    const size_t h16b = ((size_t) cap_entries * (size_t) n_ff * sizeof(__half) + 255u) & ~(size_t) 255u;
+    return h16b + (size_t) (cap_groups + 1) * sizeof(int32_t);
+#endif
+}
+
+void native_expert_q8h_volta(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                             const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                             int64_t cap_groups, int64_t cap_entries, const uint16_t* x_f16,
+                             void* scratch, float* out, void* stream) {
+#if defined(__HIPCC__)
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok;
+    (void) cap_groups; (void) cap_entries; (void) x_f16; (void) scratch; (void) out; (void) stream;
+#else
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (!q8h_volta_layout_supported(L)) {
+        std::fprintf(stderr, "native_expert_q8h_volta: unsupported layout (gu=%d d=%d n_embd=%lld n_ff=%lld)\n",
+                     L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
+        std::exit(1);
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    __half* h16 = (__half*) scratch;
+    const size_t h16b = ((size_t) cap_entries * (size_t) L.n_ff * sizeof(__half) + 255u) & ~(size_t) 255u;
+    int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + h16b);
+    const int bm = q8h_volta_choose_bm(cap_groups, cap_entries);
+    const int64_t tiles_ub = q8h_volta_tiles_ub(cap_groups, cap_entries, bm);
+    const cudaError_t e_tiles = launch_q8h_volta_tiles(grp_start, n_groups, bm, tile_off, s);
+    if (e_tiles != cudaSuccess) {
+        std::fprintf(stderr, "native_expert_q8h_volta/tiles: %s\n", cudaGetErrorString(e_tiles));
+        std::exit(1);
+    }
+    check("native_expert_q8h_volta/tiles");
+    const cudaError_t e_gu = launch_q8h_volta_gu(L, grp_ptr, grp_start, n_groups, tile_off, ent_tok,
+                                                 reinterpret_cast<const __half*>(x_f16), h16, tiles_ub, bm, s);
+    if (e_gu != cudaSuccess) {
+        std::fprintf(stderr, "native_expert_q8h_volta/gu: %s\n", cudaGetErrorString(e_gu));
+        std::exit(1);
+    }
+    check("native_expert_q8h_volta/gu");
+    const cudaError_t e_dn = launch_q8h_volta_down(L, grp_ptr, grp_start, n_groups, tile_off, ent_dst,
+                                                   h16, out, tiles_ub, bm, s);
+    if (e_dn != cudaSuccess) {
+        std::fprintf(stderr, "native_expert_q8h_volta/down: %s\n", cudaGetErrorString(e_dn));
+        std::exit(1);
+    }
+    check("native_expert_q8h_volta/down");
+#endif
 }
 
 void native_expert_set_expdec(int on) { g_expdec = on < 0 ? -1 : (on ? 1 : 0); }

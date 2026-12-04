@@ -5,7 +5,7 @@
 //   - PTX `mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32` (same verified fragment layout as i8h_volta.cuh).
 //   - Tiles: BM=128, BN=128 main tile + BM=64, BN=128 small-bucket companion, 256 threads (8 warps), `__launch_bounds__(256, 2)`.
 //   - BK=32 double-buffered SMEM (`s_w[2][128][32]`, `s_a[2][BM][32]`) with 0-conflict XOR swizzle:
-//       swz_c(row, c) = c ^ (((row >> 1) & 1) | ((row >> 2) & 2))
+//       swz_c(row, c) = c ^ ((row >> 1) & 3)
 //     Total SMEM: 33,280 B (~32.5 KB) for BM=128, 24,832 B (~24.25 KB) for BM=64 -> 2 CTA/SM on V100 without opt-in.
 //   - Native GGUF Q8_0 layout (unconverted): rows are 16B-aligned (e.g. gu_row=2176 B, d_row=544 B).
 //     8 threads/row cooperatively load K=128 (4 x block_q8_0 = 136 B) via 9x LDG.128 + __shfl_sync / __funnelshift_r.
@@ -34,7 +34,7 @@ constexpr int Q8H_KS = 128;  // 4 x block_q8_0 = 136 B per super-stage
 
 // 0-conflict XOR swizzle on the 16B chunk index c in [0..3] (8 halves per chunk, 32 halves = 64 B = 16 banks per row).
 __device__ __forceinline__ int q8h_swz_c(int row, int c) {
-    return c ^ (((row >> 1) & 1) | ((row >> 2) & 2));
+    return c ^ ((row >> 1) & 3);
 }
 
 // Convert 4 packed int8 values to 4 FP16 values and pre-multiply by FP16 block scale `d2 = {d_w, d_w}`.

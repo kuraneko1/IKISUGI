@@ -36,4 +36,9 @@ void native_expert_i8(const NativeExpertLayout&, const unsigned long long*, cons
                       const void*, void*, float*, void*) {
     strata::metal_engine::missing("strata::kernels::native_expert_i8");
 }
+bool native_expert_q8h_volta_available() noexcept { return false; }
+bool native_expert_q8h_volta_supported(const NativeExpertLayout&) noexcept { return false; }
+size_t native_expert_q8h_volta_scratch_bytes(int64_t, int64_t, int64_t) noexcept { return 0; }
+void native_expert_q8h_volta(const NativeExpertLayout&, const unsigned long long*, const int32_t*, const int32_t*,
+                             const int32_t*, const int32_t*, int64_t, int64_t, const uint16_t*, void*, float*, void*) {}
 }  // namespace strata::kernels

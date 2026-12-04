@@ -168,7 +168,7 @@ inline std::size_t smem_bytes(int ncols, int n_in) {
 }
 
 template<int NCOLS, int TPR, int THREADS, int ROWS_PER_GROUP, bool USE_SMEM>
-__launch_bounds__(THREADS)
+__launch_bounds__(THREADS, THREADS == 128 ? 8 : 4)
 __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                        const Q81Block* __restrict__ x, float* __restrict__ y,
                        int n_in, int n_out) {
@@ -208,29 +208,25 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
             for (int j = 0; j < NCOLS; ++j) acc[r][j] = 0.0f;
         }
 
-        const int4* w_ptr[ROWS_PER_GROUP];
-        const half* d_ptr[ROWS_PER_GROUP];
-        bool valid[ROWS_PER_GROUP];
+        if (row_base + ROWS_PER_GROUP <= n_out) {
+            const int4* w_ptr[ROWS_PER_GROUP];
+            const half* d_ptr[ROWS_PER_GROUP];
 #pragma unroll
-        for (int r = 0; r < ROWS_PER_GROUP; ++r) {
-            const int row = row_base + r;
-            valid[r] = (row < n_out);
-            const int safe_row = valid[r] ? row : 0;
-            w_ptr[r] = reinterpret_cast<const int4*>(qs + std::size_t(safe_row) * n_in);
-            d_ptr[r] = dpl + std::size_t(safe_row) * nb;
-        }
+            for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                const int row = row_base + r;
+                w_ptr[r] = reinterpret_cast<const int4*>(qs + std::size_t(row) * n_in);
+                d_ptr[r] = dpl + std::size_t(row) * nb;
+            }
 
-        if (valid[0]) {
+#pragma unroll 2
             for (int b = lane; b < nb; b += TPR) {
                 int4 w0[ROWS_PER_GROUP], w1[ROWS_PER_GROUP];
                 float dw[ROWS_PER_GROUP];
 #pragma unroll
                 for (int r = 0; r < ROWS_PER_GROUP; ++r) {
-                    if (r == 0 || valid[r]) {
-                        w0[r] = __ldg(w_ptr[r] + b * 2);
-                        w1[r] = __ldg(w_ptr[r] + b * 2 + 1);
-                        dw[r] = __half2float(__ldg(d_ptr[r] + b));
-                    }
+                    w0[r] = __ldg(w_ptr[r] + b * 2);
+                    w1[r] = __ldg(w_ptr[r] + b * 2 + 1);
+                    dw[r] = __half2float(__ldg(d_ptr[r] + b));
                 }
 
                 if constexpr (USE_SMEM) {
@@ -242,17 +238,15 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
                         const float xd = sd[xidx];
 #pragma unroll
                         for (int r = 0; r < ROWS_PER_GROUP; ++r) {
-                            if (r == 0 || valid[r]) {
-                                int sumi = STRATA_DP4A(w0[r].x, xv0.x, 0);
-                                sumi = STRATA_DP4A(w0[r].y, xv0.y, sumi);
-                                sumi = STRATA_DP4A(w0[r].z, xv0.z, sumi);
-                                sumi = STRATA_DP4A(w0[r].w, xv0.w, sumi);
-                                sumi = STRATA_DP4A(w1[r].x, xv1.x, sumi);
-                                sumi = STRATA_DP4A(w1[r].y, xv1.y, sumi);
-                                sumi = STRATA_DP4A(w1[r].z, xv1.z, sumi);
-                                sumi = STRATA_DP4A(w1[r].w, xv1.w, sumi);
-                                acc[r][j] += dw[r] * xd * float(sumi);
-                            }
+                            int sumi = STRATA_DP4A(w0[r].x, xv0.x, 0);
+                            sumi = STRATA_DP4A(w0[r].y, xv0.y, sumi);
+                            sumi = STRATA_DP4A(w0[r].z, xv0.z, sumi);
+                            sumi = STRATA_DP4A(w0[r].w, xv0.w, sumi);
+                            sumi = STRATA_DP4A(w1[r].x, xv1.x, sumi);
+                            sumi = STRATA_DP4A(w1[r].y, xv1.y, sumi);
+                            sumi = STRATA_DP4A(w1[r].z, xv1.z, sumi);
+                            sumi = STRATA_DP4A(w1[r].w, xv1.w, sumi);
+                            acc[r][j] += dw[r] * xd * float(sumi);
                         }
                     }
                 } else {
@@ -272,16 +266,95 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
                         const float xd = __low2float(__ldg(&xb->ds));
 #pragma unroll
                         for (int r = 0; r < ROWS_PER_GROUP; ++r) {
-                            if (r == 0 || valid[r]) {
-                                int sumi = STRATA_DP4A(w0[r].x, x0, 0);
-                                sumi = STRATA_DP4A(w0[r].y, x1, sumi);
-                                sumi = STRATA_DP4A(w0[r].z, x2, sumi);
-                                sumi = STRATA_DP4A(w0[r].w, x3, sumi);
-                                sumi = STRATA_DP4A(w1[r].x, x4, sumi);
-                                sumi = STRATA_DP4A(w1[r].y, x5, sumi);
-                                sumi = STRATA_DP4A(w1[r].z, x6, sumi);
-                                sumi = STRATA_DP4A(w1[r].w, x7, sumi);
-                                acc[r][j] += dw[r] * xd * float(sumi);
+                            int sumi = STRATA_DP4A(w0[r].x, x0, 0);
+                            sumi = STRATA_DP4A(w0[r].y, x1, sumi);
+                            sumi = STRATA_DP4A(w0[r].z, x2, sumi);
+                            sumi = STRATA_DP4A(w0[r].w, x3, sumi);
+                            sumi = STRATA_DP4A(w1[r].x, x4, sumi);
+                            sumi = STRATA_DP4A(w1[r].y, x5, sumi);
+                            sumi = STRATA_DP4A(w1[r].z, x6, sumi);
+                            sumi = STRATA_DP4A(w1[r].w, x7, sumi);
+                            acc[r][j] += dw[r] * xd * float(sumi);
+                        }
+                    }
+                }
+            }
+        } else if constexpr (ROWS_PER_GROUP > 1) {
+            if (row_base < n_out) {
+                const int4* w_ptr[ROWS_PER_GROUP];
+                const half* d_ptr[ROWS_PER_GROUP];
+                bool valid[ROWS_PER_GROUP];
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                    const int row = row_base + r;
+                    valid[r] = (row < n_out);
+                    const int safe_row = valid[r] ? row : 0;
+                    w_ptr[r] = reinterpret_cast<const int4*>(qs + std::size_t(safe_row) * n_in);
+                    d_ptr[r] = dpl + std::size_t(safe_row) * nb;
+                }
+
+#pragma unroll 1
+                for (int b = lane; b < nb; b += TPR) {
+                    int4 w0[ROWS_PER_GROUP], w1[ROWS_PER_GROUP];
+                    float dw[ROWS_PER_GROUP];
+#pragma unroll
+                    for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                        if (r == 0 || valid[r]) {
+                            w0[r] = __ldg(w_ptr[r] + b * 2);
+                            w1[r] = __ldg(w_ptr[r] + b * 2 + 1);
+                            dw[r] = __half2float(__ldg(d_ptr[r] + b));
+                        }
+                    }
+
+                    if constexpr (USE_SMEM) {
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const std::size_t xidx = std::size_t(j) * nb + b;
+                            const int4 xv0 = sx0[xidx];
+                            const int4 xv1 = sx1[xidx];
+                            const float xd = sd[xidx];
+#pragma unroll
+                            for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                                if (r == 0 || valid[r]) {
+                                    int sumi = STRATA_DP4A(w0[r].x, xv0.x, 0);
+                                    sumi = STRATA_DP4A(w0[r].y, xv0.y, sumi);
+                                    sumi = STRATA_DP4A(w0[r].z, xv0.z, sumi);
+                                    sumi = STRATA_DP4A(w0[r].w, xv0.w, sumi);
+                                    sumi = STRATA_DP4A(w1[r].x, xv1.x, sumi);
+                                    sumi = STRATA_DP4A(w1[r].y, xv1.y, sumi);
+                                    sumi = STRATA_DP4A(w1[r].z, xv1.z, sumi);
+                                    sumi = STRATA_DP4A(w1[r].w, xv1.w, sumi);
+                                    acc[r][j] += dw[r] * xd * float(sumi);
+                                }
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const Q81Block* xb = x + std::size_t(j) * nb + b;
+                            const int* xq = reinterpret_cast<const int*>(xb->qs);
+                            const int x0 = __ldg(xq + 0);
+                            const int x1 = __ldg(xq + 1);
+                            const int x2 = __ldg(xq + 2);
+                            const int x3 = __ldg(xq + 3);
+                            const int x4 = __ldg(xq + 4);
+                            const int x5 = __ldg(xq + 5);
+                            const int x6 = __ldg(xq + 6);
+                            const int x7 = __ldg(xq + 7);
+                            const float xd = __low2float(__ldg(&xb->ds));
+#pragma unroll
+                            for (int r = 0; r < ROWS_PER_GROUP; ++r) {
+                                if (r == 0 || valid[r]) {
+                                    int sumi = STRATA_DP4A(w0[r].x, x0, 0);
+                                    sumi = STRATA_DP4A(w0[r].y, x1, sumi);
+                                    sumi = STRATA_DP4A(w0[r].z, x2, sumi);
+                                    sumi = STRATA_DP4A(w0[r].w, x3, sumi);
+                                    sumi = STRATA_DP4A(w1[r].x, x4, sumi);
+                                    sumi = STRATA_DP4A(w1[r].y, x5, sumi);
+                                    sumi = STRATA_DP4A(w1[r].z, x6, sumi);
+                                    sumi = STRATA_DP4A(w1[r].w, x7, sumi);
+                                    acc[r][j] += dw[r] * xd * float(sumi);
+                                }
                             }
                         }
                     }
@@ -327,15 +400,16 @@ inline int sm_count() {
     return n;
 }
 
-template<typename KernelFn>
-inline bool ensure_smem_96k(KernelFn k) {
+template<int NCOLS, int TPR, int THREADS, int ROWS_PER_GROUP, bool USE_SMEM>
+inline bool ensure_smem_96k() {
     static uint64_t configured_mask = 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     const bool trackable = (dev >= 0 && dev < 64);
     if (trackable && (configured_mask & (1ULL << dev))) return true;
-    const cudaError_t err =
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MAX_SMEM));
+    const cudaError_t err = cudaFuncSetAttribute(
+        kernel<NCOLS, TPR, THREADS, ROWS_PER_GROUP, USE_SMEM>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, int(MAX_SMEM));
     if (err != cudaSuccess) {
         cudaGetLastError();
         return false;
@@ -352,15 +426,16 @@ inline bool launch_one(const int8_t* qs, const half* d, const Q81Block* x, float
     const std::size_t smem = USE_SMEM ? smem_bytes(NCOLS, n_in) : 0;
     if constexpr (USE_SMEM) {
         if (smem > MAX_SMEM) return false;
-        if (!ensure_smem_96k(kernel<NCOLS, TPR, THREADS, ROWS_PER_GROUP, USE_SMEM>)) {
-            if (smem > 48 * 1024) return false;
+        if (smem > 48 * 1024) {
+            if (!ensure_smem_96k<NCOLS, TPR, THREADS, ROWS_PER_GROUP, USE_SMEM>()) return false;
         }
     }
     int grid = total_blocks;
     const int ov = blocks_per_sm_override();
     if constexpr (USE_SMEM) {
-        const int max_by_smem = smem > 0 ? int(MAX_SMEM / smem) : 4;
-        const int default_bps = (std::max)(1, (std::min)(4, max_by_smem));
+        constexpr int TARGET_BPS = 1024 / THREADS;
+        const int max_by_smem = smem > 0 ? int(MAX_SMEM / smem) : TARGET_BPS;
+        const int default_bps = (std::max)(1, (std::min)(TARGET_BPS, max_by_smem));
         const int bps = ov > 0 ? ov : default_bps;
         grid = (std::min)(total_blocks, sm_count() * bps);
     } else if (ov > 0) {

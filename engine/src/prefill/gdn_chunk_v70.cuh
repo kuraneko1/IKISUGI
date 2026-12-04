@@ -8,7 +8,7 @@
 //   3. Log-space gate (<= 0) prefix-summed directly + chunk-level power-of-2 dynamic scaling of
 //      T = (I + A)^-1 in FP32 prior to FP16 staging (prevents FP16 overflow/underflow).
 //   4. Architecture guard: device bodies strictly guarded by #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-//      (zero impact on non-Volta builds); reusable super-block scratch capped at <= 48 MiB per device.
+//      (zero impact on non-Volta builds); reusable super-block scratch capped at <= 64 MiB per device.
 
 #if !defined(__HIPCC__)
 
@@ -25,7 +25,7 @@ namespace strata::prefill::gdn_chunk_v70 {
 constexpr int kChunkSize = 64;
 constexpr int kHeadDim   = 128;
 constexpr int kMaxSbTokens = 2048;                        // upper bound on super-block tokens (32 chunks)
-constexpr size_t kMaxScratchBytes = 48ull * 1024ull * 1024ull; // 48 MiB VRAM budget per device
+constexpr size_t kMaxScratchBytes = 64ull * 1024ull * 1024ull; // 64 MiB VRAM budget per device
 
 // Stage 1 dynamic shared memory layout (all offsets 16-byte aligned):
 //   sh_k[64 * 136] (__half)  = 17,408 B
@@ -434,7 +434,7 @@ k_gdn_chunk64_wy_prep(const float* __restrict__ conv_out,
 // Stage 2: Inter-chunk state recurrence & output via Volta PTX HMMA.884.
 // State layout (Strata contract): [S=128][HV][S=128], i.e. k_row * h_v * 128 + head * 128 + v_col.
 // Grid: dim3(h_v, 2), Block: 256 (8 warps)
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, 1)
 k_gdn_chunk64_state_recur(float* __restrict__ state,
                           const float* __restrict__ conv_out,
                           const __half* __restrict__ buf_W,
@@ -696,7 +696,7 @@ struct ScratchView {
 
 inline size_t align16(size_t n) { return (n + 15u) & ~size_t(15u); }
 
-// Per-device reusable super-block scratch, strictly bounded by kMaxScratchBytes (<= 48 MiB).
+// Per-device reusable super-block scratch, strictly bounded by kMaxScratchBytes (<= 64 MiB).
 inline bool get_scratch(int h_v, ScratchView& out) {
     static unsigned char* bufs[64] = {};
     static size_t         caps[64] = {};

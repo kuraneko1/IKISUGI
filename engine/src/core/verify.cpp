@@ -4152,6 +4152,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
+    static const bool commit_async_mgpu = [] {
+        const char* v = std::getenv("STRATA_COMMIT_ASYNC_MGPU");
+        return v != nullptr && v[0] == '1';
+    }();
+    bool defer_sync = false;
     if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !g_qfuse()) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
@@ -4183,7 +4188,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        // STRATA_COMMIT_ASYNC_MGPU=1: launch next_ before syncing cs_ so multi-GPU stages execute commit_exec_ concurrently.
+        if (commit_async_mgpu && next_ != nullptr) {
+            (void) cudaStreamQuery(cs_);
+            defer_sync = true;
+        } else if (!g_commit_async || next_ != nullptr) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -4198,6 +4207,14 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (defer_sync) {
+        const bool next_ok = next_->commit(n_keep, err);
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        ms_commit += ms_since(t0);
+        if (!next_ok) return false;
+        if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        return true;
+    }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }

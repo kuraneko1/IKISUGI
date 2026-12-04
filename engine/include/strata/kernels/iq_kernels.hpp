@@ -166,6 +166,14 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream);
+/// Volta (sm_70) Q8_0 FP16-activation HMMA.884 grouped MoE prefill (STRATA_PF_Q8H_VOLTA=1, opt-in).
+bool native_expert_q8h_volta_available() noexcept;
+bool native_expert_q8h_volta_supported(const NativeExpertLayout& L) noexcept;
+size_t native_expert_q8h_volta_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) noexcept;
+void native_expert_q8h_volta(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                             const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                             int64_t cap_groups, int64_t cap_entries, const uint16_t* x_f16,
+                             void* scratch, float* out, void* stream);
 /// true: `native_expert_grouped`'s launches before the group stride (STRATA_GROUPED_V1=1 at startup) - a block row
 /// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries.  Bitwise the same results
 /// (native_grouped_parity checks it); kept for A/B timing.  Set before graph capture; captured graphs keep theirs.
