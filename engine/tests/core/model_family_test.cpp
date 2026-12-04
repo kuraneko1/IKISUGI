@@ -287,6 +287,35 @@ int main(int argc, char** argv) {
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
     }
+    {
+        // Haru-122B-A10B-Preview / Qwen3.5-122B-A10B (qwen35moe without nextn_predict_layers, [N, 1] shared gate, exp_probs_b.bias)
+        const Dims kHaru122 = {48, 3072, 32, 2, 256, 256, 8, 1024, 1024, 4, 128, 16, 64, 8192, 4, 0, 0, 0, 0, 0};
+        std::vector<Kv> kv = metadata("qwen35moe", kHaru122, 248320);
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == "qwen35moe.nextn_predict_layers") { kv.erase(it); break; }
+        const fs::path hp = d.path / "haru122.gguf";
+        fixture::write(hp, kv, {});
+        strata::core::ModelGeometry hg;
+        int64_t hk = 0;
+        std::string herr;
+        check(strata::check_architecture(strata::GgufFile(hp.string())).empty() &&
+                  geometry_of(hp, hg, hk, herr) && hg.n_layers == 48 && hg.n_mtp_layers == 0 && hg.n_embd == 3072 &&
+                  hg.n_head == 32 && hg.ssm_v_heads == 64 && hg.ssm_conv_channels == 12288 && hg.n_ff == 1024 && hk == 8,
+              "Haru-122B / Qwen3.5-122B-A10B metadata (no nextn_predict_layers, 48L, hidden 3072) reads cleanly");
+        const Dims kTinyHaru = {4, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 0, 0, 0, 0};
+        std::string le = layout_error(d.path, "qwen35moe", kTinyHaru, 16, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name.find(".ffn_gate_inp_shexp.weight") != std::string::npos) t.shape = {64, 1};
+            for (int l = 0; l < 4; ++l)
+                ts.push_back({"blk." + std::to_string(l) + ".exp_probs_b.bias", {4}, F32, (uint8_t) (50 + l)});
+        });
+        check(le.empty(), "Haru-122B layout ([N, 1] ffn_gate_inp_shexp + exp_probs_b.bias) passes (" + le + ")");
+        std::string bad_bias = layout_error(d.path, "qwen35moe", kTinyHaru, 16, [](std::vector<Tensor>& ts) {
+            ts.push_back({"blk.0.exp_probs_b.bias", {5}, F32, 77});
+        });
+        check(bad_bias.find("blk.0.exp_probs_b.bias") != std::string::npos,
+              "Haru-122B layout refuses wrong-shaped exp_probs_b.bias");
+    }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1421,9 +1421,34 @@ __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __re
         out[i] = __float2half_rn(f);
     }
 }
+__global__ void f32_to_f16_clamped_kernel(const float* __restrict__ in, __half* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float f = in[i];
+        if (f > 65504.0f && !isinf(f)) f = 65504.0f;
+        else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
+        out[i] = __float2half_rn(f);
+    }
+}
 void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
+}
+void dequant_or_cast_f16(int ggml_type, const void* W_blocks, int64_t r0, int64_t rows, int64_t K, uint16_t* dst, void* stream) {
+    if (rows <= 0 || K <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (ggml_type == 30) {
+        bf16_to_f16(static_cast<const uint16_t*>(W_blocks) + (size_t) r0 * K, dst, rows * K, st);
+    } else if (ggml_type == 1) {
+        (void) cudaMemcpyAsync(dst, static_cast<const uint16_t*>(W_blocks) + (size_t) r0 * K,
+                               (size_t) rows * K * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st);
+    } else if (ggml_type == 0) {
+        const float* src = static_cast<const float*>(W_blocks) + (size_t) r0 * K;
+        const int64_t n = rows * K;
+        f32_to_f16_clamped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(src, reinterpret_cast<__half*>(dst), n);
+    } else {
+        strata::kernels::dequant_f16(ggml_type, W_blocks, r0, rows, K, dst, stream);
+    }
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
@@ -2568,6 +2593,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #endif
+    if (ggml_type == 1) {
+        f16(X, static_cast<const uint16_t*>(W_blocks), Y, T, N, K, ldy, beta);
+        return;
+    }
 #ifndef STRATA_USE_HIP
     if (uint16_t* cw = w16_lookup_or_insert(W_blocks, ggml_type, N, K)) {
         f16(X, cw, Y, T, N, K, ldy, beta);
@@ -2581,7 +2610,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
-            strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, cur_scratch, stream_);
+            dequant_or_cast_f16(ggml_type, W_blocks, r0, n, K, cur_scratch, stream_);
             f16(X, cur_scratch, Y + r0, T, n, K, ldy, beta);
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
@@ -2589,14 +2618,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         return;
     }
     if (side_scratch_ && !temp_scratch_) {
-        // STRATA_DEQUANT_SIDE: the dequant on the side stream, into the scratch the compute stream read last but one.
-        // free[cur] -> dequant -> ready[cur] -> GEMM -> free[cur] orders the dequant after the GEMM that last read
-        // this scratch and the GEMM after the dequant that filled it, so every read and write of a scratch is where
-        // the serial form had it - the same kernels, the same bits - and the dequant runs while the kernels queued
-        // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
         (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
-        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
+        dequant_or_cast_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
         (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
         f16(X, s, Y, T, N, K, ldy, beta);
@@ -2604,13 +2628,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         side_cur_ ^= 1;
         return;
     }
-    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cur_scratch, stream_);
+    dequant_or_cast_f16(ggml_type, W_blocks, 0, N, K, cur_scratch, stream_);
     f16(X, cur_scratch, Y, T, N, K, ldy, beta);
 }
 
 void Gemm::dequant_to_f16(int ggml_type, const void* W_blocks, uint16_t* dst, int64_t N, int64_t K) {
     if (N <= 0 || K <= 0 || W_blocks == nullptr || dst == nullptr) return;
-    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, dst, stream_);
+    dequant_or_cast_f16(ggml_type, W_blocks, 0, N, K, dst, stream_);
 }
 
 void Gemm::native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N,

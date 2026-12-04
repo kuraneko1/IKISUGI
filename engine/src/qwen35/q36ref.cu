@@ -499,7 +499,9 @@ bool load(const std::string& path, Model& m, std::string& err) {
             // the MTP block (blk.40) is not run by this path: not loaded
             if (ti.name.rfind("blk." + std::to_string(m.g.n_layers) + ".", 0) == 0) continue;
             const bool conv = ti.name.size() > 17 && ti.name.compare(ti.name.size() - 17, 17, "ssm_conv1d.weight") == 0;
-            if (ti.shape.size() == 1 || conv) {
+            const bool shexp_g = ti.shape.size() == 2 && ti.shape[1] == 1 &&
+                                 ti.name.size() > 26 && ti.name.compare(ti.name.size() - 26, 26, ".ffn_gate_inp_shexp.weight") == 0;
+            if (ti.shape.size() == 1 || conv || shexp_g) {
                 // the small vectors (and the conv taps): f32 on the device
                 std::vector<float> h(ti.elements());
                 if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
@@ -652,9 +654,29 @@ void forward(const Model& m, State& s, int tok, float* layers) {
         CK(cudaGetLastError());
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "post_attention_norm.weight")), s.h, N, m.eps);
-        // router: softmax over every expert, top-k, renormalised (host side: exact and simple)
+        // router: softmax over every expert, top-k, renormalised (or biased selection + delayed softmax over selected logits)
         gemv(m.W(L(l, "ffn_gate_inp.weight")), s.h, s.router);
-        if (g_strata && strata::kernels::native_router_topk_supported((int) g.n_expert, K)) {
+        const auto bias_it = m.f32.find(L(l, "exp_probs_b.bias"));
+        if (bias_it != m.f32.end()) {
+            std::vector<float> r((size_t) g.n_expert), b((size_t) g.n_expert);
+            CK(cudaMemcpy(r.data(), s.router, r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(b.data(), bias_it->second, b.size() * 4, cudaMemcpyDeviceToHost));
+            std::vector<int> idx((size_t) g.n_expert);
+            for (int i = 0; i < (int) idx.size(); ++i) idx[i] = i;
+            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int c) {
+                const float sa = r[a] + b[a], sc = r[c] + b[c];
+                return sa > sc || (sa == sc && a < c);
+            });
+            float mx = -INFINITY;
+            for (int i = 0; i < K; ++i) mx = std::max(mx, r[idx[i]]);
+            std::vector<float> w(K);
+            double ws = 0;
+            for (int i = 0; i < K; ++i) ws += (w[i] = std::exp(r[idx[i]] - mx));
+            for (float& v : w) v = (float) (v / ws);
+            g_ids_host.assign(idx.begin(), idx.begin() + K);
+            CK(cudaMemcpy(s.ids, idx.data(), K * sizeof(int), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(s.wts, w.data(), K * 4, cudaMemcpyHostToDevice));
+        } else if (g_strata && strata::kernels::native_router_topk_supported((int) g.n_expert, K)) {
             // Strata's router (llama.cpp's topk-moe contract) for 256 / 8; the ids come back for the per-expert launches
             strata::kernels::native_router_topk(s.router, s.ids, s.wts, (int) g.n_expert, K, 1, g_st);
             g_ids_host.resize((size_t) K);

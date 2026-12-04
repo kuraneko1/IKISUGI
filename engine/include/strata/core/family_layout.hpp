@@ -250,6 +250,12 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         }
         bool same = t->shape.size() == shape.size();
         for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        // llama.cpp's qwen35moe converter exports ffn_gate_inp_shexp.weight as [N, 1] (Unsloth's GGUFs use [N])
+        if (!same && g.family == strata::ModelFamily::Qwen35Moe && shape.size() == 1 &&
+            name.size() > 26 && name.compare(name.size() - 26, 26, ".ffn_gate_inp_shexp.weight") == 0 &&
+            t->shape.size() == 2 && t->shape[0] == (uint64_t) shape[0] && t->shape[1] == 1) {
+            same = true;
+        }
         if (!same) {
             std::string got, want;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
@@ -266,9 +272,22 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    static const char* const kOptExpertVecs[] = {
+        "exp_probs_b.bias",
+        "ffn_gate_exps.scale", "ffn_gate_exps.input_scale",
+        "ffn_up_exps.scale", "ffn_up_exps.input_scale",
+        "ffn_down_exps.scale", "ffn_down_exps.input_scale",
+    };
+    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l) {
         for (const TensorWant& w : layer_tensors(g, l))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+        if (g.family == strata::ModelFamily::Qwen35Moe) {
+            for (const char* suf : kOptExpertVecs) {
+                const std::string opt_name = "blk." + std::to_string(l) + "." + suf;
+                if (m.find(opt_name) && !check(opt_name, {g.n_expert})) return false;
+            }
+        }
+    }
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())

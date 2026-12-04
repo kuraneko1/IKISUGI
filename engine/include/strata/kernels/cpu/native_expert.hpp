@@ -23,10 +23,10 @@ constexpr size_t native_act_bytes_for(int64_t n) {
 }
 /// Bytes of the largest quantized activation any native layer uses (supports up to 2304 floats for BF16/Inkling2).
 inline constexpr size_t kNativeActBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 9216 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 9216;
-/// Bytes of the largest quantized down activation (supports up to 1152 floats for BF16/Inkling2).
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) > 16384 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_embd) : 16384;
+/// Bytes of the largest quantized down activation (supports up to 2048 floats for BF16/Qwen3.5-122B/Inkling2).
 inline constexpr size_t kNativeHBytes =
-    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 4608 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 4608;
+    native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) > 8192 ? native_act_bytes_for(strata::core::kCompiledGeometry.n_ff) : 8192;
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };

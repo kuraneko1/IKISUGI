@@ -396,4 +396,165 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
     }
 }
 
+/// Biased top-k routing (LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT, e.g. Haru-122B / Qwen3.5-MoE with exp_probs_b.bias):
+/// selects top-K by (logits + bias) with lower-index tie-breaking, then computes softmax over the K unbiased selected logits.
+template <bool HY>
+__global__ void __launch_bounds__(256) k_route_group_biased(const float* __restrict__ logits,
+                                                            const float* __restrict__ bias,
+                                                            int32_t* __restrict__ ids,
+                                                            float* __restrict__ weights, int n_tok, int ld,
+                                                            const int32_t* slot_of, const uint8_t* blobs,
+                                                            unsigned long long blob, unsigned long long* grp_ptr,
+                                                            int32_t* grp_start, int32_t* n_groups,
+                                                            int32_t* ent_dst, int32_t* ent_tok) {
+    constexpr int NE = 256, K = 8, V = NE / 32;
+    __shared__ int sids[64], sid[64];
+    const int tk = threadIdx.y;
+    const int lane = threadIdx.x;
+    if (tk < n_tok) {
+        const float* lg = logits + (size_t) tk * ld;
+        float raw[V], sel[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            const int idx = lane + i * 32;
+            float rv = lg[idx];
+            if (__isnanf(rv)) rv = -FLT_MAX;
+            float sv = rv + bias[idx];
+            if (__isnanf(sv)) sv = -FLT_MAX;
+            raw[i] = rv;
+            sel[i] = sv;
+        }
+        float picked_raw = -INFINITY;
+        for (int rank = 0; rank < K; ++rank) {
+            float best_sel = sel[0], best_raw = raw[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < V; ++i) {
+                if (sel[i] > best_sel) {
+                    best_sel = sel[i];
+                    best_raw = raw[i];
+                    expert = lane + i * 32;
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1) {
+                const float osel = __shfl_xor_sync(0xffffffffu, best_sel, mask, 32);
+                const float oraw = __shfl_xor_sync(0xffffffffu, best_raw, mask, 32);
+                const int oid = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+                if (osel > best_sel || (osel == best_sel && oid < expert)) {
+                    best_sel = osel;
+                    best_raw = oraw;
+                    expert = oid;
+                }
+            }
+            if ((expert & 31) == lane) {
+                sel[expert / 32] = -INFINITY;
+                ids[(size_t) tk * K + rank] = expert;
+                sids[tk * K + rank] = expert;
+            }
+            if (rank == lane) picked_raw = best_raw;
+        }
+        const float mx = wmax(lane < K ? picked_raw : -INFINITY);
+        const float ew = lane < K ? fexp_fm(picked_raw - mx) : 0.0f;
+        const float inv_sum = frcp_fm(wsum(ew));
+        if (lane < K) weights[(size_t) tk * K + lane] = ew * inv_sum;
+    }
+    __syncthreads();
+    const int n_ent = n_tok * K;
+    const int e = tk * 32 + lane;
+    const int id = e < n_ent ? sids[e] : 0;
+    const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
+    int rank = 0;
+    if (valid) {
+        for (int e2 = 0; e2 < n_ent; ++e2) {
+            const int id2 = sids[e2];
+            if (HY && slot_of[id2] < 0) continue;
+            if (id2 < id || (id2 == id && e2 < e)) ++rank;
+        }
+        ent_dst[rank] = e;
+        ent_tok[rank] = e / K;
+        sid[rank] = id;
+    }
+    __syncthreads();
+    int nv = 0;
+    for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[sids[e2]] >= 0) ? 1 : 0;
+    if (valid && (rank == 0 || sid[rank - 1] != sid[rank])) {
+        int g = 0;
+        for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
+        g += rank > 0 ? 1 : 0;
+        grp_ptr[g] = (unsigned long long) (blobs + (size_t) (HY ? slot_of[id] : id) * blob);
+        grp_start[g] = rank;
+    }
+    if (e == 0) {
+        int G = nv > 0 ? 1 : 0;
+        for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
+        grp_start[G] = nv;
+        *n_groups = G;
+    }
+}
+
+/// Standalone biased top-k router for arbitrary batch n_tok, n_expert <= 512, k <= 16, row stride ld.
+/// One warp per token row (block dim3(32, 8)).
+__global__ void __launch_bounds__(256) k_route_topk_biased(const float* __restrict__ logits,
+                                                           const float* __restrict__ bias,
+                                                           int32_t* __restrict__ ids,
+                                                           float* __restrict__ weights,
+                                                           int n_expert, int k_used, int n_tok, int ld) {
+    constexpr int MAX_V = 16;   // up to 512 experts / 32 lanes
+    const int row = blockIdx.x * 8 + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (row >= n_tok) return;
+    const float* lg = logits + (size_t) row * ld;
+    float raw[MAX_V], sel[MAX_V];
+#pragma unroll
+    for (int i = 0; i < MAX_V; ++i) {
+        const int idx = lane + i * 32;
+        if (idx < n_expert) {
+            float rv = lg[idx];
+            if (__isnanf(rv)) rv = -FLT_MAX;
+            float sv = rv + bias[idx];
+            if (__isnanf(sv)) sv = -FLT_MAX;
+            raw[i] = rv;
+            sel[i] = sv;
+        } else {
+            raw[i] = -INFINITY;
+            sel[i] = -INFINITY;
+        }
+    }
+    float picked_raw = -INFINITY;
+    for (int rank = 0; rank < k_used; ++rank) {
+        float best_sel = sel[0], best_raw = raw[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < MAX_V; ++i) {
+            const int idx = lane + i * 32;
+            if (idx < n_expert && sel[i] > best_sel) {
+                best_sel = sel[i];
+                best_raw = raw[i];
+                expert = idx;
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float osel = __shfl_xor_sync(0xffffffffu, best_sel, mask, 32);
+            const float oraw = __shfl_xor_sync(0xffffffffu, best_raw, mask, 32);
+            const int oid = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (osel > best_sel || (osel == best_sel && oid < expert)) {
+                best_sel = osel;
+                best_raw = oraw;
+                expert = oid;
+            }
+        }
+        if ((expert & 31) == lane) {
+            sel[expert / 32] = -INFINITY;
+            ids[(size_t) row * k_used + rank] = expert;
+        }
+        if (rank == lane) picked_raw = best_raw;
+    }
+    const float mx = wmax(lane < k_used ? picked_raw : -INFINITY);
+    const float ew = lane < k_used ? fexp_fm(picked_raw - mx) : 0.0f;
+    const float inv_sum = frcp_fm(wsum(ew));
+    if (lane < k_used) weights[(size_t) row * k_used + lane] = ew * inv_sum;
+}
+
 }  // namespace q36k
