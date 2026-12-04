@@ -5426,7 +5426,7 @@ bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_de
             int ok = 0;
             if (cudaDeviceCanAccessPeer(&ok, x_device, s->device) == cudaSuccess && ok) {
                 cudaError_t pe = cudaDeviceEnablePeerAccess(s->device, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                if (pe != cudaSuccess) (void) cudaGetLastError();
             }
         }
         CK(cudaSetDevice(s->device));
@@ -5434,7 +5434,7 @@ bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_de
             int ok = 0;
             if (cudaDeviceCanAccessPeer(&ok, s->device, x_device) == cudaSuccess && ok) {
                 cudaError_t pe = cudaDeviceEnablePeerAccess(x_device, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                if (pe != cudaSuccess) (void) cudaGetLastError();
             }
         }
     }
@@ -5486,7 +5486,7 @@ bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_de
             int ok = 0;
             if (cudaDeviceCanAccessPeer(&ok, s->device, out_device) == cudaSuccess && ok) {
                 cudaError_t pe = cudaDeviceEnablePeerAccess(out_device, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                if (pe != cudaSuccess) (void) cudaGetLastError();
             }
         }
         CK(cudaMemcpyPeerAsync(out_dev, out_device, src_out, s->device, nbytes, E.st));
@@ -5650,12 +5650,12 @@ bool haru_phase1_self_test(std::string& err) {
             int ok = 0;
             if (cudaDeviceCanAccessPeer(&ok, dev0, dev1) == cudaSuccess && ok) {
                 cudaError_t pe = cudaDeviceEnablePeerAccess(dev1, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                if (pe != cudaSuccess) (void) cudaGetLastError();
             }
             CK(cudaSetDevice(dev1));
             if (cudaDeviceCanAccessPeer(&ok, dev1, dev0) == cudaSuccess && ok) {
                 cudaError_t pe = cudaDeviceEnablePeerAccess(dev0, 0);
-                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+                if (pe != cudaSuccess) (void) cudaGetLastError();
             }
         }
         CK(cudaSetDevice(dev1));
