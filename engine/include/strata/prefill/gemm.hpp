@@ -134,9 +134,10 @@ private:
     void* side_ready_[2] = {};
     void* side_free_[2] = {};
     int side_cur_ = 0;
-    // STRATA_PF_W16_CACHE_MIB=N (CUDA, opt-in): native() keeps the FP16 dequantization of up to N MiB of weights, so a
-    // repeat product skips the dequant kernel; the FP16 values and the product are the uncached form's, bit for bit.
-    // A weight is keyed by its device pointer and shape (the engine's dense weights never move).
+    // STRATA_PF_W16_CACHE_MIB=N (CUDA): native(), native_f16out(), and Volta bf16() keep FP16 weights up to budget,
+    // skipping repeat dequant / BF16->FP16 conversion; type == 30 (GGML_TYPE_BF16) converts BF16->FP16.
+    // A weight is keyed by its device pointer, type, and shape (the engine's dense weights never move).
+    // STRATA_PF_W16_RESERVE_MIB overrides the VRAM headroom kept free after caching (default: 1024 MiB on sm_70).
     struct W16Entry { const void* p; int type; int64_t n, k; uint16_t* d; };
     std::vector<W16Entry> w16_;
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
@@ -144,6 +145,7 @@ private:
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight
     bool w16_logged_ = false;
     static constexpr int64_t kW16AutoReserve = 3ll << 30;
+    uint16_t* w16_lookup_or_insert(const void* W_blocks, int ggml_type, int64_t N, int64_t K);
 public:
     /// The engine's own default for the FP16 weight cache when STRATA_PF_W16_CACHE_MIB is not set: true -> sized by the card (weights are cached while
     /// kW16AutoReserve stays free).  generate.cpp sets it on Linux CUDA when the engine runs batch slots (round0212 item 7).  =0 in the environment wins.
@@ -154,12 +156,15 @@ private:
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     bool f16_io_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
-    /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
-    /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
-    /// fail move, and they are remembered here ((K << 32) | N, up to kF16AlgoSlots).  CUDA only.
-    static constexpr int kF16AlgoSlots = 32;
-    int64_t f16_algo_shape_[kF16AlgoSlots] = {};
+    /// another CUDA device in the process has initialized its context (issue #1650).  Remember the first working
+    /// Tensor Core algorithm (ALGO0_TENSOR_OP..ALGO15_TENSOR_OP, falling back to ALGO2 only if all fail) per
+    /// ((K << 32) | N, out_f16) shape.  CUDA only.
+    static constexpr int kF16AlgoSlots = 64;
+    struct F16AlgoEntry { int64_t shape; bool out_f16; int algo; };
+    F16AlgoEntry f16_algo_cache_[kF16AlgoSlots] = {};
     int f16_algo_n_ = 0;
+    void run_f16_cublas_ex(const uint16_t* X, const uint16_t* W, void* Y, int64_t T, int64_t N, int64_t K,
+                           int64_t ldy, float beta, bool out_f16, const char* tag);
     // RDNA2 (gfx103x, HIP): the product as an SGEMM on FP32 copies (tc_w_, tc_x_); false: the native call runs (gemm.cu)
     bool rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                      float beta, bool bf16);
@@ -182,7 +187,7 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
-    /// CUDA sm_80+: shape-keyed cublasLtMatmul heuristic autotuner for prefill FP16 (is_f32=false, out_f16=false/true)
+    /// CUDA sm_70+: shape-keyed cublasLtMatmul heuristic autotuner for prefill FP16 (is_f32=false, out_f16=false/true)
     /// and strict IEEE FP32 (is_f32=true, out_f16=false) GEMMs, always using STRICT CUBLAS_COMPUTE_32F.
     /// Returns false to fall back to cublasGemmEx / cublasSgemm.
     bool try_cublaslt_tune(const void* X, const void* W, void* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,

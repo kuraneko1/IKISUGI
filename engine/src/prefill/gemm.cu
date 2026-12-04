@@ -1651,7 +1651,7 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
     return false;
 #else
     return bf16_path() == 1;
@@ -1720,6 +1720,29 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     constexpr bool kPascalPath = false;
 #endif
     if (const int path = K > 0 ? bf16_path() : 0; (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
+        if (path == 1 && ldx == 0) {
+            if (uint16_t* cw = w16_lookup_or_insert(W, 30, N, K)) {
+                if (x_f16) {
+                    f16(X, cw, Y, T, N, K, ldy, beta);
+                    return;
+                }
+                int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+                bool x_fit = false;
+                for (;;) {
+                    if (grow(tc_x_, tc_x_elems_, x_rows * K)) { x_fit = true; break; }
+                    if (x_rows <= 64) break;
+                    x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
+                }
+                if (x_fit) {
+                    for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
+                        const int64_t n = std::min<int64_t>(x_rows, T - t0);
+                        bf16_to_f16(X + t0 * K, tc_x_, n * K, (cudaStream_t) stream_);
+                        f16(tc_x_, cw, Y + t0 * ldy, n, N, K, ldy, beta);
+                    }
+                    return;
+                }
+            }
+        }
         // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
         // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
         // to the raw BF16 cuBLAS call, which a Pascal card answers with CUBLAS_STATUS_INTERNAL_ERROR (14).  Now the
@@ -1804,9 +1827,9 @@ bool Gemm::try_cublaslt_tune(const void* X, const void* W, void* Y, int64_t T, i
                              float beta, bool is_f32, bool out_f16) {
 #if !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (!lt_ || !lt_cache_ || cublaslt_tune_disabled()) return false;
-    // Prefill path on Ampere / Ada / Hopper / Blackwell (sm_80+); Volta sm_70 / Turing sm_75 / Pascal sm_60 keep cublasGemmEx / cublasSgemm.
+    // Prefill path on Volta / Turing / Ampere / Ada / Hopper / Blackwell (sm_70+); Pascal sm_60 keeps cublasGemmEx / cublasSgemm.
     if (T < 256 || N <= 0 || K <= 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy < N || ldy > INT_MAX) return false;
-    if (current_cc() < 80) return false;
+    if (current_cc() < 70) return false;
     // Require 16-byte pointer alignment so any cached 128-bit vectorized kernel works across all layers / scratch buffers.
     if ((((uintptr_t) W | (uintptr_t) X | (uintptr_t) Y) & 15u) != 0u) return false;
 
@@ -1957,7 +1980,7 @@ bool Gemm::try_cublaslt_tune(const void* X, const void* W, void* Y, int64_t T, i
                 const char* v = std::getenv("STRATA_CUBLASLT_NO_EXHAUSTIVE");
                 return v && v[0] == '1';
             }();
-            if (!skip_bench && !is_f32 && !out_f16 && T >= 1024 && N >= 512 && K >= 512 && !no_exh_lt && n_cands < kMaxCands) {
+            if (current_cc() >= 80 && !skip_bench && !is_f32 && !out_f16 && T >= 1024 && N >= 512 && K >= 512 && !no_exh_lt && n_cands < kMaxCands) {
                 int algo_ids[64];
                 int n_ids = 0;
                 if (cublasLtMatmulAlgoGetIds(lt_handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
@@ -2146,6 +2169,71 @@ have_cached_lt:
 #endif
 }
 
+void Gemm::run_f16_cublas_ex(const uint16_t* X, const uint16_t* W, void* Y, int64_t T, int64_t N, int64_t K,
+                             int64_t ldy, float beta, bool out_f16, const char* tag) {
+#if !defined(__HIPCC__)
+    const float alpha = 1.0f;
+    const cudaDataType_t out_type = out_f16 ? CUDA_R_16F : CUDA_R_32F;
+    const auto run_gemm = [&](cublasGemmAlgo_t algo) {
+        return cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha,
+                            W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, out_type, (int) ldy,
+                            CUBLAS_COMPUTE_32F, algo);
+    };
+    static constexpr cublasGemmAlgo_t kTcAlgos[] = {
+        CUBLAS_GEMM_ALGO0_TENSOR_OP,  CUBLAS_GEMM_ALGO1_TENSOR_OP,
+        CUBLAS_GEMM_ALGO2_TENSOR_OP,  CUBLAS_GEMM_ALGO3_TENSOR_OP,
+        CUBLAS_GEMM_ALGO4_TENSOR_OP,  CUBLAS_GEMM_ALGO5_TENSOR_OP,
+        CUBLAS_GEMM_ALGO6_TENSOR_OP,  CUBLAS_GEMM_ALGO7_TENSOR_OP,
+        CUBLAS_GEMM_ALGO8_TENSOR_OP,  CUBLAS_GEMM_ALGO9_TENSOR_OP,
+        CUBLAS_GEMM_ALGO10_TENSOR_OP, CUBLAS_GEMM_ALGO11_TENSOR_OP,
+        CUBLAS_GEMM_ALGO12_TENSOR_OP, CUBLAS_GEMM_ALGO13_TENSOR_OP,
+        CUBLAS_GEMM_ALGO14_TENSOR_OP, CUBLAS_GEMM_ALGO15_TENSOR_OP,
+    };
+    const int64_t shape = ((int64_t) K << 32) | (uint32_t) N;
+    const int cc = current_cc();
+    const cublasGemmAlgo_t default_algo = (cc > 0 && cc < 70) ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    cublasGemmAlgo_t algo = default_algo;
+    int cached_idx = -1;
+    for (int i = 0; i < f16_algo_n_; ++i) {
+        if (f16_algo_cache_[i].shape == shape && f16_algo_cache_[i].out_f16 == out_f16) {
+            algo = (cublasGemmAlgo_t) f16_algo_cache_[i].algo;
+            cached_idx = i;
+            break;
+        }
+    }
+    cublasStatus_t st = run_gemm(algo);
+    if (st == CUBLAS_STATUS_INTERNAL_ERROR || (cached_idx >= 0 && st != CUBLAS_STATUS_SUCCESS)) {
+        (void) cudaGetLastError();
+        cublasGemmAlgo_t chosen = CUBLAS_GEMM_ALGO2;
+        if (cc == 0 || cc >= 70) {
+            for (cublasGemmAlgo_t cand : kTcAlgos) {
+                if (cand == algo) continue;
+                st = run_gemm(cand);
+                if (st == CUBLAS_STATUS_SUCCESS) {
+                    chosen = cand;
+                    break;
+                }
+                (void) cudaGetLastError();
+            }
+        }
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            chosen = CUBLAS_GEMM_ALGO2;
+            st = run_gemm(chosen);
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            if (cached_idx >= 0) {
+                f16_algo_cache_[cached_idx].algo = (int) chosen;
+            } else if (f16_algo_n_ < kF16AlgoSlots) {
+                f16_algo_cache_[f16_algo_n_++] = {shape, out_f16, (int) chosen};
+            }
+        }
+    }
+    ck(st, tag);
+#else
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) out_f16; (void) tag;
+#endif
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;
@@ -2208,25 +2296,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #if !defined(STRATA_HIP_GFX906)
     if (try_cublaslt_tune(X, W, Y, T, N, K, ldy, beta, /*is_f32=*/false)) return;
 #endif
-    const auto f16_gemm = [&](cublasGemmAlgo_t algo) {
-        return cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha,
-                            W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
-                            CUBLAS_COMPUTE_32F, algo);
-    };
-    // Issue #1650: with a second CUDA device initialized in the process, cuBLAS 12 answers the default algorithm of a
-    // few shapes - narrow ones, and the set moves with K - with CUBLAS_STATUS_INTERNAL_ERROR; a fixed algorithm keeps
-    // a kernel that state does not break.  Only the shapes that fail are moved (the failing call itself is harmless);
-    // the wide shapes, for which the fixed algorithms are markedly slower, stay on the default.
-    const int64_t shape = ((int64_t) K << 32) | (uint32_t) N;
-    cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
-    for (int i = 0; i < f16_algo_n_; ++i)
-        if (f16_algo_shape_[i] == shape) { algo = CUBLAS_GEMM_ALGO2; break; }
-    cublasStatus_t st = f16_gemm(algo);
-    if (st == CUBLAS_STATUS_INTERNAL_ERROR && algo == CUBLAS_GEMM_DEFAULT) {
-        if (f16_algo_n_ < kF16AlgoSlots) f16_algo_shape_[f16_algo_n_++] = shape;
-        st = f16_gemm(CUBLAS_GEMM_ALGO2);
-    }
-    ck(st, "cublasGemmEx f16");
+    (void) alpha;
+    run_f16_cublas_ex(X, W, Y, T, N, K, ldy, beta, /*out_f16=*/false, "cublasGemmEx f16");
 #else
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
@@ -2245,16 +2316,8 @@ void Gemm::f16_f16out(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t
 #if !defined(STRATA_HIP_GFX906)
     if (try_cublaslt_tune(X, W, Y, T, N, K, ldy, beta, /*is_f32=*/false, /*out_f16=*/true)) return;
 #endif
-    const auto f16o_gemm = [&](cublasGemmAlgo_t algo) {
-        return cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha,
-                            W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_16F, (int) ldy,
-                            CUBLAS_COMPUTE_32F, algo);
-    };
-    cublasStatus_t st = f16o_gemm(CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (st == CUBLAS_STATUS_INTERNAL_ERROR) {
-        st = f16o_gemm(CUBLAS_GEMM_ALGO2);
-    }
-    ck(st, "cublasGemmEx f16_f16out");
+    (void) alpha;
+    run_f16_cublas_ex(X, W, Y, T, N, K, ldy, beta, /*out_f16=*/true, "cublasGemmEx f16_f16out");
 #else
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_16F, (int) ldy,
@@ -2381,6 +2444,60 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+uint16_t* Gemm::w16_lookup_or_insert(const void* W_blocks, int ggml_type, int64_t N, int64_t K) {
+#ifndef STRATA_USE_HIP
+    if (W_blocks == nullptr || N <= 0 || K <= 0) return nullptr;
+    if (w16_budget_ < 0) {
+        const char* v = std::getenv("STRATA_PF_W16_CACHE_MIB");
+        const int cc = current_cc();
+        const int64_t auto_res = (cc == 70) ? (1024ll << 20) : kW16AutoReserve;
+        if (v != nullptr && std::strcmp(v, "auto") == 0) {
+            w16_budget_ = 16ll << 30;
+            w16_reserve_ = auto_res;
+        } else if (v != nullptr) {
+            w16_budget_ = (int64_t) std::atoll(v) * (1ll << 20);
+            w16_reserve_ = (cc == 70) ? (1024ll << 20) : (2ll << 30);
+        } else {
+            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
+            w16_reserve_ = auto_res;
+        }
+        if (const char* rv = std::getenv("STRATA_PF_W16_RESERVE_MIB"); rv != nullptr && rv[0] != '\0') {
+            const int64_t mib = (int64_t) std::atoll(rv);
+            w16_reserve_ = (mib > 0 ? mib : 0) * (1ll << 20);
+        }
+    }
+    if (w16_budget_ <= 0 || side_scratch_) return nullptr;
+    for (const W16Entry& e : w16_) {
+        if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) return e.d;
+    }
+    const int64_t bytes = N * K * 2;
+    if (w16_used_ + bytes > w16_budget_) return nullptr;
+    size_t fb = 0, tb = 0;
+    uint16_t* cw = nullptr;
+    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+        cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+        if (ggml_type == 30) {
+            bf16_to_f16(static_cast<const uint16_t*>(W_blocks), cw, N * K, (cudaStream_t) stream_);
+        } else {
+            strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+        }
+        w16_.push_back({W_blocks, ggml_type, N, K, cw});
+        w16_used_ += bytes;
+        return cw;
+    }
+    (void) cudaGetLastError();
+    if (!w16_logged_) {
+        w16_logged_ = true;
+        std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
+                     (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
+    }
+    return nullptr;
+#else
+    (void) W_blocks; (void) ggml_type; (void) N; (void) K;
+    return nullptr;
+#endif
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
     uint16_t* const cur_scratch = temp_scratch_ ? static_cast<uint16_t*>(temp_scratch_) : scratch_;
@@ -2452,62 +2569,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
 #ifndef STRATA_USE_HIP
-    // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
-    // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
-    // cached while the card keeps kW16AutoReserve free afterwards (the MTP prompt capture, the batch windows and a long
-    // prompt's buffers are allocated later, out of that room; a replica with 309 MiB free ran out of memory at 14K tokens),
-    // so a card whose expert cache fills it caches nothing and a card with room (all experts resident) caches what the
-    // prompt path uses (~6 GB for Qwen3.8).  STRATA_PF_W16_CACHE_MIB=N is an explicit budget (2 GiB kept free, as before),
-    // =0 turns it off.
-    if (w16_budget_ < 0) {
-        const char* v = std::getenv("STRATA_PF_W16_CACHE_MIB");
-        if (v != nullptr && std::strcmp(v, "auto") == 0) {
-            // STRATA_PF_W16_CACHE_MIB=auto (tester switch, round0212 item 7): the automatic sizing - weights are cached while the card
-            // keeps kW16AutoReserve free afterwards, so a card whose expert cache fills it caches nothing.  Not bit-exact (see below),
-            // so it is not the default until the owner says yes.
-            w16_budget_ = 16ll << 30;
-            w16_reserve_ = kW16AutoReserve;
-        } else if (v != nullptr) {
-            w16_budget_ = (int64_t) std::atoll(v) * (1ll << 20);
-            w16_reserve_ = 2ll << 30;
-        } else {
-            // INT3 turned the default off (11-01) because gemm_dequant_side_parity failed with it on sm_86 / sm_120 / sm_121.  That test builds its Gemm
-            // with a 10.5 M-element scratch, smaller than four of its weights, so uncached those take the sliced path (several GEMMs) and cached they
-            // take one full-N GEMM: not the engine.  The engine's scratch is GEMM_SCRATCH = 32 M elements and every dense projection of Qwen3.8
-            // (largest attn_q, 31.5 M) fits it, so cached and uncached are the same GEMM on the same FP16 values (gemm_w16_parity: the engine's scratch,
-            // shapes and types, bitwise).  Round0212 item 7: on when the engine says so (set_w16_auto_default: Linux CUDA with batch slots), else off
-            // as in v0.2.9.  It takes only VRAM beyond kW16AutoReserve, so a card whose expert cache fills it caches nothing.  =0 turns it off.
-            w16_budget_ = w16_auto_default_().load() ? (16ll << 30) : 0;
-            w16_reserve_ = kW16AutoReserve;
-        }
-    }
-    if (w16_budget_ > 0 && !side_scratch_) {
-        const int64_t bytes = N * K * 2;
-        uint16_t* cw = nullptr;
-        for (const W16Entry& e : w16_)
-            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) { cw = e.d; break; }
-        if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
-            size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
-                cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
-                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
-                w16_.push_back({W_blocks, ggml_type, N, K, cw});
-                w16_used_ += bytes;
-            } else {
-                (void) cudaGetLastError();
-                cw = nullptr;
-                if (w16_budget_ > 0 && !w16_logged_) {
-                    w16_logged_ = true;
-                    std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
-                                 (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
-                }
-                w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
-            }
-        }
-        if (cw != nullptr) {
-            f16(X, cw, Y, T, N, K, ldy, beta);
-            return;
-        }
+    if (uint16_t* cw = w16_lookup_or_insert(W_blocks, ggml_type, N, K)) {
+        f16(X, cw, Y, T, N, K, ldy, beta);
+        return;
     }
 #endif
     if (N * K > cur_scratch_elems) {
@@ -2580,6 +2644,12 @@ void Gemm::native_f16out(const uint16_t* X, int ggml_type, const void* W_blocks,
                                                    (cudaStream_t) stream_);
             return;
         }
+    }
+#endif
+#ifndef STRATA_USE_HIP
+    if (uint16_t* cw = w16_lookup_or_insert(W_blocks, ggml_type, N, K)) {
+        f16_f16out(X, cw, Y, T, N, K, ldy, beta);
+        return;
     }
 #endif
     uint16_t* const cur_scratch = temp_scratch_ ? static_cast<uint16_t*>(temp_scratch_) : scratch_;

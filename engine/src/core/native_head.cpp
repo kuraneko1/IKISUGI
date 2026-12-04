@@ -15,6 +15,13 @@
 
 namespace strata::core {
 
+namespace {
+bool native_q8_0_sm60_enabled() {
+    const char* v = std::getenv("STRATA_Q8_SM60");
+    return v != nullptr && std::atoi(v) != 0;
+}
+}
+
 NativeHead::~NativeHead() {
     unload();
 }
@@ -115,7 +122,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
                                 std::string("type ") + strata::ggml_type_name((uint32_t) type_) +
                                     (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
-                                    (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr ? ", repacked (STRATA_Q8_SM60)" : ""));
+                                    (type_ == 8 && native_q8_0_sm60_enabled() ? ", repacked (STRATA_Q8_SM60)" : ""));
         }
         return true;
     } catch (const std::exception& error) {
@@ -125,7 +132,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
+    if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && native_q8_0_sm60_enabled())) return false;   // (repacked in place: those stay in VRAM)
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;

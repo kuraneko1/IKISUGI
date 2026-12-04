@@ -1519,18 +1519,21 @@ struct Smem70 {
     long long row[2][CH];        // double-buffered pool rows: the next chunk's lookups hide under p.v
 };
 
-template <int KV_MODE>
+template <int KV_MODE, bool GATE = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                   const int32_t* __restrict__ ids,
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
                                                                   int page_size, float scale_log2,
-                                                                  float* __restrict__ attn, int cap) {
+                                                                  float* __restrict__ attn, int cap,
+                                                                  const float* __restrict__ qf = nullptr,
+                                                                  uint16_t* __restrict__ o16 = nullptr,
+                                                                  int64_t ld16 = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem70<KV_MODE>& S = *reinterpret_cast<Smem70<KV_MODE>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -1749,7 +1752,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
         }
         __syncthreads();
-        __syncthreads();
         // p.v: warp w owns dims [64w, 64w+64) (int8 scale group w), QP q its 16 dims 64w+16q..; the V scale is folded
         // into p relative to the chunk's largest, times 2^14 (as v1)
         {
@@ -1839,29 +1841,41 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             if (row >= G) continue;
             const float l = S.lsum[row];
             const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+            const int head = kvh * G + row;
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
                 for (int hh = 0; hh < 2; ++hh) {
                     const int i = hh * 4 + h * 2;               // registers i, i+1: row h, columns ccol + 4 * hh + {0, 1}
                     const int d = warp * 64 + qp * 16 + nt * 8 + ccol + 4 * hh;
-                    *reinterpret_cast<float2*>(attn + (size_t) row * HD + d) =
-                        make_float2(acc[rb][nt][i] * inv, acc[rb][nt][i + 1] * inv);
+                    const float a0 = acc[rb][nt][i] * inv;
+                    const float a1 = acc[rb][nt][i + 1] * inv;
+                    if constexpr (GATE) {
+                        const float2 g = __ldg(reinterpret_cast<const float2*>(
+                            qf + (size_t) qi * n_head * 2 * HD + (size_t) head * 2 * HD + HD + d));
+                        const float y0 = a0 * (1.0f / (1.0f + expf(-g.x)));
+                        const float y1 = a1 * (1.0f / (1.0f + expf(-g.y)));
+                        const __half2 h2 = __floats2half2_rn(y0, y1);
+                        *reinterpret_cast<__half2*>(o16 + (size_t) qi * ld16 + (size_t) head * HD + d) = h2;
+                    } else {
+                        *reinterpret_cast<float2*>(attn + (size_t) row * HD + d) = make_float2(a0, a1);
+                    }
                 }
         }
 }
 
-template <int KV_MODE>
+template <int KV_MODE, bool GATE = false>
 bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-              const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+              const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf = nullptr,
+              uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem70<KV_MODE>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_v70_kernel<KV_MODE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_attn_v70_kernel<KV_MODE, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -1870,9 +1884,16 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_v70_kernel<KV_MODE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
-            q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+        if constexpr (GATE) {
+            prompt_attn_v70_kernel<KV_MODE, true><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+                q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                (int) s.page_size, scale_log2, nullptr, (int) cap, qf + (size_t) q0 * s.n_head * 2 * HD,
+                o16 + (size_t) q0 * ld16, ld16);
+        } else {
+            prompt_attn_v70_kernel<KV_MODE, false><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+                q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1882,9 +1903,9 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     return true;
 }
 #else   // AMD, or a build without STRATA_EXPERIMENTAL_SM60: no m8n8k4 kernel (the caller keeps the old one)
-template <int KV_MODE>
+template <int KV_MODE, bool GATE = false>
 bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&, float*,
-              int64_t, cudaStream_t) {
+              int64_t, cudaStream_t, const float* = nullptr, uint16_t* = nullptr, int64_t = 0) {
     return false;
 }
 #endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
@@ -2468,6 +2489,35 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#elif !defined(__HIPCC__)
+    if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD || (ld16 & 1) != 0) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    static int cc[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cc[dev] == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        cc[dev] = 10 * strata::cc_major_of(major) + strata::cc_minor_of(minor);
+    }
+    if (cc[dev] != 70) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q4 != nullptr) return false;
+    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {
+        if (!pools.k_scale) return false;
+        return launch70<3, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    }
+    if (pools.k_q != nullptr) {
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
+        return launch70<1, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    }
+    if (!pools.k_pool || !pools.v_pool) return false;
+    return launch70<0, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
 #endif

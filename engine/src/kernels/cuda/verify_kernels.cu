@@ -929,9 +929,22 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     const int lo = b * per_block, hi = min(n, lo + per_block);
     float bv = __int_as_float(0xff800000);   // -inf
     int bi = n;
-    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
-        const float s = l[v];
-        if (s > bv) { bv = s; bi = v; }
+    if ((n & 3) == 0 && (per_block & 3) == 0 && (reinterpret_cast<uintptr_t>(l) & 15u) == 0u) {
+        const float4* l4 = reinterpret_cast<const float4*>(l);
+        const int lo4 = lo >> 2, hi4 = hi >> 2;
+        for (int i = lo4 + (int) threadIdx.x; i < hi4; i += (int) blockDim.x) {
+            const float4 v4 = l4[i];
+            const int base = i << 2;
+            if (v4.x > bv) { bv = v4.x; bi = base; }
+            if (v4.y > bv) { bv = v4.y; bi = base + 1; }
+            if (v4.z > bv) { bv = v4.z; bi = base + 2; }
+            if (v4.w > bv) { bv = v4.w; bi = base + 3; }
+        }
+    } else {
+        for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+            const float s = l[v];
+            if (s > bv) { bv = s; bi = v; }
+        }
     }
     arg_block(bv, bi, n);
     __shared__ bool last;
@@ -994,10 +1007,26 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
 
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
 
+static int argmax_sm_count() {
+    static int sm_by_dev[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return kArgMaxBlocks;
+    if (sm_by_dev[dev] == 0) {
+        int sm = 0;
+        sm_by_dev[dev] = (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm > 0)
+                             ? sm : kArgMaxBlocks;
+    }
+    return sm_by_dev[dev];
+}
+
 void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t* out, void* stream) {
     if (n_rows <= 0) return;
-    const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
-    const int per_block = (n + nb - 1) / nb;
+    const int sm = argmax_sm_count();
+    const int target_nb = n_rows == 1 ? sm : std::max(1, (2 * sm + n_rows - 1) / n_rows);
+    const int work_nb = std::max(1, (n + 2047) / 2048);
+    const int nb = std::min(kArgMaxBlocks, std::min(target_nb, work_nb));
+    int per_block = (n + nb - 1) / nb;
+    if ((n & 3) == 0) per_block = (per_block + 3) & ~3;
     argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
         logits, n, per_block, (ArgRow*) scratch, out);
     check("argmax_rows");
@@ -1091,14 +1120,18 @@ bool argmax_rows_wanted() {
     }
     return arch[dev] == 1 && multi_block_head_ops();
 #else
-    // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
+    // sm_80 to sm_89, sm_70 by default (STRATA_ARGMAX_ROWS_SM70=0 to disable), and other sm_7x with STRATA_ARGMAX_ROWS_SM70=1:
+    // sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
-        int dev = 0, major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
             return false;
-        if (major == 7) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
+        if (major == 7) {
             const char* e = std::getenv("STRATA_ARGMAX_ROWS_SM70");
-            return e != nullptr && std::atoi(e) != 0;
+            if (minor == 0) return e == nullptr || std::atoi(e) != 0;   // Volta (sm_70): on by default, =0 disables
+            return e != nullptr && std::atoi(e) != 0;                   // other sm_7x: opt-in
         }
         return major == 8;
     }();

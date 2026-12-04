@@ -5116,8 +5116,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }();
                     if ((!kva_state_only || kva_gdn_norm) &&
                         !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                    const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                    if (!bf16_proj(m.gemm, wa, mx, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
+                    if (!bf16_proj(m.gemm, wb, mx, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
@@ -5164,8 +5166,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                    const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                    if (!bf16_proj(m.gemm, wik, mx, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
+                    if (!kva_state_only && !bf16_proj(m.gemm, wiq, mx, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                     pt.mark(kPfQsaPrep, cs);
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
@@ -5512,7 +5516,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wsd = need(v, "ffn_down_shexp.weight", err);
                     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                     pt.mark(kPfRouter, cs);
-                    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                    const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                    if (!bf16_proj(m.gemm, wr, mx, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
@@ -9147,8 +9153,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
-                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                        const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                        if (!bf16_proj(m.gemm, wa, mx, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
+                        if (!bf16_proj(m.gemm, wb, mx, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                         pt.mark(kPfGdnConv, cs);
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
@@ -9178,8 +9186,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
-                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                        const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                        if (!bf16_proj(m.gemm, wik, mx, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
+                        if (!bf16_proj(m.gemm, wiq, mx, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {
@@ -9305,7 +9315,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wsd = need(v, "ffn_down_shexp.weight", err);
                         if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
-                        if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        const bool mf16 = !m.f16_io && m.gemm.bf16_converts_x() && !m.mixed_bf_lo && m.mixed_h != nullptr;
+                        const uint16_t* const mx = mf16 ? m.mixed_h : m.mixed_bf;
+                        if (!bf16_proj(m.gemm, wr, mx, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo, 0, nullptr, mf16)) return false;
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
