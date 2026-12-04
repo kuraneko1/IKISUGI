@@ -4616,14 +4616,19 @@ double env_gib(const char* name, double dflt) {
 }
 }  // namespace
 
-// Placement (the routed experts are 61 GiB in NVFP4; Haru's Python parts take ~6-8 GiB on PyTorch's card):
-//   STRATA_HARU_DEVICE=<n>            the engine's card (default: the calling thread's current card)
-//   STRATA_HARU_PEER_DEVICE=<n>|-1    a second card holding whole layers' experts and running their kernels (default: the first other
-//                                     card this one can read; -1: none)
-//   STRATA_HARU_RESERVE_GIB=<x>       VRAM left free on the engine's card (default 1.0)
-//   STRATA_HARU_PEER_RESERVE_GIB=<x>  VRAM left free on the peer card (default 8.0: PyTorch's share when Haru runs there)
-//   STRATA_HARU_GPU_LAYERS=<n>        at most n layers' experts in VRAM (default: as many as fit); the rest on the CPU pool
-//   STRATA_HARU_THREADS=<n>           CPU pool workers (default 0: the engine's choice; -1: the caller's `threads`)
+// Placement (the routed experts are 61 GiB in NVFP4).  Haru keeps its Python parts on PyTorch's "cuda", device 0 of the
+// process: ~7.2 GiB of weights (codec, MeanFlow head, projections, embeddings, LM head) plus, per conversation, the
+// whole-clip encode of the voice reference, which peaks 5.7 GiB above that for the longest clip the server takes (180 s).
+// So the card PyTorch uses keeps 14.5 GiB free by default and any other card 1 GiB:
+//   STRATA_HARU_DEVICE=<n>              the engine's card (default: the calling thread's current card)
+//   STRATA_HARU_PEER_DEVICE=<n>|-1      a second card holding whole layers' experts and running their kernels (default: the first
+//                                       other card this one can read; -1: none)
+//   STRATA_HARU_TORCH_DEVICE=<n>|-1     PyTorch's card (default 0; -1: none of the engine's cards)
+//   STRATA_HARU_TORCH_RESERVE_GIB=<x>   VRAM left free on PyTorch's card (default 14.5)
+//   STRATA_HARU_RESERVE_GIB=<x>         VRAM left free on the engine's card (default: 14.5 if PyTorch's, else 1.0)
+//   STRATA_HARU_PEER_RESERVE_GIB=<x>    VRAM left free on the peer card (default: 14.5 if PyTorch's, else 1.0)
+//   STRATA_HARU_GPU_LAYERS=<n>          at most n layers' experts in VRAM (default: as many as fit); the rest on the CPU pool
+//   STRATA_HARU_THREADS=<n>             CPU pool workers (default 0: the engine's choice; -1: the caller's `threads`)
 // The C ABI's gpu_expert_layers (llama.cpp's split, 3 by default in haru_llama) is not used: the placement fills the cards.
 HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int context, int batch, int gpu_expert_layers,
                                      std::string& err) {
@@ -4659,22 +4664,29 @@ HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int con
     s->max_batch = chunk;
     if (!load(gguf_path, s->model, err, false, /*skip_io_weights=*/true)) return nullptr;
     s->engine.init(s->model, ctx, chunk, 1, false);
+    const int torch_dev = env_int("STRATA_HARU_TORCH_DEVICE", 0);
+    const double torch_gib = env_gib("STRATA_HARU_TORCH_RESERVE_GIB", 14.5);
+    const double res_gib = env_gib("STRATA_HARU_RESERVE_GIB", dev == torch_dev ? torch_gib : 1.0);
+    const double pres_gib = env_gib("STRATA_HARU_PEER_RESERVE_GIB", peer == torch_dev ? torch_gib : 1.0);
+    auto budget = [](size_t free_b, double keep_gib) {
+        const size_t keep = (size_t) (std::max(0.0, keep_gib) * (double) (1ull << 30));
+        return free_b > keep ? free_b - keep : (size_t) 0;
+    };
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t reserve = (size_t) (env_gib("STRATA_HARU_RESERVE_GIB", 1.0) * (double) (1ull << 30));
-    const size_t main_budget = fr > reserve ? fr - reserve : 0;
+    const size_t main_budget = budget(fr, res_gib);
     size_t peer_budget = 0;
     if (peer >= 0) {
         size_t pfr = 0, ptot = 0;
         CK(cudaSetDevice(peer));
         CK(cudaMemGetInfo(&pfr, &ptot));
         CK(cudaSetDevice(dev));
-        const size_t preserve = (size_t) (env_gib("STRATA_HARU_PEER_RESERVE_GIB", 8.0) * (double) (1ull << 30));
-        peer_budget = pfr > preserve ? pfr - preserve : 0;
+        peer_budget = budget(pfr, pres_gib);
     }
-    std::fprintf(stderr, "strata-q36 (haru): device %d, peer %d, expert budgets %.2f / %.2f GiB, context %d, batch %d "
-                 "(gpu_expert_layers=%d from the caller, not used)\n", dev, peer, (double) main_budget / (1 << 30),
-                 (double) peer_budget / (1 << 30), ctx, chunk, gpu_expert_layers);
+    std::fprintf(stderr, "strata-q36 (haru): device %d, peer %d, PyTorch's card %d; expert budgets %.2f / %.2f GiB (%.1f / %.1f GiB "
+                 "kept free), context %d, batch %d (gpu_expert_layers=%d from the caller, not used)\n", dev, peer, torch_dev,
+                 (double) main_budget / (1 << 30), (double) peer_budget / (1 << 30), res_gib, peer >= 0 ? pres_gib : 0.0, ctx,
+                 chunk, gpu_expert_layers);
     // the CPU pool's workers: the engine's own choice (one per physical core but one, which leaves the host thread its
     // core) rather than haru_llama's default of every logical CPU, which puts two workers on a core sharing its memory
     // bandwidth; STRATA_HARU_THREADS=<n> sets them (0: the engine's choice, -1: the caller's value)
