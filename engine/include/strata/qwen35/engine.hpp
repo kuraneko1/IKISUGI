@@ -20,5 +20,8 @@ int haru_session_n_embd(const HaruBridgeSession* s);
 void haru_session_reset(HaruBridgeSession* s);
 bool haru_session_forward(HaruBridgeSession* s, const float* x_host, int n, int start, float* out_host,
                           std::string& err);
+bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_device, int dtype_code, int n, int start,
+                               void* out_dev, int out_device, void* torch_stream, std::string& err);
+bool haru_phase1_self_test(std::string& err);
 
 }  // namespace strata::qwen35

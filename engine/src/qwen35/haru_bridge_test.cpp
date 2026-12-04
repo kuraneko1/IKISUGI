@@ -1,6 +1,9 @@
+#include "strata/qwen35/engine.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -10,12 +13,47 @@ void haru_llama_close(void* handle);
 int haru_llama_n_embd(void* handle);
 void haru_llama_reset(void* handle);
 int haru_llama_forward(void* handle, const float* x, int n, int start, float* out);
+int haru_llama_forward_cuda(void* handle, const void* x_dev, int x_device, int dtype_code, int n, int start,
+                            void* out_dev, int out_device, void* torch_stream);
+}
+
+static int run_synthetic_tests() {
+    // C ABI null-safety & error reporting checks
+    if (haru_llama_n_embd(nullptr) != 0) {
+        std::fprintf(stderr, "[FAIL] haru_llama_n_embd(nullptr) != 0\n");
+        return 1;
+    }
+    if (haru_llama_open(nullptr, 4, 64, 8, 48) != nullptr) {
+        std::fprintf(stderr, "[FAIL] haru_llama_open(nullptr) succeeded\n");
+        return 1;
+    }
+    if (!haru_llama_error() || !*haru_llama_error()) {
+        std::fprintf(stderr, "[FAIL] haru_llama_error() empty after null open\n");
+        return 1;
+    }
+    if (haru_llama_forward(nullptr, nullptr, 1, 0, nullptr) == 0) {
+        std::fprintf(stderr, "[FAIL] haru_llama_forward(nullptr) succeeded\n");
+        return 1;
+    }
+    if (haru_llama_forward_cuda(nullptr, nullptr, 0, 0, 1, 0, nullptr, 0, nullptr) == 0) {
+        std::fprintf(stderr, "[FAIL] haru_llama_forward_cuda(nullptr) succeeded\n");
+        return 1;
+    }
+    std::printf("[PASS] Haru C ABI (including haru_llama_forward_cuda) null/error checks\n");
+
+    // Lightweight CUDA/P2P/SplitGraph/Host-packet self-tests (minimal VRAM footprint)
+    std::string err;
+    if (!strata::qwen35::haru_phase1_self_test(err)) {
+        std::fprintf(stderr, "[FAIL] haru_phase1_self_test: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("haru_bridge_test: ALL SYNTHETIC TESTS PASSED\n");
+    return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: haru_bridge_test <model.gguf>\n");
-        return 2;
+        return run_synthetic_tests();
     }
     void* h = haru_llama_open(argv[1], 4, 512, 64, 48);
     if (!h) {
