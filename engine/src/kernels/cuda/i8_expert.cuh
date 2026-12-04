@@ -159,6 +159,35 @@ __device__ __forceinline__ I8Off i8_offs(uint32_t row_off, int wp) {
     if constexpr (T == 42) { o.o0 = row_off + (wp >> 1) * 18; o.o8 = o.o0 + 8 * (wp & 1); }   // Q2_0: block wp / 2, half wp % 2
     return o;
 }
+// Q8_0 (34 B: 2B fp16 scale d + 32B int8 qs) safe 32-bit load helper for CUDA:
+// replaces 17x LDG.U16 with 8x LDG.32 + 1x LDG.U16 according to mod-4 address alignment
+// (bit-identical to i8_ld32/i8_ld16, zero out-of-bounds reads).
+__device__ __forceinline__ void i8_load_q8_0(I8P a, uint32_t (&r)[9]) {
+#if !defined(__HIPCC__)
+    const uintptr_t addr = (uintptr_t) a;
+    if ((addr & 3u) == 2u) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(a + 2 + 4 * k);
+        r[8] = i8_ld16(a);
+        return;
+    }
+    if ((addr & 3u) == 0u) {
+        uint32_t w[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = i8_ldw(a + 4 * k);
+        const uint32_t hi = i8_ld16(a + 32);
+        r[8] = w[0] & 0xFFFFu;
+#pragma unroll
+        for (int k = 0; k < 7; ++k) r[k] = __funnelshift_r(w[k], w[k + 1], 16);
+        r[7] = __funnelshift_r(w[7], hi, 16);
+        return;
+    }
+#endif
+#pragma unroll
+    for (int k = 0; k < 8; ++k) r[k] = i8_ld32(a + 2 + 4 * k);
+    r[8] = i8_ld16(a);
+}
+
 // the stage's pieces.  Per stage the bases are uniform (scalar), the offsets per thread: super-block bi = st / 2 and half par = st % 2 of it
 // (ib = 4 par + wp); IQ4_NL: block 4 st + wp; Q2_0: block 2 st + wp / 2.
 template <int T>
@@ -200,9 +229,7 @@ __device__ __forceinline__ void i8_load(I8P blob, const I8Off& of, int st, uint3
         r[4] = i8_ld32(a + 2); r[5] = i8_ld16(a);
     } else if constexpr (T == 8) {   // Q8_0: four 34-byte blocks a stage: d, 32 code bytes
         I8P a = blob + (136u * (uint32_t) st) + of.o4;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) r[k] = i8_ld32(a + 2 + 4 * k);
-        r[8] = i8_ld16(a);
+        i8_load_q8_0(a, r);
     } else if constexpr (T == 16 || T == 17) {
         constexpr uint32_t BB = T == 16 ? 66 : 74;
         I8P a8 = blob + (bi * BB + 32 * par) + of.o8;
@@ -872,9 +899,7 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
     } else if constexpr (T == 6) {
         r[0] = i8_ld32(bp + 6); r[1] = i8_ld32(bp + 10); r[2] = i8_ld32(bp + 14); r[3] = i8_ld32(bp + 18); r[4] = i8_ld32(bp + 2); r[5] = i8_ld16(bp);
     } else if constexpr (T == 8) {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) r[k] = i8_ld32(bp + 2 + 4 * k);
-        r[8] = i8_ld16(bp);
+        i8_load_q8_0(bp, r);
     } else if constexpr (T == 16 || T == 17 || T == 42) {
         r[0] = i8_ld32(bp + 2 + 8 * ib); r[1] = i8_ld32(bp + 6 + 8 * ib); r[2] = i8_ld16(bp);
         if constexpr (T == 17) r[3] = i8_ld8(bp + 66 + ib);

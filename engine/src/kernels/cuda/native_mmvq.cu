@@ -2507,6 +2507,35 @@ bool q8_sm60_on() {
 }
 #if !defined(__HIPCC__)
 #include "q8_sm60.cuh"
+
+// Volta (sm_70): auto-selected under STRATA_Q8_SM60=1 unless STRATA_Q8_SM70=0 disables it.
+bool q8_sm70_on() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q8_SM70");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled) return false;
+    static int is_sm70[16];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (is_sm70[dev] == 0) {
+        int major = 0, minor = 0;
+        const bool yes =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            major == 7 && minor == 0;
+        (void) cudaGetLastError();
+        is_sm70[dev] = yes ? 2 : 1;
+        if (yes) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr, "strata q8 sm70: Q8_0 decode GEMVs on the Volta 32B-block kernel (STRATA_Q8_SM70=0 to disable)\n");
+            }
+        }
+    }
+    return is_sm70[dev] == 2;
+}
 #endif
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
@@ -2622,20 +2651,25 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
-            // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
+            // (the kernel takes at most MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
             // the one-column result, as native_mmvq does for more than MAX_NCOLS)
+            const bool use_sm70 = q8_sm70_on();
+            const int max_cols = use_sm70 ? q8sm70::MAX_COLS : q8sm60::MAX_COLS;
             bool all = true;
-            for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
-                const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
-                all = q8sm60::launch(found->second.qs, found->second.d,
-                                     static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
-                                     y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
+            for (int j = 0; all && j < ncols; j += max_cols) {
+                const int nj = ncols - j < max_cols ? ncols - j : max_cols;
+                const auto* x_col = static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K);
+                float* y_col = y + std::size_t(j) * std::size_t(n_out);
+                const auto s = static_cast<cudaStream_t>(stream);
+                all = use_sm70
+                    ? q8sm70::launch(found->second.qs, found->second.d, x_col, y_col, n_in, n_out, nj, s)
+                    : q8sm60::launch(found->second.qs, found->second.d, x_col, y_col, n_in, n_out, nj, s);
             }
             if (all) {
                 launch_check();
                 return true;
             }
-            // a shape the Pascal kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
+            // a shape the Pascal/Volta kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
             if (!q8_packed_shape(n_in, n_out)) return false;
         }
     }

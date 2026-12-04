@@ -1644,6 +1644,12 @@ struct Prefill::Impl {
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
+    // STRATA_PF_GPU_GROUP=1 (opt-in): GPU-side routing grouping scratch and per-layer resident blob pointer table
+    void* pf_gpu_grp = nullptr;
+    size_t pf_gpu_grp_bytes = 0;
+    uint8_t* pf_gpu_ptrs = nullptr;
+    size_t pf_gpu_ptrs_bytes = 0;
+    std::vector<uint8_t> pf_gpu_ptrs_h;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -1837,6 +1843,8 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->pf_gpu_grp) cudaFree(impl_->pf_gpu_grp);
+    if (impl_->pf_gpu_ptrs) cudaFree(impl_->pf_gpu_ptrs);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -5639,6 +5647,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     bool dm16_used = false;   // STRATA_PF_DM16: this layer's down rows are FP16 (fused::dm_f16_used() after the experts)
                     bool fz_staged_l = false;   // P4-SMALL: this staged chunk's groups ran on the fused kernels (GU / H hold their tables and int8 rows)
+                    bool gpu_grp_i8_l = false;   // STRATA_PF_GPU_GROUP=1: 100% VRAM resident native_expert_i8 grouped on GPU (no host sync)
                     if (m.group_cap > 0 && (fused_l || !use_mmq)) {   // GU / H / Hq are one group's size
                         err = "prefill: STRATA_PF_GROUP_SCRATCH needs MMQ on every layer (a layer took the fused or FP16 path)";
                         return false;
@@ -5767,6 +5776,143 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }
                     } else {
+                        // STRATA_PF_GPU_GROUP=1 (opt-in, default OFF): on a 100% VRAM resident native_expert_i8 layer
+                        // (!stream_all, no peer, no CPU share), group m.ids -> cnt/off/slot_dev/src_dev on GPU via
+                        // fused::group() and dispatch all NE experts in one native_expert_i8 call with zero host sync.
+                        static const bool pf_gpu_group_env = [] {
+                            const char* v = std::getenv("STRATA_PF_GPU_GROUP");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        static const bool i8_gpu_group_gather = [] {
+                            const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+                            return v == nullptr || std::atoi(v) != 0;
+                        }();
+                        static const char* pf_gpu_dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
+                        strata::kernels::NativeExpertLayout gpu_i8_L{};
+                        bool gpu_grp_i8 = false;
+                        if (pf_gpu_group_env && fused::built() && !stream_all && !m.pp && !on_routes && !rs_on &&
+                            pf_gpu_dump_moe == nullptr && lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off &&
+                            ws::mode() == 0 && m.group_cap == 0 && !(m.cache && mmq_plan().direct[(size_t) l]) &&
+                            i8_gpu_group_gather && m.cache != nullptr && m.host_res != nullptr &&
+                            m.GU != nullptr && m.Dm != nullptr && m.src_dev != nullptr && m.slot_dev != nullptr &&
+                            m.ids_identity != nullptr && m.g->n_expert >= 1 && m.g->n_expert <= 1024 &&
+                            (!m.fused_bufs || T <= (m.tail_req >= 0 ? m.tail_req : stream_all_min() - 1)) &&
+                            (!strata::kernels::native_expert_i8_floor_gated() ||
+                             strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min())) &&
+#if STRATA_EXPERT_NIBBLE_BUILT
+                            !nib_l.on &&
+#endif
+                            true) {
+                            const bool wmma_cand = use_mmq && pf_wmma() && (mmq_dt == 42 || mmq_dt == 20) &&
+                                                   strata::kernels::iq_row_bytes(mmq_gt, N) > 0;
+                            const bool fz_staged_cand = strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&
+                                                        !wmma_cand && staged_group_gather() && staged_group_entry_on() &&
+                                                        MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
+                                                        fused::native_supported(mmq_gt, mmq_dt);
+                            if (!wmma_cand && strata::kernels::i8_order_allows(fused_l, fz_staged_cand)) {
+                                const auto& f = lay.fmt[(size_t) l];
+                                gpu_i8_L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                                const int64_t ne = m.g->n_expert;
+                                const int64_t i8_groups = (ne + MMQ_GROUP - 1) / MMQ_GROUP;
+                                const bool i8_same = gpu_i8_L.up_off == f.up_off && gpu_i8_L.down_off == f.down_off &&
+                                                     gpu_i8_L.bytes == f.bytes && f.n_embd == N && f.n_ff == kFF;
+                                const int i8_fr = i8_same ? strata::kernels::native_expert_i8_few_rows_limit() : 0;
+                                const bool i8_ok = i8_same &&
+                                                   T * K >= strata::kernels::kI8MinGroupEntries &&
+                                                   strata::kernels::native_expert_i8_prompt(
+                                                       gpu_i8_L, i8_fr > 0 ? strata::kernels::kI8MinGroupEntries : (T * K) / i8_groups) &&
+                                                   strata::kernels::native_expert_i8_scratch_bytes(T * K, ne, kFF) <=
+                                                       (size_t) (T * K) * (size_t) kFF2 * sizeof(float);
+                                if (i8_ok) {
+                                    bool all_res = true;
+                                    const int32_t* lres = m.host_res + (size_t) l * (size_t) ne;
+                                    for (int64_t e = 0; e < ne; ++e) {
+                                        if (lres[(size_t) e] < 0) { all_res = false; break; }
+                                    }
+                                    gpu_grp_i8 = all_res;
+                                }
+                            }
+                        }
+                        if (gpu_grp_i8) {
+                            gpu_grp_i8_l = true;
+                            if (static bool said_gpu_grp = false; !said_gpu_grp) {
+                                said_gpu_grp = true;
+                                std::fprintf(stderr, "strata: prompt experts on GPU-side routing grouping + native_expert_i8 (STRATA_PF_GPU_GROUP=1)\n");
+                            }
+                            if (defer_shared) {
+                                pt.mark(kPfRouter, cs);
+                                if (!shared_expert()) return false;
+                            }
+                            const int64_t ne = m.g->n_expert;
+                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
+                                if (m.fr_xq) cudaFree(m.fr_xq);
+                                m.fr_xq = nullptr;
+                                m.fr_xq_rows = 0;
+                                if (cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                    m.fr_xq = nullptr;
+                                    err = "prefill: gpu-group int8 experts: no memory for the activations";
+                                    return false;
+                                }
+                                m.fr_xq_rows = T;
+                            }
+                            const size_t need_grp = fused::group_bytes(T * K, (int) ne);
+                            if (m.pf_gpu_grp == nullptr || m.pf_gpu_grp_bytes < need_grp) {
+                                if (m.pf_gpu_grp) cudaFree(m.pf_gpu_grp);
+                                m.pf_gpu_grp = nullptr;
+                                m.pf_gpu_grp_bytes = 0;
+                                if (cudaMalloc(&m.pf_gpu_grp, need_grp) != cudaSuccess) {
+                                    m.pf_gpu_grp = nullptr;
+                                    err = "prefill: gpu-group int8 experts: no memory for the grouping tables";
+                                    return false;
+                                }
+                                m.pf_gpu_grp_bytes = need_grp;
+                            }
+                            const size_t ptrs_bytes = (size_t) ne * sizeof(unsigned long long);
+                            const size_t need_ptrs = ptrs_bytes + sizeof(int32_t);
+                            if (m.pf_gpu_ptrs == nullptr || m.pf_gpu_ptrs_bytes < need_ptrs) {
+                                if (m.pf_gpu_ptrs) cudaFree(m.pf_gpu_ptrs);
+                                m.pf_gpu_ptrs = nullptr;
+                                m.pf_gpu_ptrs_bytes = 0;
+                                if (cudaMalloc((void**) &m.pf_gpu_ptrs, need_ptrs) != cudaSuccess) {
+                                    m.pf_gpu_ptrs = nullptr;
+                                    err = "prefill: gpu-group int8 experts: no memory for the expert pointer table";
+                                    return false;
+                                }
+                                m.pf_gpu_ptrs_bytes = need_ptrs;
+                            }
+                            m.pf_gpu_ptrs_h.resize(need_ptrs);
+                            const int32_t* lres = m.host_res + (size_t) l * (size_t) ne;
+                            for (int64_t e = 0; e < ne; ++e) {
+                                const unsigned long long p = (unsigned long long) (uintptr_t) m.cache->device_slot(lres[(size_t) e]);
+                                std::memcpy(m.pf_gpu_ptrs_h.data() + (size_t) e * sizeof(unsigned long long), &p, sizeof(unsigned long long));
+                            }
+                            const int32_t ne32 = (int32_t) ne;
+                            std::memcpy(m.pf_gpu_ptrs_h.data() + ptrs_bytes, &ne32, sizeof(int32_t));
+                            if (m.up_ring.h2d(m.pf_gpu_ptrs, m.pf_gpu_ptrs_h.data(), need_ptrs, m.cs) != cudaSuccess) {
+                                err = "prefill: gpu-group int8 experts: expert pointer table upload failed";
+                                return false;
+                            }
+                            pt.mark(kPfGather, cs);
+                            fused::group(m.ids, T * K, (int) K, (int) ne, m.pf_gpu_grp, m.slot_dev, m.src_dev, m.cs);
+                            strata::kernels::native_expert_i8_quantize(m.mixed, T, N, m.fr_xq, m.cs);
+                            pt.mark(kPfGemmGU, cs);
+                            const int32_t* grp_start = (const int32_t*) m.pf_gpu_grp + ne;
+                            const unsigned long long* grp_ptr = (const unsigned long long*) m.pf_gpu_ptrs;
+                            const int32_t* n_groups = (const int32_t*) (m.pf_gpu_ptrs + ptrs_bytes);
+                            strata::kernels::native_expert_i8(gpu_i8_L, grp_ptr, grp_start, n_groups,
+                                                              m.ids_identity, m.src_dev, ne, T * K,
+                                                              m.fr_xq, (void*) m.GU, m.Dm, m.cs);
+                            stats_.experts_resident += ne;
+                            n_order = (size_t) ne;
+                            if (i8_count_on()) {
+                                I8Count& c = i8_count();
+                                ++c.layers;
+                                c.ent += T * K;
+                                ++c.layers_i8;
+                                c.ent_i8 += T * K;
+                                c.groups_i8 += 1;
+                            }
+                        } else {
                         // group the (token, k) pairs by expert on the host
                         pt.mark(kPfHostGroup, cs);
                         // (the sync below also orders this layer's writes of slot/src/bounds after the previous
@@ -7421,6 +7567,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             release_to(m.g->n_expert);
                         }
+                        }
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
@@ -7476,9 +7623,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
                         const int64_t gpu_rows = T * K - rows_cpu;
-                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
+                        const int64_t bgu = fused_l || fz_staged_l || gpu_grp_i8_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
-                        const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
+                        const int64_t bh = m.H && !fused_l && !fz_staged_l && !gpu_grp_i8_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bsh || bsg || bw || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;

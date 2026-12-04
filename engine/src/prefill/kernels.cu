@@ -2,6 +2,9 @@
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
+#if !defined(__HIPCC__)
+#include "gdn_chunk_v70.cuh"
+#endif
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -3090,6 +3093,21 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
 #else
     (void) variant;   // the quad recurrence kernels are AMD-only
+#endif
+#if !defined(__HIPCC__)
+    // Wave2-C: Volta (sm_70) PTX HMMA.884 WY 2-stage chunked GDN (opt-in: STRATA_GDN_V70_WY=1, default OFF).
+    {
+        const char* v70_wy_v = std::getenv("STRATA_GDN_V70_WY");
+        const bool v70_wy = v70_wy_v != nullptr && *v70_wy_v != '\0' && std::atoi(v70_wy_v) != 0;
+        if (v70_wy && !serial && variant != 2 && S == 128 && T >= 64 && gdn_chunk_v70::is_sm70()) {
+            if (gdn_chunk_v70::run(state, h, gate, beta, y, C, HK, HV, S, T, (cudaStream_t) stream)) {
+                if (with_out)
+                    gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+                check("gdn_recurrence (v70 wy)");
+                return;
+            }
+        }
+    }
 #endif
 #if defined(STRATA_EXPERIMENTAL_SM60)
     // v100/gdn-chunk: the chunked recurrence (src/prefill/gdn_chunk.cu) on Volta, where the token chain is the

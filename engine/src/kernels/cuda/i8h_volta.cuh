@@ -266,3 +266,18 @@ i8h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     __trap();
 #endif
 }
+
+// Wave2-A integration hook for the Volta Q8_0 FP16-activation HMMA.884 companion (`q8h_volta.cuh`).
+// Note: `i8h_volta.cuh` is included inside `iq_kernels.cu`'s anonymous namespace, whereas `q8h_volta.cuh`
+// defines its public launch API (`strata::kernels::q8h_volta_available`, `launch_q8h_volta_gu`,
+// `launch_q8h_volta_down`) directly in `namespace strata::kernels`. Include `q8h_volta.cuh` outside the
+// anonymous namespace when wiring the FP16-activation fast path.
+__host__ inline bool i8h_volta_q8_fp16_eligible(const NativeExpertLayout& L) noexcept {
+    return L.gu_type == 8 && L.d_type == 8 &&
+           !L.gu_nib && !L.nvfp4_ktile && !L.q5k_ktile && !L.q8_0_ktile &&
+           L.tail_off == 0 && L.had_block == 0 && !L.situ &&
+           L.n_embd > 0 && L.n_ff > 0 &&
+           (L.n_embd % 128) == 0 && (L.n_ff % 128) == 0 &&
+           (L.gu_row % 16) == 0 && (L.d_row % 16) == 0 &&
+           (L.up_off % 16) == 0 && (L.down_off % 16) == 0;
+}
