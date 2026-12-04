@@ -362,9 +362,30 @@ struct RowSel {
     const int32_t* cell = nullptr;   // device [T]
     const int32_t* slot = nullptr;   // device [T]
     const int32_t* delta = nullptr;  // device [T]
-    float* const* kc = nullptr;      // device [n_sessions]: this layer's K / V base of each session
-    float* const* vc = nullptr;
+    void* const* kc = nullptr;       // device [n_sessions]: this layer's K / V base of each session (float* or __half*)
+    void* const* vc = nullptr;
 };
+
+template <typename KVT>
+__device__ __forceinline__ KVT kv_from_f32(float v);
+template <>
+__device__ __forceinline__ float kv_from_f32<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ __half kv_from_f32<__half>(float v) { return __float2half(v); }
+
+template <typename KVT>
+__device__ __forceinline__ float kv_to_f32(KVT v);
+template <>
+__device__ __forceinline__ float kv_to_f32<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ float kv_to_f32<__half>(__half v) { return __half2float(v); }
+
+template <typename KVT>
+__device__ __forceinline__ __half kv_to_f16(KVT v);
+template <>
+__device__ __forceinline__ __half kv_to_f16<float>(float v) { return __float2half(v); }
+template <>
+__device__ __forceinline__ __half kv_to_f16<__half>(__half v) { return v; }
 
 /// The attention layer's per-token preparation for T rows at positions *pos0 + t: q (from the [q | gate] pairs) and k
 /// RMS-normed per head with their weights, NEOX RoPE over the first n_rot dims, k / v into the cache, the gate kept.
@@ -372,8 +393,9 @@ struct RowSel {
 /// of their cells, see mrope), or, with `mtab` (a request's prompt cells, device int32 [cell][3] = t, h, w), the
 /// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
 /// grid (H + HKV, T), block 256 (HD <= 256).
+template <typename KVT = float>
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
-                            float* q, float* gate, float* kc, float* vc, int H, int HKV, int HD, int n_rot,
+                            float* q, float* gate, KVT* kc, KVT* vc, int H, int HKV, int HD, int n_rot,
                             const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
                             const int32_t* mtab, RowSel rs) {
     __shared__ float sh[kThreads];
@@ -382,8 +404,8 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
     if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
+        kc = static_cast<KVT*>(rs.kc[rs.slot[t]]);
+        vc = static_cast<KVT*>(rs.vc[rs.slot[t]]);
     }
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
@@ -409,15 +431,16 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        kc[((size_t) kh * ctx + pos) * HD + i] = v;
-        vc[((size_t) kh * ctx + pos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
+        kc[((size_t) kh * ctx + pos) * HD + i] = kv_from_f32<KVT>(v);
+        vc[((size_t) kh * ctx + pos) * HD + i] = kv_from_f32<KVT>(vx[((size_t) t * HKV + kh) * HD + i]);
     }
 }
 
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
 /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
 /// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
-__global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
+template <typename KVT = float>
+__global__ void k_attn_part(const float* q, const KVT* kc, const KVT* vc, const int32_t* pos0, int t0, int H,
                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
@@ -425,8 +448,8 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
+        kc = static_cast<const KVT*>(rs.kc[rs.slot[t]]);
+        vc = static_cast<const KVT*>(rs.vc[rs.slot[t]]);
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
@@ -436,9 +459,9 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const float* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const KVT* kp = kc + ((size_t) kvh * ctx + p) * HD;
         float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
+        for (int i = 0; i < HD; ++i) a += qs[i] * kv_to_f32<KVT>(kp[i]);
         s = a * scale;
     }
     const float m = block_max(s, sh);
@@ -447,8 +470,8 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
-    for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
+    const KVT* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+    for (int k = 0; k < n; ++k) acc += sc[k] * kv_to_f32<KVT>(vp[(size_t) k * HD]);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -544,14 +567,15 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
 }
 /// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
+template <typename KVT = float>
+__global__ void k_kv_f16(const KVT* kc, const KVT* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
     const size_t src = (size_t) kvh * ctx * HD + rest;
-    k16[i] = __float2half(kc[src]);
-    v16[i] = __float2half(vc[src]);
+    k16[i] = kv_to_f16<KVT>(kc[src]);
+    v16[i] = kv_to_f16<KVT>(vc[src]);
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
@@ -1480,7 +1504,9 @@ struct Engine {
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
-    std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
+    std::vector<float*> conv, S;
+    std::vector<void*> kc, vc;           // per layer (float* or __half* when kv_f16); the MTP block's K / V at index n_layers: the CURRENT session's (select)
+    bool kv_f16 = false;                 // STRATA_Q36_KV_F16: store Full Attention KV cache in FP16 (halves KV VRAM)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1538,7 +1564,8 @@ struct Engine {
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
     // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
-        std::vector<float*> conv, S, kc, vc;
+        std::vector<float*> conv, S;
+        std::vector<void*> kc, vc;
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1551,7 +1578,8 @@ struct Engine {
     int n_sess = 1, cur = 0;
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
-    float **d_conv_tab = nullptr, **d_S_tab = nullptr, **d_kc_tab = nullptr, **d_vc_tab = nullptr;
+    float **d_conv_tab = nullptr, **d_S_tab = nullptr;
+    void **d_kc_tab = nullptr, **d_vc_tab = nullptr;
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
@@ -1638,12 +1666,17 @@ struct Engine {
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
+        const size_t kv_elem = (size_t) g.n_head_kv * ctx * g.head_dim;
+        auto alloc_kv = [&]() -> void* {
+            return kv_f16 ? static_cast<void*>(dalloc_t<__half>(kv_elem))
+                          : static_cast<void*>(dalloc(kv_elem));
+        };
         for (const Layer& L : m->layers) {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-                ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
+                ss.kc.push_back(alloc_kv());
+                ss.vc.push_back(alloc_kv());
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -1654,8 +1687,8 @@ struct Engine {
         if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
-            ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
+            ss.kc.push_back(alloc_kv());
+            ss.vc.push_back(alloc_kv());
         }
         ss.hlast = dalloc((size_t) g.n_embd);
     }
@@ -1684,11 +1717,16 @@ struct Engine {
         CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
     }
 
-    void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
+    void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false,
+              bool kv_f16_default = false) {
         m = &model;
         ctx = ctx_;
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
+        kv_f16 = kv_f16_default;
+        if (const char* env_kv = std::getenv("STRATA_Q36_KV_F16"); env_kv && *env_kv) {
+            kv_f16 = (std::atoi(env_kv) != 0) || env_kv[0] == 't' || env_kv[0] == 'T';
+        }
         tmax = std::max(tmax_, kVerify);
         const auto& g = m->g;
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
@@ -1865,12 +1903,13 @@ struct Engine {
         }
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
-        {   // the sessions' caches: said before they fail (a slot's K / V at the context, fp32, for the attention layers and
-            // the MTP block, and its recurrent state)
-            size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
-            for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * (size_t) ctx * n_attn +
-                               (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
+        size_t n_attn_layers = m->has_mtp ? 1 : 0, n_gdn_layers = 0;
+        for (const Layer& L : m->layers) (L.attn ? n_attn_layers : n_gdn_layers) += 1;
+        const size_t kv_elem_bytes = kv_f16 ? sizeof(__half) : sizeof(float);
+        {   // the sessions' caches: said before they fail (a slot's K / V at the context, fp16 or fp32, for the attention
+            // layers and the MTP block, and its recurrent state)
+            const size_t per = (size_t) (g.n_head_kv * g.head_dim * 2 * kv_elem_bytes) * (size_t) ctx * n_attn_layers +
+                               (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn_layers;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             if (n_sess > 1)
@@ -1885,7 +1924,7 @@ struct Engine {
             }
             if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
                 const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = (size_t) (g.n_head_kv * g.head_dim * 2 * 4) * n_attn;
+                const size_t kv_tok = (size_t) (g.n_head_kv * g.head_dim * 2 * kv_elem_bytes) * n_attn_layers;
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
                 for (const Layer& L : m->layers) {
@@ -1908,7 +1947,8 @@ struct Engine {
         for (Sess& ss : sess) alloc_session(ss);
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
-            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc);
+            std::vector<float*> hc(ns * (size_t) n_sess), hs(hc);
+            std::vector<void*> hk(ns * (size_t) n_sess), hv(hk);
             for (size_t li = 0; li < ns; ++li)
                 for (int s_ = 0; s_ < n_sess; ++s_) {
                     hc[li * n_sess + s_] = sess[(size_t) s_].conv[li];
@@ -1916,11 +1956,16 @@ struct Engine {
                     hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
                     hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
                 }
-            const std::pair<float***, std::vector<float*>*> tabs[4] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs},
-                                                                          {&d_kc_tab, &hk}, {&d_vc_tab, &hv}};
-            for (const auto& tb : tabs) {
+            const std::pair<float***, std::vector<float*>*> ftabs[2] = {{&d_conv_tab, &hc}, {&d_S_tab, &hs}};
+            for (const auto& tb : ftabs) {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
                 CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
+                              cudaMemcpyHostToDevice));
+            }
+            const std::pair<void***, std::vector<void*>*> vtabs[2] = {{&d_kc_tab, &hk}, {&d_vc_tab, &hv}};
+            for (const auto& tb : vtabs) {
+                CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(void*)));
+                CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(void*),
                               cudaMemcpyHostToDevice));
             }
             d_rcell = dalloc_t<int32_t>(kVerify);
@@ -1942,8 +1987,21 @@ struct Engine {
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
-                     m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
+        const size_t kv_f32_bytes = (size_t) (g.n_head_kv * g.head_dim * 2 * sizeof(float)) * (size_t) ctx *
+                                    n_attn_layers * (size_t) n_sess;
+        const size_t kv_cur_bytes = kv_f16 ? (kv_f32_bytes / 2) : kv_f32_bytes;
+        if (kv_f16) {
+            std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, KV FP16 (%.1f MiB, saved %.1f MiB vs FP32), %.2f GiB of VRAM free\n",
+                         ctx, tmax, m->has_mtp ? ", MTP block loaded" : "",
+                         (double) kv_cur_bytes / (1024.0 * 1024.0),
+                         (double) (kv_f32_bytes - kv_cur_bytes) / (1024.0 * 1024.0),
+                         (double) fr / (1 << 30));
+        } else {
+            std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, KV FP32 (%.1f MiB), %.2f GiB of VRAM free\n",
+                         ctx, tmax, m->has_mtp ? ", MTP block loaded" : "",
+                         (double) kv_cur_bytes / (1024.0 * 1024.0),
+                         (double) fr / (1 << 30));
+        }
     }
 
     /// The recurrent state and the cache to a fresh sequence.
@@ -2516,16 +2574,32 @@ struct Engine {
                 rs.kc = d_kc_tab + li * n_sess;
                 rs.vc = d_vc_tab + li * n_sess;
             }
-            k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
-                                                              rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
-                                                              m->rope_base, m->eps, d_delta, mtab_now, rs);
+            if (kv_f16) {
+                k_attn_prep<__half><<<dim3(H + HKV, T), kThreads, 0, st>>>(
+                    qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                    rows_mode ? nullptr : static_cast<__half*>(kc[li]),
+                    rows_mode ? nullptr : static_cast<__half*>(vc[li]),
+                    H, HKV, HD, m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+            } else {
+                k_attn_prep<float><<<dim3(H + HKV, T), kThreads, 0, st>>>(
+                    qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                    rows_mode ? nullptr : static_cast<float*>(kc[li]),
+                    rows_mode ? nullptr : static_cast<float*>(vc[li]),
+                    H, HKV, HD, m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+            }
             if (T > kGemmT) {
                 const int P = (int) p0 + T;
                 const int ldp = (P + 7) / 8 * 8;
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
+                if (kv_f16) {
+                    k_kv_f16<__half><<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(
+                        static_cast<const __half*>(kc[li]), static_cast<const __half*>(vc[li]), k16, v16, ctx, P, HD, HKV);
+                } else {
+                    k_kv_f16<float><<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(
+                        static_cast<const float*>(kc[li]), static_cast<const float*>(vc[li]), k16, v16, ctx, P, HD, HKV);
+                }
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
@@ -2563,9 +2637,17 @@ struct Engine {
                     const int nt = std::min(rows_per, T - t0);
                     const int nc = graph_mode ? n_chunk
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
-                                                                         rows_mode ? nullptr : vc[li], dpos, t0, H, HKV, ctx,
-                                                                         1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    if (kv_f16) {
+                        k_attn_part<__half><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(
+                            q, rows_mode ? nullptr : static_cast<const __half*>(kc[li]),
+                            rows_mode ? nullptr : static_cast<const __half*>(vc[li]), dpos, t0, H, HKV, ctx,
+                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    } else {
+                        k_attn_part<float><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(
+                            q, rows_mode ? nullptr : static_cast<const float*>(kc[li]),
+                            rows_mode ? nullptr : static_cast<const float*>(vc[li]), dpos, t0, H, HKV, ctx,
+                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                    }
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
                 }
             }
@@ -3561,7 +3643,8 @@ struct Engine {
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * g.head_dim * 4;
+        const size_t kv_elem_bytes = kv_f16 ? sizeof(__half) : sizeof(float);
+        const size_t row = (size_t) ctx * g.head_dim * kv_elem_bytes;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
@@ -3569,10 +3652,10 @@ struct Engine {
                                    cudaMemcpyDeviceToDevice, st));
             }
             if (a.kc[l] && a.pos > 0) {
-                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * g.head_dim * 4, (size_t) g.n_head_kv,
-                                     cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * g.head_dim * kv_elem_bytes,
+                                     (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * g.head_dim * kv_elem_bytes,
+                                     (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
             }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
@@ -5285,7 +5368,7 @@ HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int con
     const int chunk = std::max(8, std::min(batch > 0 ? batch : 512, 4096));
     s->max_batch = chunk;
     if (!load(gguf_path, s->model, err, false, /*skip_io_weights=*/true)) return nullptr;
-    s->engine.init(s->model, ctx, chunk, 1, false);
+    s->engine.init(s->model, ctx, chunk, 1, false, /*kv_f16_default=*/true);
     const int torch_dev = env_int("STRATA_HARU_TORCH_DEVICE", 0);
     const double torch_gib = env_gib("STRATA_HARU_TORCH_RESERVE_GIB", 14.5);
     const double res_gib = env_gib("STRATA_HARU_RESERVE_GIB", dev == torch_dev ? torch_gib : 1.0);
@@ -5801,6 +5884,165 @@ bool haru_phase1_self_test(std::string& err) {
             return false;
         }
         std::printf("[PASS] Host single-packet D2H + CPU combine + 12KB H2D: max_diff=%.2e\n", h_diff);
+    }
+
+    // ---- Test 5: FP16 KV vs FP32 KV parity (k_attn_prep + k_attn_part + k_attn_merge + k_kv_f16 + rows_mode) ----
+    {
+        const int H = 8, HKV = 2, HD = 256, n_rot = 64;
+        const int ctx = 300, P = 270;   // spans 2 chunks of kChunkCells (256)
+        const int n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
+        const int t0 = P - 4, nt = 4;   // check last 4 query rows across both chunks
+        const float rope_base = 1000000.0f, eps = 1e-6f, scale = 1.0f / std::sqrt((float) HD);
+
+        std::vector<float> h_qg((size_t) P * H * 2 * HD);
+        std::vector<float> h_kx((size_t) P * HKV * HD), h_vx((size_t) P * HKV * HD);
+        std::vector<float> h_qw(HD), h_kw(HD);
+        for (size_t i = 0; i < h_qg.size(); ++i) h_qg[i] = 0.5f * std::sin((double) i * 0.031 + 0.1);
+        for (size_t i = 0; i < h_kx.size(); ++i) {
+            h_kx[i] = 0.5f * std::cos((double) i * 0.027 - 0.2);
+            h_vx[i] = 0.5f * std::sin((double) i * 0.043 + 0.3);
+        }
+        for (int i = 0; i < HD; ++i) {
+            h_qw[i] = 1.0f + 0.1f * std::sin((double) i * 0.07);
+            h_kw[i] = 1.0f + 0.1f * std::cos((double) i * 0.09);
+        }
+
+        float *d_qg = nullptr, *d_kx = nullptr, *d_vx = nullptr, *d_qw = nullptr, *d_kw = nullptr;
+        float *d_q = nullptr, *d_gate = nullptr;
+        float *d_kc32 = nullptr, *d_vc32 = nullptr;
+        __half *d_kc16 = nullptr, *d_vc16 = nullptr;
+        __half *d_k16_ref = nullptr, *d_v16_ref = nullptr, *d_k16_new = nullptr, *d_v16_new = nullptr;
+        float *d_pacc = nullptr, *d_pm = nullptr, *d_pl = nullptr;
+        float *d_out32 = nullptr, *d_out16 = nullptr, *d_out16_rows = nullptr;
+        int32_t *d_pos0 = nullptr, *d_delta = nullptr;
+        int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;
+        void **d_kc_tab = nullptr, **d_vc_tab = nullptr;
+
+        const size_t kv_elem = (size_t) HKV * ctx * HD;
+        const size_t compact_elem = (size_t) HKV * P * HD;
+        CK(cudaMalloc(&d_qg, h_qg.size() * sizeof(float)));
+        CK(cudaMalloc(&d_kx, h_kx.size() * sizeof(float)));
+        CK(cudaMalloc(&d_vx, h_vx.size() * sizeof(float)));
+        CK(cudaMalloc(&d_qw, HD * sizeof(float)));
+        CK(cudaMalloc(&d_kw, HD * sizeof(float)));
+        CK(cudaMalloc(&d_q, (size_t) P * H * HD * sizeof(float)));
+        CK(cudaMalloc(&d_gate, (size_t) P * H * HD * sizeof(float)));
+        CK(cudaMalloc(&d_kc32, kv_elem * sizeof(float)));
+        CK(cudaMalloc(&d_vc32, kv_elem * sizeof(float)));
+        CK(cudaMalloc(&d_kc16, kv_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_vc16, kv_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_k16_ref, compact_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_v16_ref, compact_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_k16_new, compact_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_v16_new, compact_elem * sizeof(__half)));
+        CK(cudaMalloc(&d_pacc, (size_t) nt * H * n_chunk * HD * sizeof(float)));
+        CK(cudaMalloc(&d_pm, (size_t) nt * H * n_chunk * sizeof(float)));
+        CK(cudaMalloc(&d_pl, (size_t) nt * H * n_chunk * sizeof(float)));
+        CK(cudaMalloc(&d_out32, (size_t) P * H * HD * sizeof(float)));
+        CK(cudaMalloc(&d_out16, (size_t) P * H * HD * sizeof(float)));
+        CK(cudaMalloc(&d_out16_rows, (size_t) P * H * HD * sizeof(float)));
+        CK(cudaMalloc(&d_pos0, sizeof(int32_t)));
+        CK(cudaMalloc(&d_delta, sizeof(int32_t)));
+        CK(cudaMalloc(&d_rcell, (size_t) P * sizeof(int32_t)));
+        CK(cudaMalloc(&d_rslot, (size_t) P * sizeof(int32_t)));
+        CK(cudaMalloc(&d_rdelta, (size_t) P * sizeof(int32_t)));
+        CK(cudaMalloc(&d_kc_tab, 2 * sizeof(void*)));
+        CK(cudaMalloc(&d_vc_tab, 2 * sizeof(void*)));
+
+        const int32_t h_zero = 0;
+        CK(cudaMemcpyAsync(d_qg, h_qg.data(), h_qg.size() * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_kx, h_kx.data(), h_kx.size() * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_vx, h_vx.data(), h_vx.size() * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_qw, h_qw.data(), HD * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_kw, h_kw.data(), HD * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_pos0, &h_zero, sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_delta, &h_zero, sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+
+        RowSel rs_none;
+        // FP32 KV path
+        k_attn_prep<float><<<dim3(H + HKV, P), kThreads, 0, st0>>>(
+            d_qg, d_kx, d_vx, d_qw, d_kw, d_q, d_gate, d_kc32, d_vc32,
+            H, HKV, HD, n_rot, d_pos0, ctx, rope_base, eps, d_delta, nullptr, rs_none);
+        k_kv_f16<float><<<grid1((int64_t) compact_elem), kThreads, 0, st0>>>(
+            d_kc32, d_vc32, d_k16_ref, d_v16_ref, ctx, P, HD, HKV);
+        k_attn_part<float><<<dim3(n_chunk, nt * H), kChunkCells, 0, st0>>>(
+            d_q, d_kc32, d_vc32, d_pos0, t0, H, HKV, ctx, scale, n_chunk, d_pacc, d_pm, d_pl, rs_none);
+        k_attn_merge<<<nt * H, HD, 0, st0>>>(d_pacc, d_pm, d_pl, d_gate, d_pos0, t0, H, n_chunk, d_out32, rs_none);
+
+        // FP16 KV path
+        k_attn_prep<__half><<<dim3(H + HKV, P), kThreads, 0, st0>>>(
+            d_qg, d_kx, d_vx, d_qw, d_kw, d_q, d_gate, d_kc16, d_vc16,
+            H, HKV, HD, n_rot, d_pos0, ctx, rope_base, eps, d_delta, nullptr, rs_none);
+        k_kv_f16<__half><<<grid1((int64_t) compact_elem), kThreads, 0, st0>>>(
+            d_kc16, d_vc16, d_k16_new, d_v16_new, ctx, P, HD, HKV);
+        k_attn_part<__half><<<dim3(n_chunk, nt * H), kChunkCells, 0, st0>>>(
+            d_q, d_kc16, d_vc16, d_pos0, t0, H, HKV, ctx, scale, n_chunk, d_pacc, d_pm, d_pl, rs_none);
+        k_attn_merge<<<nt * H, HD, 0, st0>>>(d_pacc, d_pm, d_pl, d_gate, d_pos0, t0, H, n_chunk, d_out16, rs_none);
+
+        // FP16 KV rows_mode path (slot 1 points to d_kc16/d_vc16)
+        std::vector<int32_t> h_rcell(P), h_rslot(P, 1), h_rdelta(P, 0);
+        for (int i = 0; i < P; ++i) h_rcell[i] = i;
+        void* h_kc_tab[2] = {nullptr, static_cast<void*>(d_kc16)};
+        void* h_vc_tab[2] = {nullptr, static_cast<void*>(d_vc16)};
+        CK(cudaMemcpyAsync(d_rcell, h_rcell.data(), (size_t) P * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_rslot, h_rslot.data(), (size_t) P * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_rdelta, h_rdelta.data(), (size_t) P * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_kc_tab, h_kc_tab, 2 * sizeof(void*), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_vc_tab, h_vc_tab, 2 * sizeof(void*), cudaMemcpyHostToDevice, st0));
+        RowSel rs_rows;
+        rs_rows.cell = d_rcell;
+        rs_rows.slot = d_rslot;
+        rs_rows.delta = d_rdelta;
+        rs_rows.kc = d_kc_tab;
+        rs_rows.vc = d_vc_tab;
+        k_attn_part<__half><<<dim3(n_chunk, nt * H), kChunkCells, 0, st0>>>(
+            d_q, nullptr, nullptr, d_pos0, t0, H, HKV, ctx, scale, n_chunk, d_pacc, d_pm, d_pl, rs_rows);
+        k_attn_merge<<<nt * H, HD, 0, st0>>>(d_pacc, d_pm, d_pl, d_gate, d_pos0, t0, H, n_chunk, d_out16_rows, rs_rows);
+
+        const size_t out_off = (size_t) t0 * H * HD;
+        const size_t out_cnt = (size_t) nt * H * HD;
+        std::vector<float> h_out32(out_cnt), h_out16(out_cnt), h_out16_rows(out_cnt);
+        std::vector<uint16_t> h_k16_ref(compact_elem), h_v16_ref(compact_elem);
+        std::vector<uint16_t> h_k16_new(compact_elem), h_v16_new(compact_elem);
+        CK(cudaMemcpyAsync(h_out32.data(), d_out32 + out_off, out_cnt * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_out16.data(), d_out16 + out_off, out_cnt * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_out16_rows.data(), d_out16_rows + out_off, out_cnt * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_k16_ref.data(), d_k16_ref, compact_elem * sizeof(uint16_t), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_v16_ref.data(), d_v16_ref, compact_elem * sizeof(uint16_t), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_k16_new.data(), d_k16_new, compact_elem * sizeof(uint16_t), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_v16_new.data(), d_v16_new, compact_elem * sizeof(uint16_t), cudaMemcpyDeviceToHost, st0));
+        CK(cudaStreamSynchronize(st0));
+
+        double max_diff_attn = 0.0, max_diff_rows = 0.0;
+        for (size_t i = 0; i < out_cnt; ++i) {
+            max_diff_attn = std::max(max_diff_attn, (double) std::fabs(h_out32[i] - h_out16[i]));
+            max_diff_rows = std::max(max_diff_rows, (double) std::fabs(h_out16[i] - h_out16_rows[i]));
+        }
+        size_t kv_f16_mismatches = 0;
+        for (size_t i = 0; i < compact_elem; ++i) {
+            if (h_k16_ref[i] != h_k16_new[i] || h_v16_ref[i] != h_v16_new[i]) ++kv_f16_mismatches;
+        }
+
+        CK(cudaFree(d_qg)); CK(cudaFree(d_kx)); CK(cudaFree(d_vx)); CK(cudaFree(d_qw)); CK(cudaFree(d_kw));
+        CK(cudaFree(d_q)); CK(cudaFree(d_gate));
+        CK(cudaFree(d_kc32)); CK(cudaFree(d_vc32)); CK(cudaFree(d_kc16)); CK(cudaFree(d_vc16));
+        CK(cudaFree(d_k16_ref)); CK(cudaFree(d_v16_ref)); CK(cudaFree(d_k16_new)); CK(cudaFree(d_v16_new));
+        CK(cudaFree(d_pacc)); CK(cudaFree(d_pm)); CK(cudaFree(d_pl));
+        CK(cudaFree(d_out32)); CK(cudaFree(d_out16)); CK(cudaFree(d_out16_rows));
+        CK(cudaFree(d_pos0)); CK(cudaFree(d_delta));
+        CK(cudaFree(d_rcell)); CK(cudaFree(d_rslot)); CK(cudaFree(d_rdelta));
+        CK(cudaFree(d_kc_tab)); CK(cudaFree(d_vc_tab));
+
+        if (max_diff_attn >= 2e-3 || max_diff_rows > 0.0 || kv_f16_mismatches != 0) {
+            err = "FP16 KV parity mismatch: max_diff_attn=" + std::to_string(max_diff_attn) +
+                  " max_diff_rows=" + std::to_string(max_diff_rows) +
+                  " k_kv_f16_mismatches=" + std::to_string(kv_f16_mismatches);
+            CK(cudaStreamDestroy(st0));
+            return false;
+        }
+        std::printf("[PASS] FP16 KV vs FP32 KV (k_attn_prep + k_attn_part + k_kv_f16 + rows_mode): "
+                    "max_diff=%.2e rows_diff=%.2e kv_f16_mismatches=%zu\n",
+                    max_diff_attn, max_diff_rows, kv_f16_mismatches);
     }
 
     CK(cudaStreamDestroy(st0));
