@@ -317,14 +317,9 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
             float ww[G];
 #pragma unroll
-            for (int gi = 0; gi < G / 4; ++gi) {
-                const float4 wi = w4[gi];
-                ww[gi * 4 + 0] = wi.x; ww[gi * 4 + 1] = wi.y;
-                ww[gi * 4 + 2] = wi.z; ww[gi * 4 + 3] = wi.w;
-            }
+            for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 a[0][h] = fmaf(ww[h], v0, a[0][h]);

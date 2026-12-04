@@ -90,6 +90,28 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
             }
             mmvf_chk_note(acc, acc2, (int) blockIdx.x, t, n_in);
         }
+    } else if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        // 4 passes of one weight pair each (256 * 4 * 2 = 2048), constant trip count.
+        uint32_t wv[4];
+        float2 xv[4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
+        }
+        if (fast == 2) {
+            float acc2 = 0.0f;
+            for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+                const uint32_t weight = *(const volatile uint32_t*) (weights2 + pair);
+                const volatile float* ip = reinterpret_cast<const volatile float*>(inputs2 + pair);
+                const float2 input = make_float2(ip[0], ip[1]);
+                acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
+                acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
+            }
+            mmvf_chk_note(acc, acc2, (int) blockIdx.x, t, n_in);
+        }
     } else
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         const uint32_t weight = weights2[pair];
@@ -151,6 +173,44 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         for (int qq = 0; qq < 5; ++qq) {
             uint32_t weight;
             if constexpr (PRE >= 5) weight = wpre[qq];
+            else weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, xin[k][qq].y, acc[k]);
+                }
+            }
+        }
+        if (fast == 2) {
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    float acc2 = 0.0f;
+                    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+                        const uint32_t weight = *(const volatile uint32_t*) (weights2 + pair);
+                        const volatile float* ip = reinterpret_cast<const volatile float*>(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                        const float2 input = make_float2(ip[0], ip[1]);
+                        acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
+                        acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
+                    }
+                    mmvf_chk_note(acc[k], acc2, (int) blockIdx.x, t, n_in);
+                }
+            }
+        }
+    } else if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+        // 4 passes of one weight pair each (256 * 4 * 2 = 2048), constant trip count.
+        float2 xin[NT][4];
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+#pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            uint32_t weight;
+            if constexpr (PRE >= 4) weight = wpre[qq];
             else weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll

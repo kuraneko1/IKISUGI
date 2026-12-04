@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -113,8 +114,25 @@ inline int i8_tile_two_blocks(int tm, std::size_t bytes2, std::size_t bytes3, st
 /// at 40 entries (2,048 tokens) 1.38 -> 1.22 (slower), at 160 (8,192) 0.95 -> 0.96 (IQ3_S), 0.95 -> 0.94 (IQ3_XXS), 0.90 -> 0.94 (IQ2_S), at 508 (26,000) 0.82 -> 0.86,
 /// 0.83 -> 0.84, 0.82 -> 0.89; output hashes equal at every size.
 inline constexpr int64_t kI8hMinAvg = 160;
-/// The Volta pick: tile 5 from kI8hMinAvg entries on average when the formats have it (`h_ok`), else the two-block tile of i8_tile_two_blocks.
-inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_ok && avg >= kI8hMinAvg ? 5 : two_block_tile; }
+/// STRATA_I8H_MIN_AVG read as the minimum average entries per expert for Volta's tile 5 (`i8h_volta.cuh`): unset/invalid keeps `default_min` (kI8hMinAvg = 160).
+inline int64_t i8h_min_avg_parse(const char* text, int64_t default_min = kI8hMinAvg) {
+    if (text == nullptr || text[0] == '\0' || text[0] < '0' || text[0] > '9') return default_min;
+    int64_t v = 0;
+    for (const char* p = text; *p >= '0' && *p <= '9'; ++p) {
+        v = v * 10 + (*p - '0');
+        if (v > 100000) break;
+    }
+    return v;
+}
+/// Effective minimum average entries per expert for Volta tile 5 (STRATA_I8H_MIN_AVG, read once; defaults to kI8hMinAvg = 160).
+inline int64_t i8h_min_avg_effective() {
+    static const int64_t v = i8h_min_avg_parse(std::getenv("STRATA_I8H_MIN_AVG"), kI8hMinAvg);
+    return v;
+}
+/// The Volta pick: tile 5 from `min_avg` entries on average (defaults to STRATA_I8H_MIN_AVG or kI8hMinAvg) when the formats have it (`h_ok`), else the two-block tile of i8_tile_two_blocks.
+inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok, int64_t min_avg = i8h_min_avg_effective()) {
+    return h_ok && avg >= min_avg ? 5 : two_block_tile;
+}
 /// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
 inline bool i8_volta_rule_on(int state) { return state != 0; }
 

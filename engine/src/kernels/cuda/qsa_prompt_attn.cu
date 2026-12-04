@@ -1494,24 +1494,28 @@ __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint3
 #endif
 }
 
+constexpr int RB70 = (G + 7) / 8;
+constexpr int G70 = RB70 * 8;
+static_assert(RB70 >= 1 && G70 <= 16 && G <= G70, "prompt_attn_v70: G70 must pad G to 8 or 16 rows");
+
 template <int KV_MODE>
 struct Smem70 {
     using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
-    __half qh[16][QS];
-    __half ql[16][QS];
+    __half qh[G70][QS];
+    __half ql[G70][QS];
     KElem k[CH][KROW];
     VElem v[CH][VROW];
     float ks[CH][4];
     float vs[CH][4];
-    float part[4][16][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
-    float s[16][CH + 4];         // the chunk's probabilities
+    float part[4][G70][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
+    float s[G70][CH + 4];         // the chunk's probabilities
     float qmax[THREADS / 32];
-    float alpha[16];
-    float lsum[16];
-    float mrow[16];
+    float alpha[G70];
+    float lsum[G70];
+    float mrow[G70];
     long long row[2][CH];        // double-buffered pool rows: the next chunk's lookups hide under p.v
 };
 
@@ -1546,18 +1550,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int i = t; i < 16 * HD; i += THREADS) {
+    for (int i = t; i < G70 * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
         S.qh[h][d] = hi;
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < G70) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
 
-    float acc[2][2][8];
+    float acc[RB70][2][8];
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1672,9 +1676,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         // accumulate, and in one chain behind the hi products most of the lo half was lost (error vs FP64 at 32K
         // 5.1e-6 -> 2.3e-6, the FP32 kernel's level). The same for p.v below.
         {
-            float tg[2][8], tgl[2][8];
+            float tg[RB70][8], tgl[RB70][8];
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
             const int cell_b = qp * 8 + jj;
@@ -1692,7 +1696,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                     b1 = raw.y;
                 }
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RB70; ++rb) {
                     const uint2 ah = *reinterpret_cast<const uint2*>(&S.qh[rb * 8 + jj][d0]);
                     const uint2 al = *reinterpret_cast<const uint2*>(&S.ql[rb * 8 + jj][d0]);
                     mma884(tg[rb], ah.x, ah.y, b0, b1);
@@ -1700,7 +1704,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
@@ -1713,33 +1717,35 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         {
             constexpr int PER = CH / 8;
             const int r = t >> 3, sub = t & 7;
-            float x[PER], mx = -INFINITY;
+            if (r < G70) {
+                float x[PER], mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                const int c = sub * PER + j;
-                const float sum4 = ((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c];
-                x[j] = c < nh ? sum4 * qdown : -INFINITY;
-                mx = fmaxf(mx, x[j]);
-            }
+                for (int j = 0; j < PER; ++j) {
+                    const int c = sub * PER + j;
+                    const float sum4 = ((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c];
+                    x[j] = c < nh ? sum4 * qdown : -INFINITY;
+                    mx = fmaxf(mx, x[j]);
+                }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float m_old = S.mrow[r];
-            const float m_new = fmaxf(m_old, mx);
-            float sum = 0.0f;
+                for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                const float m_old = S.mrow[r];
+                const float m_new = fmaxf(m_old, mx);
+                float sum = 0.0f;
 #pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * PER + j] = e;
-                sum += e;
-            }
+                for (int j = 0; j < PER; ++j) {
+                    const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                    S.s[r][sub * PER + j] = e;
+                    sum += e;
+                }
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            __syncwarp();
-            if (sub == 0) {
-                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
-                S.alpha[r] = a;
-                S.lsum[r] = fmaf(S.lsum[r], a, sum);
-                S.mrow[r] = m_new;
+                for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                __syncwarp();
+                if (sub == 0) {
+                    const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                    S.mrow[r] = m_new;
+                }
             }
         }
         __syncthreads();
@@ -1753,9 +1759,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
-            float tmp[2][2][8], tmpl[2][2][8];   // the hi and lo halves of p in separate chains (see the scores)
+            float tmp[RB70][2][8], tmpl[RB70][2][8];   // the hi and lo halves of p in separate chains (see the scores)
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1766,9 +1772,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 float w[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e) w[e] = S.vs[c0 + e][warp] * vup;
-                uint2 ah[2], al[2];
+                uint2 ah[RB70], al[RB70];
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RB70; ++rb) {
                     const float4 pv = *reinterpret_cast<const float4*>(&S.s[rb * 8 + jj][c0]);
                     const float p0 = pv.x * w[0], p1 = pv.y * w[1], p2 = pv.z * w[2], p3 = pv.w * w[3];
                     ah[rb].x = pack_h2(p0, p1);
@@ -1794,14 +1800,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         b1 = *reinterpret_cast<const uint32_t*>(&h1);
                     }
 #pragma unroll
-                    for (int rb = 0; rb < 2; ++rb) {
+                    for (int rb = 0; rb < RB70; ++rb) {
                         mma884(tmp[rb][nt], ah[rb].x, ah[rb].y, b0, b1);
                         mma884(tmpl[rb][nt], al[rb].x, al[rb].y, b0, b1);
                     }
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < RB70; ++rb) {
                 float a_[2];
                 a_[0] = S.alpha[rb * 8 + crow];
                 a_[1] = S.alpha[rb * 8 + crow + 2];
@@ -1826,7 +1832,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     }
     __syncthreads();
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int row = rb * 8 + crow + 2 * h;

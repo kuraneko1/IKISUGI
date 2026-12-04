@@ -563,25 +563,26 @@ __global__ void __launch_bounds__(THREADS) gr_up_wide_kernel(GrMulti m) {
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp: row r = warp + WARPS i -> stream i / 2
-    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");   // the tail of 8 chunks (LR == 320) is checked where the kernel is launched (up75_on)
+    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4, "geometry");   // LR == 320 (8-chunk tail) or LR == 256 (no tail) is checked where the kernel is launched (up75_on)
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    const int tj = lane & 7, ti = lane >> 3;       // tail: chunk 32 + tj of row 4 b + ti
+    [[maybe_unused]] const int tj = lane & 7, ti = lane >> 3;       // tail (LR == 320): chunk 32 + tj of row 4 b + ti
     float mine[RPW];
 #pragma unroll
     for (int i = 0; i < RPW; ++i) mine[i] = 0.0f;
 #pragma unroll
     for (int bt = 0; bt < 2; ++bt) {               // two batches of 4 rows: 4 loads in flight, registers for 4 blocks
-        uint4 wa[4], wt;
+        uint4 wa[4];
+        [[maybe_unused]] uint4 wt{};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int r = 4 * bt + i, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wa[i] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + lane);
         }
-        {
+        if constexpr (LR == 320) {
             const int r = 4 * bt + ti, c = r >> 1, dd = warp + WARPS * (r & 1), row = c * N + d0 + dd;
             wt = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) row * LR) + 32 + tj);
         }
@@ -592,16 +593,23 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 #pragma unroll 1
         for (int k = 0; k < T; ++k) {
             const float4* la = reinterpret_cast<const float4*>(lo[k] + lane * 8);
-            const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
-            const float tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            [[maybe_unused]] float tb = 0.0f;
+            if constexpr (LR == 320) {
+                const float4* lb = reinterpret_cast<const float4*>(lo[k] + (32 + tj) * 8);
+                tb = dot8u(unpack8(wt), lb[0], lb[1]);
+            }
             const float4 x0 = la[0], x1 = la[1];
             float p[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
-                float acc = dot8u(unpack8(wa[i]), x0, x1);
-                if (lane < 8) acc += b;
-                p[i] = acc;
+                if constexpr (LR == 320) {
+                    const float b = __shfl_sync(0xffffffffu, tb, i * 8 + tj);
+                    float acc = dot8u(unpack8(wa[i]), x0, x1);
+                    if (lane < 8) acc += b;
+                    p[i] = acc;
+                } else {
+                    p[i] = dot8u(unpack8(wa[i]), x0, x1);
+                }
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
@@ -1546,7 +1554,7 @@ bool qfuse_hc_local() {
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
-    if (LR != 320) return false;   // the kernel holds the row's last 8 chunks 4 rows to a uint4: a tail of exactly 8 chunks
+    if (LR != 320 && LR != 256) return false;   // LR == 320: 8-chunk tail 4 rows to a uint4; LR == 256: 32 chunks, no tail
 #if defined(__HIPCC__)
     return false;
 #else
@@ -3556,23 +3564,26 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     // (C) the up projection, a thread pair per row (block b: columns 32 b .. 32 b + 31 of all four streams), then the
     // epilogue as gr_up_kernel
     {
+        constexpr int HALF_LR = LR / 2;
+        constexpr int HALF_U4 = HALF_LR / 8;                // 20 for LR=320, 16 for LR=256
+        constexpr int BATCH = (HALF_U4 % 5 == 0) ? 5 : 4;   // 5 for LR=320 (4x5), 4 for LR=256 (4x4)
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * HALF_U4;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
 #pragma unroll 1
-        for (int j0 = 0; j0 < 20; j0 += 5) {   // five chunks a batch (all twenty at once costs registers)
-            uint4 w[5];
+        for (int j0 = 0; j0 < HALF_U4; j0 += BATCH) {   // BATCH chunks a batch (all at once costs registers)
+            uint4 w[BATCH];
 #pragma unroll
-            for (int q = 0; q < 5; ++q) w[q] = __ldg(w4u + j0 + q);
+            for (int q = 0; q < BATCH; ++q) w[q] = __ldg(w4u + j0 + q);
 #pragma unroll
-            for (int q = 0; q < 5; ++q)
+            for (int q = 0; q < BATCH; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
+                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * HALF_LR] + (j0 + q) * 8);
+                    else v[k] += dot8(w[q], &lo[k][uh * HALF_LR] + (j0 + q) * 8);
                 }
         }
         float acc[T];
@@ -3654,7 +3665,7 @@ bool env_on() {
 }  // namespace
 
 void fused_gr_persist_init() {
-    if constexpr (LR != 320) return;   // persist_kernel up-projection is specialized for LR=320 (20 uint4/half)
+    if constexpr ((LR != 320 && LR != 256) || hcp::SPS % 4 != 0) return;   // persist_kernel up-projection: LR=320 (20 uint4/half) or LR=256 (16 uint4/half), SPS multiple of 4
     if (!hcp::env_on()) return;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -3784,14 +3795,14 @@ void fused_gr_persist_init() {
         return;
     }
     if (max_t == 0) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: 80 blocks are not resident at once on %d "
-                             "multiprocessors (the check timed out)\n", dev, mp);
+        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: %d blocks are not resident at once on %d "
+                             "multiprocessors (the check timed out)\n", dev, hcp::NB, mp);
         return;
     }
     st.max_t = max_t;
     std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
-                         "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
-                         "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
+                         "persistent kernel (%d blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
+                         "the check; checked against the default read, max relative difference %.2g)\n", dev, hcp::NB, mp, max_t,
                  timeouts, worst);
 }
 

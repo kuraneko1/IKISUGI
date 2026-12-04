@@ -731,6 +731,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 
     // Qwen4 GGUFs (e.g. Qwen4-35B-A3B) include an in-file MTP block in block_count (41 = 40 trunk + 1 nextn)
     // and declare qwen4exp.nextn_predict_layers = 1. Subtract it so g.n_layers is the trunk layer count.
+    g.n_mtp_layers = 0;
     if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
         if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
             return p + "nextn_predict_layers is not an integer";
@@ -782,8 +783,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         const uint64_t total_layers = (uint64_t) (g.n_layers + g.n_mtp_layers);
         if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != total_layers) ||
             v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(total_layers) +
-                   " layers";
+            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+                   " trunk layers (or " + std::to_string(total_layers) + " total blocks)";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
