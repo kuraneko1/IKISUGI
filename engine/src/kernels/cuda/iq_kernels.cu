@@ -1988,6 +1988,43 @@ __device__ __forceinline__ void row_dot_q5k_144_sub8_ktile(const uint8_t* kt_bas
     }
 }
 
+
+// Linear sequential 8-lane sub-warp row dot for Q8_0 (TD == 8, n_ff == 512: 16 blocks of 32 values/row, 2 blocks/lane):
+// loads each 34-byte block_q8_0 ONCE across all n tokens (4x fewer d loads/fp32 muls than VDR_Q8_0=2), 0 spills.
+template<int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot_q8_0_16_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                     int t, float (&s)[NC]) {
+    const block_q8_0* bw = reinterpret_cast<const block_q8_0*>(row);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    auto accum_blk = [&](int k) {
+        const block_q8_0* b = bw + k;
+        const float d0 = __half2float(b->d);
+        int q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = get_int_b2(b->qs, i);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const block_q8_1* bx = x + off[c] + k;
+                int sumi = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sumi = ggml_cuda_dp4a(q[i], get_int_b4(bx->qs, i), sumi);
+                s[c] += d0 * __low2float(bx->ds) * (float) sumi;
+            }
+        }
+    };
+    accum_blk(t);
+    accum_blk(t + 8);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
 // Linear sequential 8-lane sub-warp row dot for Q8_0 (TD == 8, n_ff == 1152: 36 blocks of 32 values/row):
 // loads each 34-byte block_q8_0 ONCE across all n tokens (4x fewer d loads/fp32 muls than VDR_Q8_0=2), 0 spills.
 template<int NC, bool EXACT_N = false>
@@ -5534,6 +5571,62 @@ __global__ void __launch_bounds__(256, 4) native_gu_q5k_72_situ_q8_1_kernel(
     }
 }
 
+
+// Standalone zero-spill Q8_0 (type 8) down kernel for n_ff == 512 (16 blocks, 8 lanes/row, 32 rows/block, SMEM hq).
+__global__ void __launch_bounds__(256, 4) native_down_q8_0_16_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ uint32_t s_hq_buf[GRP_NC * 16 * 9];
+    const int r = (int) blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int t = threadIdx.x & 7;
+    const bool valid_r = (r < L.n_embd);
+    const int r_c = valid_r ? r : 0;
+    const size_t w_off = L.down_off + (size_t) r_c * L.d_row;
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const float sd = L.tail_off ? ((const float*) (grp_ptr[g] + L.tail_off))[2] : 1.0f;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+            const int words = n * (16 * 9);
+            if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+            for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+            iq_sync_lds();
+            if (valid_r) {
+                if (n == 1) {
+                    const int off1[1] = { 0 };
+                    float s1[1];
+                    row_dot_q8_0_16_sub8<1, true>(wr, s_hq, off1, 1, t, s1);
+                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0] * sd;
+                } else if (n == 2) {
+                    const int off2[2] = { 0, 16 };
+                    float s2[2];
+                    row_dot_q8_0_16_sub8<2, true>(wr, s_hq, off2, 2, t, s2);
+                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = ((t == 0) ? s2[0] : s2[1]) * sd;
+                } else if (n == 3) {
+                    const int off3[3] = { 0, 16, 32 };
+                    float s3[3];
+                    row_dot_q8_0_16_sub8<3, true>(wr, s_hq, off3, 3, t, s3);
+                    if (t < 3) out[(size_t) ent_dst[e + t] * L.n_embd + r] = ((t == 0) ? s3[0] : (t == 1) ? s3[1] : s3[2]) * sd;
+                } else {
+                    const int off4[4] = { 0, 16, 32, 48 };
+                    float s4[4];
+                    row_dot_q8_0_16_sub8<4, true>(wr, s_hq, off4, 4, t, s4);
+                    if (t < 4) {
+                        const float v = (t == 0) ? s4[0] : (t == 1) ? s4[1] : (t == 2) ? s4[2] : s4[3];
+                        out[(size_t) ent_dst[e + t] * L.n_embd + r] = v * sd;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Standalone zero-spill Q8_0 (type 8) down kernel for n_ff == 1152 (36 blocks, 8 lanes/row, 32 rows/block, SMEM hq).
 template <bool KTILE = false>
 __global__ void __launch_bounds__(256, 4) native_down_q8_0_36_kernel(
@@ -5724,6 +5817,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         }
     }
     if constexpr (TD == 8) {
+        if (!g_old_kernels && !g_no_sub16_gu && !L.q8_0_ktile && L.n_ff == 512) {
+            const dim3 g32((unsigned) ((L.n_embd + 31) / 32), grid.y);
+            native_down_q8_0_16_kernel<<<g32, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
         if (((!g_old_kernels && !g_no_sub16_gu) || L.q8_0_ktile) && L.n_ff == 1152) {
             const dim3 g32((unsigned) ((L.n_embd + 31) / 32), grid.y);
             if (L.q8_0_ktile) {
