@@ -394,6 +394,11 @@ public:
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err);
 
+    /// Per-layer Logit Lens (--logit-lens): after run(), project captured residuals for rows [row0, row0 + n_rows)
+    /// across all stages in the chain and append JSONL records. Call only for accepted decoded rows (after any
+    /// STOP/follow/cap filtering) so warmup, prompt, and rejected draft rows are excluded.
+    void logit_lens_write(int row0, int n_rows, const int32_t* tokens, int64_t pos0, const int32_t* out);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -711,6 +716,17 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+    // Logit Lens probe (--logit-lens PATH): captures full 4-stream residual R after every layer (and post-PLE)
+    // per stage, then gathers across stages and projects through output_hc_* + lm_head on the final stage.
+    bool ll_on_ = false;
+    int ll_ple_slot_ = -1;                        ///< local slot index for "L1_ple" if this stage runs layer-1 PLE
+    std::vector<int> ll_layer_slot_;              ///< layer -> local slot index, or -1
+    std::vector<std::string> ll_slot_labels_;     ///< local slot labels in capture order
+    float* ll_dev_ = nullptr;                     ///< [max_t][n_local_slots][hc * n_embd] on device_
+    float* ll_proj_R_ = nullptr;                  ///< [hc * n_embd] scratch on final stage for lm_head_mix
+    float* ll_proj_mixed_ = nullptr;              ///< [n_embd] scratch on final stage for lm_head
+    float* ll_proj_logits_ = nullptr;             ///< [n_vocab] scratch on final stage for lm_head
+    bool ll_owner_ = false;                       ///< true on stage 0 (lb_ == 0) when logit-lens is enabled
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()

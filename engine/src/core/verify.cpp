@@ -11,6 +11,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/logit_lens.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -782,6 +783,13 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
+    if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_) {
+        const OnDevice on_ll(device_);
+        if (ll_dev_) cudaFree(ll_dev_);
+        if (ll_proj_R_) cudaFree(ll_proj_R_);
+        if (ll_proj_mixed_) cudaFree(ll_proj_mixed_);
+        if (ll_proj_logits_) cudaFree(ll_proj_logits_);
+    }
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
@@ -907,6 +915,121 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
         std::fwrite(src + (size_t) t * per, sizeof(float), per, tap_file_);
     }
     std::fflush(tap_file_);
+}
+
+void Verifier::logit_lens_write(int row0, int n_rows, const int32_t* tokens, int64_t pos0, const int32_t* out) {
+    if (!ll_owner_ || batch_rec_ || g_ == nullptr || row0 < 0 || n_rows <= 0 ||
+        row0 + n_rows > max_t_ || tokens == nullptr || out == nullptr) return;
+    const int64_t HC = g_->hc, N = g_->n_embd, D = HC * N;
+    const LogitLensConfig& cfg = logit_lens_config();
+
+    struct StageSlice {
+        const Verifier* v = nullptr;
+        size_t n_slots = 0;
+        std::vector<float> host;   // [n_rows][n_slots][D]
+    };
+    std::vector<StageSlice> slices;
+    Verifier* last = nullptr;
+    for (Verifier* v = this; v != nullptr; v = v->next_) {
+        if (v->ll_on_ && !v->ll_slot_labels_.empty() && v->ll_dev_ != nullptr) {
+            StageSlice s;
+            s.v = v;
+            s.n_slots = v->ll_slot_labels_.size();
+            s.host.resize((size_t) n_rows * s.n_slots * (size_t) D);
+            const OnDevice on_stage(v->device_);
+            const float* src_dev = v->ll_dev_ + (size_t) row0 * s.n_slots * (size_t) D;
+            const cudaError_t ce = cudaMemcpy(s.host.data(), src_dev, s.host.size() * sizeof(float),
+                                              cudaMemcpyDeviceToHost);
+            if (ce != cudaSuccess) {
+                std::fprintf(stderr, "strata: logit-lens D2H failed on device %d: %s\n",
+                             v->device_, cudaGetErrorString(ce));
+                return;
+            }
+            slices.push_back(std::move(s));
+        }
+        if (v->le_ >= g_->n_layers) {
+            last = v;
+            break;
+        }
+    }
+    if (last == nullptr || last->wt_ == nullptr || last->ss_ == nullptr ||
+        last->ll_proj_R_ == nullptr || last->ll_proj_mixed_ == nullptr || last->ll_proj_logits_ == nullptr) {
+        std::fprintf(stderr, "strata: logit-lens skipped (final stage head buffers unavailable)\n");
+        return;
+    }
+
+    const OnDevice on_last(last->device_);
+    const int64_t V = last->n_vocab_;
+    std::vector<float> logits_host((size_t) V);
+    const float ple_s = strata::kernels::ple_residual_scale();
+
+    const WeightRef* hn = last->wt_->find("output_hc_norm.weight");
+    const WeightRef* hd = last->wt_->find("output_hc_down.weight");
+    const WeightRef* hu = last->wt_->find("output_hc_up.weight");
+    const bool mix_q8 = hn != nullptr && hd != nullptr && hu != nullptr &&
+                        hd->hc_q8 != nullptr && hu->hc_q8 != nullptr &&
+                        last->head_ != nullptr && last->head_->loaded() &&
+                        last->lo_ != nullptr && last->rs_ != nullptr && last->xn_ != nullptr;
+
+    BlockBuffers bb = last->ss_->block;
+    bb.R = last->ll_proj_R_;
+    bb.mixed = last->ll_proj_mixed_;
+
+    for (int t = 0; t < n_rows; ++t) {
+        std::vector<LogitLensLayerSummary> summaries;
+        for (const auto& sl : slices) {
+            for (size_t si = 0; si < sl.n_slots; ++si) {
+                const float* src = sl.host.data() + ((size_t) t * sl.n_slots + si) * (size_t) D;
+                if (cudaMemcpyAsync(last->ll_proj_R_, src, (size_t) D * sizeof(float),
+                                    cudaMemcpyHostToDevice, last->cs_) != cudaSuccess) {
+                    std::fprintf(stderr, "strata: logit-lens H2D failed\n");
+                    return;
+                }
+                std::string perr;
+                bool ok = false;
+                if (mix_q8) {
+                    strata::kernels::FusedGrArgs fa{};
+                    fa.R = last->ll_proj_R_;
+                    fa.R_out = last->ll_proj_R_;
+                    fa.apply = false;
+                    fa.w_norm = (const float*) hn->data;
+                    fa.w_down = (const uint16_t*) hd->data;
+                    fa.w_up = (const uint16_t*) hu->data;
+                    fa.w_inject = nullptr;
+                    fa.q8_down = (const uint8_t*) hd->hc_q8;
+                    fa.q8_up = (const uint8_t*) hu->hc_q8;
+                    fa.eps = 1e-6f;
+                    fa.lo = last->lo_;
+                    fa.rs = last->rs_;
+                    fa.mixed = last->ll_proj_mixed_;
+                    strata::kernels::fused_gr_read_multi(&fa, 1, last->xn_, last->cs_);
+                    ok = last->head_->run(last->ll_proj_mixed_, last->ll_proj_logits_, last->cs_, perr);
+                } else if (last->head_ != nullptr && last->head_->loaded()) {
+                    ok = lm_head_mix(*last->wt_, *last->g_, bb, last->cs_, perr) &&
+                         last->head_->run(last->ll_proj_mixed_, last->ll_proj_logits_, last->cs_, perr);
+                } else {
+                    ok = lm_head(*last->wt_, *last->g_, bb, last->ll_proj_logits_, last->cs_, perr);
+                }
+                if (!ok) {
+                    std::fprintf(stderr, "strata: logit-lens head projection failed at %s: %s\n",
+                                 sl.v->ll_slot_labels_[si].c_str(), perr.c_str());
+                    return;
+                }
+                if (cudaMemcpyAsync(logits_host.data(), last->ll_proj_logits_, (size_t) V * sizeof(float),
+                                    cudaMemcpyDeviceToHost, last->cs_) != cudaSuccess ||
+                    cudaStreamSynchronize(last->cs_) != cudaSuccess) {
+                    std::fprintf(stderr, "strata: logit-lens logits D2H failed\n");
+                    return;
+                }
+                summaries.push_back(logit_lens_summarize(sl.v->ll_slot_labels_[si], logits_host.data(),
+                                                         V, out[t], cfg.top_k));
+            }
+        }
+        if (!logit_lens_write_record(pos0 + t, tokens[t], out[t], ple_s, summaries)) {
+            std::fprintf(stderr, "strata: logit-lens JSONL write failed at pos %lld\n", (long long) (pos0 + t));
+            return;
+        }
+    }
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -1110,6 +1233,43 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_split_host_.assign((size_t) T * nt_all * (size_t) N, 0.0f);
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);
+    }
+    if (logit_lens_config().enabled()) {
+        const LogitLensConfig& ll_cfg = logit_lens_config();
+        ll_slot_labels_.clear();
+        ll_layer_slot_.assign((size_t) g.n_layers, -1);
+        ll_ple_slot_ = -1;
+        for (int l = (int) lb_; l < (int) le_; ++l) {
+            if (l == 1 && ss.ple.ready()) {
+                ll_ple_slot_ = (int) ll_slot_labels_.size();
+                ll_slot_labels_.push_back("L1_ple");
+            }
+            ll_layer_slot_[(size_t) l] = (int) ll_slot_labels_.size();
+            ll_slot_labels_.push_back("L" + std::to_string(l));
+        }
+        const size_t n_slots = ll_slot_labels_.size();
+        if (n_slots > 0) {
+            const size_t bytes = (size_t) T * n_slots * (size_t) HC * (size_t) N * sizeof(float);
+            if (cudaMalloc((void**) &ll_dev_, bytes) != cudaSuccess) {
+                err = "verify: logit-lens device buffer allocation failed";
+                return false;
+            }
+        }
+        if (le_ >= g.n_layers) {
+            if (cudaMalloc((void**) &ll_proj_R_, (size_t) HC * (size_t) N * sizeof(float)) != cudaSuccess ||
+                cudaMalloc((void**) &ll_proj_mixed_, (size_t) N * sizeof(float)) != cudaSuccess ||
+                cudaMalloc((void**) &ll_proj_logits_, (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+                err = "verify: logit-lens head scratch allocation failed";
+                return false;
+            }
+        }
+        if (lb_ == 0) {
+            if (!logit_lens_open(err)) return false;
+            ll_owner_ = true;
+            std::fprintf(stderr, "strata: logit-lens %s: top_k=%d (all %lld layers, L1_ple when PLE enabled)\n",
+                         ll_cfg.path.c_str(), ll_cfg.top_k, (long long) g.n_layers);
+        }
+        ll_on_ = true;
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -1746,6 +1906,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+            }
+            if (ll_on_ && !batch_rec_ && ll_ple_slot_ >= 0) {
+                const size_t n_slots = ll_slot_labels_.size();
+                for (int t = tb; t < te; ++t) {
+                    float* dst = ll_dev_ + ((size_t) t * n_slots + (size_t) ll_ple_slot_) * (size_t) (HC * N);
+                    cudaMemcpyAsync(dst, Rt(t), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                }
             }
             pending = false;
         }
@@ -2701,6 +2868,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
+        }
+        if (ll_on_ && !batch_rec_ && l < (int64_t) ll_layer_slot_.size() && ll_layer_slot_[(size_t) l] >= 0) {
+            const size_t n_slots = ll_slot_labels_.size();
+            const int slot = ll_layer_slot_[(size_t) l];
+            const bool already_written = (l == g.n_layers - 1) ? !fuse_head_gr : cvec().covers(l);
+            for (int t = tb; t < te; ++t) {
+                float* dst = ll_dev_ + ((size_t) t * n_slots + (size_t) slot) * (size_t) (HC * N);
+                if (already_written) {
+                    cudaMemcpyAsync(dst, Rt(t), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                } else {
+                    gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, dst, cs);
+                }
+            }
         }
         return true;
     };

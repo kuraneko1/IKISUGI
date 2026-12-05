@@ -22,6 +22,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -72,7 +73,8 @@ __global__ void broadcast_kernel(const float* value, const float* gate, float* g
 }
 __global__ void conv_residual_kernel(const float* history, const float* normalized,
                                     const uint16_t* weights, const float* hidden,
-                                    const float* gated, float* conv, float* result) {
+                                    const float* gated, float* conv, float* result,
+                                    float ple_scale) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= D) return;
     float sum = 0;
@@ -86,7 +88,9 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
     const float activation = sum / (1.0f + expf(-sum));
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
-    result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
+    const float delta = __fadd_rn(gated[c], activation);
+    result[c] = (ple_scale == 1.0f) ? __fadd_rn(hidden[c], delta)
+                                    : __fadd_rn(hidden[c], __fmul_rn(ple_scale, delta));
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
 // weighted_rms_norm (native_gr_norm.cu) with the gamma row repeating every H rows (one token's H groups)
@@ -156,7 +160,7 @@ __global__ void broadcast_batch_kernel(const float* value, const float* gate, fl
 }
 // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
 __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
-                                           float* hidden, const float* gated, int T) {
+                                           float* hidden, const float* gated, int T, float ple_scale) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= size_t(T) * D) return;
     const int t = int(i / D), c = int(i % D);
@@ -170,7 +174,9 @@ __global__ void conv_residual_batch_kernel(const float* history, const float* no
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
     const float activation = sum / (1.0f + expf(-sum));
-    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
+    const float delta = __fadd_rn(gated[i], activation);
+    hidden[i] = (ple_scale == 1.0f) ? __fadd_rn(hidden[i], delta)
+                                    : __fadd_rn(hidden[i], __fmul_rn(ple_scale, delta));
 }
 // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
 __global__ void history_batch_kernel(float* history, const float* normalized, int T) {
@@ -251,7 +257,8 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
-    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
+    conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result,
+                                             ple_residual_scale());
     launch_check();
 }
 
@@ -267,7 +274,8 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T,
+                                                       ple_residual_scale());
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
 }
@@ -284,7 +292,8 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm, N, NG_RMS_EPS);
-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
+    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T,
+                                                       ple_residual_scale());
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
 }

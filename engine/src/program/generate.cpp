@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/logit_lens.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -797,6 +798,11 @@ struct Options {
     double yarn_beta_slow = 1.0;        ///< --yarn-beta-slow F
     bool native_rope = false;         // pinned text-only CUDA rotary arithmetic
     bool native_ple_postops = false;  // pinned PLE postprojection arithmetic
+    float ple_scale = 1.0f;           // --ple-scale F: residual scale on PLE delta (1.0 = stock, 0.0 = ablate)
+    bool ple_scale_set = false;
+    std::string logit_lens_path;      // --logit-lens PATH: per-layer Logit Lens JSONL output
+    int logit_lens_topk = 10;         // --logit-lens-topk K: top-K entries per layer (1..64)
+    bool logit_lens_topk_set = false;
     bool native_router = false;       // pinned fused 512-expert top-10 router
     bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
     std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
@@ -1203,6 +1209,9 @@ void usage() {
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
+                 "  --ple-scale F        scale factor on the PLE residual delta (1.0 = stock, 0.0 = zero delta)\n"
+                 "  --logit-lens PATH    write per-layer Logit Lens top-K JSONL (supports --serve and --layer-split)\n"
+                 "  --logit-lens-topk K  top-K tokens per layer for --logit-lens (default 10, range 1..64)\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
@@ -3828,6 +3837,31 @@ int main(int argc, char** argv) {
         else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
+        else if (a == "--ple-scale") {
+            const char* raw = next("--ple-scale");
+            char* end = nullptr;
+            errno = 0;
+            const float v = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || errno == ERANGE || !std::isfinite(v)) {
+                std::fprintf(stderr, "strata generate: --ple-scale requires a finite float (got '%s')\n", raw);
+                return 2;
+            }
+            o.ple_scale = v;
+            o.ple_scale_set = true;
+        }
+        else if (a == "--logit-lens") o.logit_lens_path = next("--logit-lens");
+        else if (a == "--logit-lens-topk") {
+            const char* raw = next("--logit-lens-topk");
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || errno == ERANGE || v < 1 || v > 64) {
+                std::fprintf(stderr, "strata generate: --logit-lens-topk must be an integer in 1..64 (got '%s')\n", raw);
+                return 2;
+            }
+            o.logit_lens_topk = (int) v;
+            o.logit_lens_topk_set = true;
+        }
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
@@ -5005,6 +5039,62 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
+    if (!o.ple_scale_set) {
+        if (const char* e = std::getenv("STRATA_PLE_SCALE"); e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const float v = std::strtof(e, &end);
+            if (end == e || *end != '\0' || errno == ERANGE || !std::isfinite(v)) {
+                std::fprintf(stderr, "strata generate: STRATA_PLE_SCALE requires a finite float (got '%s')\n", e);
+                return 2;
+            }
+            o.ple_scale = v;
+            o.ple_scale_set = true;
+        }
+    }
+    if (!std::isfinite(o.ple_scale)) {
+        std::fprintf(stderr, "strata generate: --ple-scale must be finite\n");
+        return 2;
+    }
+    if (o.no_ple && o.ple_scale_set && o.ple_scale != 1.0f) {
+        std::fprintf(stderr, "strata generate: --ple-scale requires PLE enabled (omit --no-ple)\n");
+        return 2;
+    }
+    if (o.logit_lens_path.empty()) {
+        if (const char* e = std::getenv("STRATA_LOGIT_LENS_FILE"); e != nullptr && e[0] != '\0')
+            o.logit_lens_path = e;
+    }
+    if (!o.logit_lens_path.empty() && !o.logit_lens_topk_set) {
+        if (const char* e = std::getenv("STRATA_LOGIT_LENS_TOPK"); e != nullptr && e[0] != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(e, &end, 10);
+            if (end == e || *end != '\0' || errno == ERANGE || v < 1 || v > 64) {
+                std::fprintf(stderr, "strata generate: STRATA_LOGIT_LENS_TOPK must be an integer in 1..64 (got '%s')\n", e);
+                return 2;
+            }
+            o.logit_lens_topk = (int) v;
+        }
+    }
+    if (o.logit_lens_topk < 1 || o.logit_lens_topk > 64) {
+        std::fprintf(stderr, "strata generate: --logit-lens-topk must be in 1..64\n");
+        return 2;
+    }
+    if (!o.logit_lens_path.empty()) {
+        if (o.pipeline_windows > 0) {
+            std::fprintf(stderr, "strata generate: --logit-lens is not supported with --pipeline-windows\n");
+            return 2;
+        }
+        if (o.batch > 1) {
+            std::fprintf(stderr, "strata generate: --logit-lens is not supported with --batch > 1\n");
+            return 2;
+        }
+        if (!o.serve && o.spec > 0) {
+            std::fprintf(stderr, "strata generate: --logit-lens in CLI mode is not supported with --spec > 0 "
+                                 "(use --serve for speculative decode with L1_ple, or --spec 0)\n");
+            return 2;
+        }
+    }
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
@@ -5892,7 +5982,7 @@ int main(int argc, char** argv) {
     strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
     strata::core::layer_set_fast_select(!o.no_fast_select);
     strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                                     o.dump_halves.empty() && !o.stage_timing);
+                                     o.dump_halves.empty() && !o.stage_timing && o.logit_lens_path.empty());
     strata::core::layer_set_native_bf16(o.native_bf16);
     strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
     strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
@@ -5921,6 +6011,16 @@ int main(int argc, char** argv) {
         strata::kernels::mrope_table_set(d_mrope);
     }
     strata::kernels::ple_set_native_postops(o.native_ple_postops);
+    strata::kernels::ple_set_residual_scale(o.ple_scale);
+    if (o.ple_scale != 1.0f) {
+        std::fprintf(stderr, "strata generate: PLE residual scale = %.6g\n", (double) o.ple_scale);
+    }
+    struct LogitLensGuard {
+        ~LogitLensGuard() { strata::core::logit_lens_close(); }
+    } ll_guard;
+    if (!o.logit_lens_path.empty()) {
+        strata::core::logit_lens_set_config({o.logit_lens_path, o.logit_lens_topk});
+    }
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
@@ -10129,6 +10229,11 @@ int main(int argc, char** argv) {
                      "`session_token` instead, which never fills the staging buffer. Drop one of the two.\n");
         return 2;
     }
+    if (o.no_capture && !o.logit_lens_path.empty() && !o.serve) {
+        std::fprintf(stderr,
+                     "strata generate: --logit-lens in CLI mode needs captured `session_loop` (drop --no-capture or use --serve).\n");
+        return 2;
+    }
     if (o.no_capture && !o.dump_halves.empty()) {
         std::fprintf(stderr,
                      "strata generate: --dump-halves is CAPTURED into the layer graphs, so it needs the "
@@ -10232,6 +10337,7 @@ int main(int argc, char** argv) {
     // would otherwise be staged through a pageable bounce buffer on the critical path.
     std::FILE* layer_dump = nullptr;
     float* layer_stage = nullptr;
+    const bool ll_cli_on = !o.logit_lens_path.empty() && !o.serve;
     const size_t layer_floats = (size_t) (g.n_layers + 1) * (size_t) g.hc * (size_t) g.n_embd;
     if (!o.dump_layers.empty()) {
         layer_dump = std::fopen(o.dump_layers.c_str(), "wb");
@@ -10239,6 +10345,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: cannot write %s\n", o.dump_layers.c_str());
             return 1;
         }
+    }
+    if (ll_cli_on && !strata::core::logit_lens_open(err)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return 1;
+    }
+    if (!o.dump_layers.empty() || ll_cli_on) {
         if (cudaHostAlloc((void**) &layer_stage, layer_floats * sizeof(float), cudaHostAllocDefault) !=
             cudaSuccess) {
             std::fprintf(stderr, "strata generate: cannot pin the layer-dump staging buffer\n");
@@ -22199,17 +22311,22 @@ int main(int argc, char** argv) {
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
                 bool eos = false;
-                for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
+                const int ll_row0 = merged ? a : 0;
+                int ll_emitted = 0;
+                for (int i = ll_row0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
+                    ++ll_emitted;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
+                if (ll_emitted > 0 && !o.logit_lens_path.empty())
+                    ver.logit_lens_write(ll_row0, ll_emitted, window.data() + ll_row0, p + ll_row0, outv.data() + ll_row0);
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -23341,7 +23458,7 @@ int main(int argc, char** argv) {
             }
         } else {
             strata::core::doorbell_reset(db);
-            if (tgraph.captured) {
+            if (tgraph.captured && !ll_cli_on) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -23482,6 +23599,33 @@ int main(int argc, char** argv) {
         // separate handling - and the version that "obviously" only samples after the prompt loses exactly one
         // token's worth of conditioning.
         if (pos >= n_prompt - 1) produced.push_back(next);
+        if (ll_cli_on && layer_stage != nullptr && pos >= n_prompt - 1) {
+            const size_t r_elems = (size_t) g.hc * (size_t) g.n_embd;
+            std::vector<float> saved_r(r_elems);
+            std::vector<float> ll_logits((size_t) n_vocab);
+            std::vector<strata::core::LogitLensLayerSummary> summaries;
+            summaries.reserve((size_t) g.n_layers);
+            if (cudaMemcpy(saved_r.data(), ss.R, r_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const float* r_l = layer_stage + (size_t) (l + 1) * r_elems;
+                    if (cudaMemcpyAsync(ss.R, r_l, r_elems * sizeof(float), cudaMemcpyHostToDevice,
+                                        (cudaStream_t) token_stream) != cudaSuccess ||
+                        !run_head(token_stream) ||
+                        cudaMemcpyAsync(ll_logits.data(), d_logits, (size_t) n_vocab * sizeof(float),
+                                        cudaMemcpyDeviceToHost, (cudaStream_t) token_stream) != cudaSuccess ||
+                        cudaStreamSynchronize((cudaStream_t) token_stream) != cudaSuccess) {
+                        std::fprintf(stderr, "strata generate: logit-lens projection failed at layer %lld\n", (long long) l);
+                        break;
+                    }
+                    summaries.push_back(strata::core::logit_lens_summarize(
+                        "L" + std::to_string(l), ll_logits.data(), n_vocab, next, o.logit_lens_topk));
+                }
+                cudaMemcpy(ss.R, saved_r.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice);
+                if (!summaries.empty()) {
+                    strata::core::logit_lens_write_record(pos, (int32_t) tok, next, o.ple_scale, summaries);
+                }
+            }
+        }
         if ((int64_t) produced.size() >= o.max_new) break;
         if (o.stop_eos && pos >= n_prompt - 1 &&
             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) next) != o.eos_ids.end()) break;
@@ -24222,13 +24366,17 @@ int main(int argc, char** argv) {
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
+            int ll_emitted = 0;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
+                ++ll_emitted;
                 if (sfx_on) sfx.append(outv[(size_t) i]);
                 if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
+            if (ll_emitted > 0 && !o.logit_lens_path.empty())
+                ver.logit_lens_write(0, ll_emitted, window.data(), p, outv.data());
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -24401,9 +24549,13 @@ int main(int argc, char** argv) {
     }
     if (layer_dump != nullptr) {
         std::fclose(layer_dump);
-        cudaFreeHost(layer_stage);
         std::printf("%-24s %s (%lld layers + the input x %d streams x %lld per position)\n", "layers dumped",
                     o.dump_layers.c_str(), (long long) g.n_layers, (int) g.hc, (long long) g.n_embd);
+    }
+    if (layer_stage != nullptr) cudaFreeHost(layer_stage);
+    if (!o.logit_lens_path.empty()) {
+        strata::core::logit_lens_close();
+        std::printf("%-24s %s (top_k=%d)\n", "logit-lens dumped", o.logit_lens_path.c_str(), o.logit_lens_topk);
     }
     if (half_dump != nullptr) {
         std::fclose(half_dump);

@@ -41,6 +41,12 @@ bool ple_native_bf16_enabled();
 void ple_set_native_postops(bool enabled);
 bool ple_native_postops_enabled();
 
+/// Scale factor applied to the PLE residual delta `(gated + conv)` before adding to `hidden`
+/// (default 1.0f; 0.0f ablates the PLE contribution while preserving history/graph topology).
+/// Set before session capture; captured graphs retain the configured scale.
+void ple_set_residual_scale(float scale);
+float ple_residual_scale();
+
 /// Weights of the single PLE layer (`ple.layers = [1]`).  `blk.1.*` in the pack.
 ///
 ///   key_codes / key_scales   `ple_key.weight`   S2, [n_embd, hc_dim], code_bias -1, group 64.

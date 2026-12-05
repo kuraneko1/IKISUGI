@@ -37,6 +37,7 @@ namespace {
 constexpr int THREADS = 256;
 bool native_bf16 = false;
 bool native_postops = false;
+float residual_scale = 1.0f;
 
 bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
@@ -165,11 +166,16 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
     out[c] = silu_f(acc);
 }
 
-/// `result = hidden + gated + conv`, elementwise over hc_dim.
+/// `result = hidden + ple_scale * (gated + conv)`, elementwise over hc_dim.
+/// Preserves exact `hidden + gated + conv` arithmetic when `ple_scale == 1.0f`.
 __global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
-                            const float* __restrict__ conv, float* __restrict__ result, int n) {
+                            const float* __restrict__ conv, float* __restrict__ result, int n,
+                            float ple_scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) result[i] = hidden[i] + gated[i] + conv[i];
+    if (i < n) {
+        if (ple_scale == 1.0f) result[i] = hidden[i] + gated[i] + conv[i];
+        else result[i] = hidden[i] + ple_scale * (gated[i] + conv[i]);
+    }
 }
 
 /// `y[o] = sum_i bf16(x[i]) * bf16(w[o*n_in + i])`.  The weight is BF16 and so is the ACTIVATION, which is
@@ -203,6 +209,8 @@ void ple_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 bool ple_native_bf16_enabled() { return native_bf16; }
 void ple_set_native_postops(bool enabled) { native_postops = enabled; }
 bool ple_native_postops_enabled() { return native_postops; }
+void ple_set_residual_scale(float scale) { residual_scale = scale; }
+float ple_residual_scale() { return residual_scale; }
 
 void ple_history_advance(float* hist, const float* normalized, void* stream) {
     if (hist == nullptr || normalized == nullptr)
@@ -350,7 +358,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                                                                          hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE,
                                                                          NG_HIST);
         add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
-                                                                         hc_dim);
+                                                                         hc_dim, residual_scale);
     }
 
     // ---- the intermediates the oracle comparison needs.  `key` is the NORMALISED key, because the source's
