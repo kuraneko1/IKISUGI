@@ -1,5 +1,6 @@
 // src/qwen35/haru_bridge.cpp - C ABI drop-in bridge (`HARU_LLAMA_LIB`) for higurashi-ai/Haru (`haru_llama`).
-// Exports the 6 legacy symbols plus the zero-copy CUDA forward symbol (`haru_llama_forward_cuda`), backed by IKISUGI's
+// Exports the 6 legacy symbols, the zero-copy CUDA forward symbol (`haru_llama_forward_cuda`), and the KV+GDN state
+// snapshot cache symbols (`haru_llama_snapshot_save`, `haru_llama_snapshot_restore`), backed by IKISUGI's
 // `strata::qwen35` CUDA engine.
 #include "strata/qwen35/engine.hpp"
 
@@ -65,6 +66,35 @@ int haru_llama_forward_cuda(void* handle, const void* x_dev, int x_device, int d
         return 1;
     }
     return 0;
+}
+
+int haru_llama_snapshot_save(void* handle, const char* key, int pos) {
+    if (!handle || !key || !*key) {
+        g_last_error = "null or empty argument to haru_llama_snapshot_save";
+        return 1;
+    }
+    std::string err;
+    if (!strata::qwen35::haru_session_snapshot_save(static_cast<strata::qwen35::HaruBridgeSession*>(handle), key, pos,
+                                                    err)) {
+        g_last_error = err.empty() ? "haru_session_snapshot_save failed" : err;
+        return 1;
+    }
+    return 0;
+}
+
+int haru_llama_snapshot_restore(void* handle, const char* key) {
+    if (!handle || !key || !*key) {
+        g_last_error = "null or empty argument to haru_llama_snapshot_restore";
+        return -1;
+    }
+    std::string err;
+    const int rc =
+        strata::qwen35::haru_session_snapshot_restore(static_cast<strata::qwen35::HaruBridgeSession*>(handle), key, err);
+    if (rc < 0) {
+        g_last_error = err.empty() ? "haru_session_snapshot_restore failed" : err;
+        return -1;
+    }
+    return rc;
 }
 
 }  // extern "C"

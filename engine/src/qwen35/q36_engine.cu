@@ -802,6 +802,60 @@ __global__ void k_peer_combine_f32(const float* __restrict__ parts, const float*
     for (int k = 1; k < Kp; ++k) acc = fmaf(wr[k], pr[(size_t) k * n], acc);
     out[(size_t) t * n + i] = acc;
 }
+/// Group routed entries whose expert id is in [e0, e1) into a local double-buffer `buf` where expert x lives at
+/// `buf + (x - e0) * blob`. Entries outside [e0, e1) are skipped. One block, max (e1 - e0) <= 128.
+__global__ void k_group_range(const int32_t* ids, int n_ent, int K_, int e0, int e1, const uint8_t* buf,
+                              unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start,
+                              int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
+    __shared__ int cnt[128], off[128];
+    const int n_loc = e1 - e0;
+    for (int x = threadIdx.x; x < n_loc; x += blockDim.x) cnt[x] = 0;
+    __syncthreads();
+    for (int e = threadIdx.x; e < n_ent; e += blockDim.x) {
+        const int id = ids[e];
+        if (id >= e0 && id < e1) atomicAdd(&cnt[id - e0], 1);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int g = 0, pos = 0;
+        for (int x = 0; x < n_loc; ++x) {
+            off[x] = pos;
+            if (cnt[x] == 0) continue;
+            grp_ptr[g] = (unsigned long long) (buf + (size_t) x * blob);
+            grp_start[g] = pos;
+            pos += cnt[x];
+            ++g;
+        }
+        grp_start[g] = pos;
+        *n_groups = g;
+        for (int e = 0; e < n_ent; ++e) {
+            const int id = ids[e];
+            if (id >= e0 && id < e1) {
+                const int p = off[id - e0]++;
+                ent_dst[p] = e;
+                ent_tok[p] = e / K_;
+            }
+        }
+    }
+}
+/// Peer GPU sub-layer streaming combine: accumulate wts[t*Kp + k] * parts[(t*Kp + k)*n + i] over entries k
+/// whose expert id lies in [e0, e1). Initializes out to 0 when `zero_init` is true (first chunk).
+__global__ void k_peer_combine_range_acc_f32(const float* __restrict__ parts, const float* __restrict__ wts,
+                                             const int32_t* __restrict__ ids, int Kp, int n, int e0, int e1,
+                                             bool zero_init, float* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t* ir = ids + (size_t) t * Kp;
+    const float* wr = wts + (size_t) t * Kp;
+    const float* pr = parts + (size_t) t * Kp * n + i;
+    float acc = zero_init ? 0.0f : out[(size_t) t * n + i];
+    for (int k = 0; k < Kp; ++k) {
+        const int id = ir[k];
+        if (id >= e0 && id < e1) acc = fmaf(wr[k], pr[(size_t) k * n], acc);
+    }
+    out[(size_t) t * n + i] = acc;
+}
 
 /// The GDN conv for T tokens in ONE launch (the prompt): one block per 128-channel head, thread = channel, the
 /// 3-entry history carried in registers across the tokens and written back at the end; SiLU, then the L2 norm of the
@@ -2190,6 +2244,151 @@ struct Engine {
         CK(cudaStreamWaitEvent(st, ev_pout, 0));
         CK(cudaMemcpyPeerAsync(moe_out, dev_main, p_moe_out, dev_peer, (size_t) T * N * sizeof(float), st));
     }
+    // ---- Host-only layer (L.n_slots == 0) sub-layer GPU streaming prefill on dev_peer (STRATA_HARU_STREAM_PF) ----
+    static constexpr int kStreamPfChunk = 64;
+    bool host_blobs_pinned = false;
+    int stream_pf_state = 0;   // 0: uninitialized, 1: active, -1: disabled/unavailable
+    cudaStream_t p_h2d_st = nullptr;
+    cudaEvent_t ev_p_h2d_done[2] = {nullptr, nullptr};
+    cudaEvent_t ev_p_comp_done[2] = {nullptr, nullptr};
+    uint8_t* p_stream_buf[2] = {nullptr, nullptr};
+    size_t p_stream_buf_stride = 0;
+    int32_t* p_ids = nullptr;
+
+    void free_peer_stream_pf() {
+        if (dev_peer < 0) return;
+        int cur_d = -1;
+        if (cudaGetDevice(&cur_d) != cudaSuccess) cur_d = -1;
+        if (cudaSetDevice(dev_peer) == cudaSuccess) {
+            for (int b = 0; b < 2; ++b) {
+                if (p_stream_buf[b]) { cudaFree(p_stream_buf[b]); p_stream_buf[b] = nullptr; }
+                if (ev_p_h2d_done[b]) { cudaEventDestroy(ev_p_h2d_done[b]); ev_p_h2d_done[b] = nullptr; }
+                if (ev_p_comp_done[b]) { cudaEventDestroy(ev_p_comp_done[b]); ev_p_comp_done[b] = nullptr; }
+            }
+            if (p_ids) { cudaFree(p_ids); p_ids = nullptr; }
+            if (p_h2d_st) { cudaStreamDestroy(p_h2d_st); p_h2d_st = nullptr; }
+        }
+        p_stream_buf_stride = 0;
+        stream_pf_state = 0;
+        if (cur_d >= 0 && cur_d != dev_peer) (void) cudaSetDevice(cur_d);
+    }
+
+    bool ensure_peer_stream_pf(const Layer& L) {
+        if (stream_pf_state != 0) return stream_pf_state == 1 && L.stride <= p_stream_buf_stride;
+        const char* env_v = std::getenv("STRATA_HARU_STREAM_PF");
+        if (env_v && *env_v && std::atoi(env_v) == 0) {
+            stream_pf_state = -1;
+            return false;
+        }
+        if (dev_peer < 0 || !pst || !p_xq || !p_moe_out || !p_eparts || !p_ewts || !p_escr || !host_blobs_pinned) {
+            stream_pf_state = -1;
+            return false;
+        }
+        size_t max_stride = L.stride;
+        for (const Layer& ly : m->layers) {
+            if (ly.n_slots == 0 && ly.hblobs != nullptr && ly.stride > max_stride) max_stride = ly.stride;
+        }
+        if (m->has_mtp && m->mtp.n_slots == 0 && m->mtp.hblobs != nullptr && m->mtp.stride > max_stride) {
+            max_stride = m->mtp.stride;
+        }
+        if (max_stride == 0) {
+            stream_pf_state = -1;
+            return false;
+        }
+        constexpr size_t kMinPeerFree = (size_t) (1.8 * (double) (1ull << 30));
+        const size_t buf_bytes = (size_t) kStreamPfChunk * max_stride + kMmqTail;
+        const size_t ids_bytes = (size_t) tmax * (size_t) m->top_k * sizeof(int32_t);
+        int cur_d = -1;
+        if (cudaGetDevice(&cur_d) != cudaSuccess) cur_d = dev_main;
+        if (cudaSetDevice(dev_peer) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stream_pf_state = -1;
+            return false;
+        }
+        size_t pfr = 0, ptot = 0;
+        if (cudaMemGetInfo(&pfr, &ptot) != cudaSuccess || pfr < kMinPeerFree) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr,
+                         "strata-q36: STRATA_HARU_STREAM_PF skipped on peer dev %d (%.2f GiB free < 1.80 GiB); "
+                         "falling back to CPU hybrid path\n",
+                         dev_peer, (double) pfr / (double) (1ull << 30));
+            stream_pf_state = -1;
+            if (cur_d >= 0 && cur_d != dev_peer) (void) cudaSetDevice(cur_d);
+            return false;
+        }
+        bool ok = (cudaMalloc(&p_stream_buf[0], buf_bytes) == cudaSuccess) &&
+                  (cudaMalloc(&p_stream_buf[1], buf_bytes) == cudaSuccess) &&
+                  (cudaMalloc(&p_ids, ids_bytes) == cudaSuccess) &&
+                  (cudaStreamCreateWithFlags(&p_h2d_st, cudaStreamNonBlocking) == cudaSuccess) &&
+                  (cudaEventCreateWithFlags(&ev_p_h2d_done[0], cudaEventDisableTiming) == cudaSuccess) &&
+                  (cudaEventCreateWithFlags(&ev_p_h2d_done[1], cudaEventDisableTiming) == cudaSuccess) &&
+                  (cudaEventCreateWithFlags(&ev_p_comp_done[0], cudaEventDisableTiming) == cudaSuccess) &&
+                  (cudaEventCreateWithFlags(&ev_p_comp_done[1], cudaEventDisableTiming) == cudaSuccess);
+        if (ok) {
+            for (int b = 0; b < 2; ++b) {
+                (void) cudaMemset(p_stream_buf[b] + (size_t) kStreamPfChunk * max_stride, 0, kMmqTail);
+            }
+            p_stream_buf_stride = max_stride;
+            stream_pf_state = 1;
+            std::fprintf(stderr,
+                         "strata-q36: STRATA_HARU_STREAM_PF enabled on peer dev %d (2 x %d experts = %.2f GiB, "
+                         "%.2f GiB free before alloc)\n",
+                         dev_peer, kStreamPfChunk, (double) (2 * buf_bytes) / (double) (1ull << 30),
+                         (double) pfr / (double) (1ull << 30));
+        } else {
+            (void) cudaGetLastError();
+            free_peer_stream_pf();
+            stream_pf_state = -1;
+            std::fprintf(stderr,
+                         "strata-q36: STRATA_HARU_STREAM_PF allocation failed on peer dev %d; "
+                         "falling back to CPU hybrid path\n",
+                         dev_peer);
+        }
+        if (cur_d >= 0 && cur_d != dev_peer) (void) cudaSetDevice(cur_d);
+        return stream_pf_state == 1 && L.stride <= p_stream_buf_stride;
+    }
+
+    /// Launch host-only layer (L.n_slots == 0) prefill on dev_peer by double-buffered H2D streaming of 64-expert
+    /// sub-layers (4 chunks for 256 experts), accumulating weighted outputs into `p_moe_out` [T, N].
+    void experts_peer_stream_kick(const Layer& L, int T) {
+        const int N = (int) m->g.n_embd, Kp = (int) m->top_k, ne = (int) m->g.n_expert;
+        const int64_t n_ent = (int64_t) T * Kp;
+        if (!xq_post) quant(h, N, T, xq);
+        CK(cudaMemcpyPeerAsync(p_xq, dev_peer, xq, dev_main, K::native_q8_1_bytes(N, 1) * (size_t) T, st));
+        CK(cudaMemcpyPeerAsync(p_ids, dev_peer, ids, dev_main, (size_t) n_ent * sizeof(int32_t), st));
+        CK(cudaMemcpyPeerAsync(p_ewts, dev_peer, ewts, dev_main, (size_t) n_ent * sizeof(float), st));
+        CK(cudaEventRecord(ev_pin, st));
+        CK(cudaSetDevice(dev_peer));
+        CK(cudaStreamWaitEvent(pst, ev_pin, 0));
+        const int n_chunks = (ne + kStreamPfChunk - 1) / kStreamPfChunk;
+        auto kick_h2d = [&](int c) {
+            const int b = c & 1;
+            const int e0 = c * kStreamPfChunk;
+            const int cnt = std::min(kStreamPfChunk, ne - e0);
+            CK(cudaStreamWaitEvent(p_h2d_st, ev_p_comp_done[b], 0));
+            CK(cudaMemcpyAsync(p_stream_buf[b], L.hblobs + (size_t) e0 * L.stride, (size_t) cnt * L.stride,
+                               cudaMemcpyHostToDevice, p_h2d_st));
+            CK(cudaEventRecord(ev_p_h2d_done[b], p_h2d_st));
+        };
+        if (n_chunks > 0) kick_h2d(0);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int b = c & 1;
+            const int e0 = c * kStreamPfChunk;
+            const int e1 = std::min(ne, e0 + kStreamPfChunk);
+            if (c + 1 < n_chunks) kick_h2d(c + 1);
+            CK(cudaStreamWaitEvent(pst, ev_p_h2d_done[b], 0));
+            k_group_range<<<1, kThreads, 0, pst>>>(p_ids, (int) n_ent, Kp, e0, e1, p_stream_buf[b], L.stride,
+                                                   p_grp_ptr, p_grp_start, p_n_groups, p_ent_dst, p_ent_tok);
+            const int64_t cg_chunk = std::min<int64_t>(n_ent, (int64_t) (e1 - e0));
+            K::native_expert_grouped(L.L, p_grp_ptr, p_grp_start, p_n_groups, p_ent_dst, p_ent_tok, cg_chunk, n_ent,
+                                     p_xq, p_escr, p_eparts, pst);
+            k_peer_combine_range_acc_f32<<<dim3((N + 255) / 256, T), 256, 0, pst>>>(
+                p_eparts, p_ewts, p_ids, Kp, N, e0, e1, c == 0, p_moe_out);
+            CK(cudaEventRecord(ev_p_comp_done[b], pst));
+        }
+        CK(cudaEventRecord(ev_pout, pst));
+        CK(cudaSetDevice(dev_main));
+    }
     /// The grouped expert kernels of layer L over the step's n_ent entries (grouped, xq ready, on st) into eparts.
     void experts_grouped(const Layer& L, int64_t n_ent) {
         const int64_t cg = std::min<int64_t>(n_ent, m->g.n_expert);
@@ -2706,15 +2905,20 @@ struct Engine {
         const bool mmq_rows = !hy_rows && T > kGemmT && use_pf;
         const bool peer_l = !hy_rows && !mmq_rows && is_peer_layer(L);
         const bool host_only = hy_rows && L.n_slots == 0;
+        const bool stream_pf = host_only && T >= 32 && L.hblobs != nullptr && host_blobs_pinned && dev_peer >= 0 &&
+                               ensure_peer_stream_pf(L);
         const bool allow_rg = !mmq_rows && !host_only && !(peer_l && T == 1);
         bool ext = false;
-        const bool need_post_q = !host_only || !is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up);
+        const bool need_post_q = !host_only || stream_pf || !is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up);
         layer_mixer_and_route(L, li, T, p0, dpos, graph_mode, verify, allow_rg, hy_rows ? hy[li].slot_of_d : nullptr,
                               ext, need_post_q);
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         bool precombined = false;
-        if (hy_rows) {
+        if (stream_pf) {
+            experts_peer_stream_kick(L, T);
+            precombined = true;
+        } else if (hy_rows) {
             moe_hybrid_gpu(L, li, T);
             precombined = host_only;
         } else if (T > kGemmT && use_pf) {
@@ -2789,8 +2993,8 @@ struct Engine {
         // the shared expert (overlaps peer GPU / host CPU experts when peer_l or hy_rows)
         run_shared_expert(L, T);
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
-        if (peer_l) experts_peer_wait(T);
-        if (hy_rows) moe_hybrid_cpu(li, T);
+        if (peer_l || stream_pf) experts_peer_wait(T);
+        if (hy_rows && !stream_pf) moe_hybrid_cpu(li, T);
         if (precombined)
             moe_end_precombined(T, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
         else
@@ -4216,6 +4420,7 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     E.hybrid_t = E.tmax;
     uint8_t* arena = nullptr;
     const bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    E.host_blobs_pinned = pinned;
     if (!pinned) {
         (void) cudaGetLastError();
         arena = (uint8_t*) std::malloc(host);
@@ -5269,6 +5474,136 @@ int strata::qwen35::run(int argc, char** argv) {
 
 namespace strata::qwen35 {
 
+struct HaruStateSnapshot {
+    std::string key;
+    int pos = 0;
+    bool kv_f16 = false;
+    std::vector<std::vector<uint8_t>> conv;
+    std::vector<std::vector<uint8_t>> S;
+    std::vector<std::vector<uint8_t>> kc;
+    std::vector<std::vector<uint8_t>> vc;
+};
+
+struct HaruSnapshotCache {
+    static constexpr size_t kMaxEntries = 4;
+    std::deque<HaruStateSnapshot> entries;   // front = MRU, back = LRU
+
+    bool save(const std::string& key, int pos, int ctx, bool kv_f16, size_t conv_bytes, size_t S_bytes, int n_head_kv,
+              int head_dim, const std::vector<float*>& conv, const std::vector<float*>& S,
+              const std::vector<void*>& kc, const std::vector<void*>& vc, cudaStream_t st, std::string& err) {
+        if (key.empty()) {
+            err = "empty snapshot key";
+            return false;
+        }
+        if (pos < 0 || pos > ctx) {
+            err = "snapshot pos " + std::to_string(pos) + " out of range [0, " + std::to_string(ctx) + "]";
+            return false;
+        }
+        const size_t n_layers = conv.size();
+        if (S.size() != n_layers || kc.size() != n_layers || vc.size() != n_layers) {
+            err = "inconsistent layer state vector sizes";
+            return false;
+        }
+        CK(cudaStreamSynchronize(st));
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->key == key) {
+                entries.erase(it);
+                break;
+            }
+        }
+        while (entries.size() >= kMaxEntries) entries.pop_back();
+
+        HaruStateSnapshot snap;
+        snap.key = key;
+        snap.pos = pos;
+        snap.kv_f16 = kv_f16;
+        snap.conv.resize(n_layers);
+        snap.S.resize(n_layers);
+        snap.kc.resize(n_layers);
+        snap.vc.resize(n_layers);
+        const size_t kv_elem_bytes = kv_f16 ? sizeof(__half) : sizeof(float);
+        const size_t kv_row_bytes = (size_t) pos * (size_t) head_dim * kv_elem_bytes;
+        const size_t kv_pitch_bytes = (size_t) ctx * (size_t) head_dim * kv_elem_bytes;
+        const size_t kv_total_bytes = (size_t) n_head_kv * kv_row_bytes;
+
+        for (size_t l = 0; l < n_layers; ++l) {
+            if (conv[l] && conv_bytes > 0) {
+                snap.conv[l].resize(conv_bytes);
+                CK(cudaMemcpyAsync(snap.conv[l].data(), conv[l], conv_bytes, cudaMemcpyDeviceToHost, st));
+            }
+            if (S[l] && S_bytes > 0) {
+                snap.S[l].resize(S_bytes);
+                CK(cudaMemcpyAsync(snap.S[l].data(), S[l], S_bytes, cudaMemcpyDeviceToHost, st));
+            }
+            if (kc[l] && pos > 0 && kv_total_bytes > 0) {
+                snap.kc[l].resize(kv_total_bytes);
+                CK(cudaMemcpy2DAsync(snap.kc[l].data(), kv_row_bytes, kc[l], kv_pitch_bytes, kv_row_bytes,
+                                     (size_t) n_head_kv, cudaMemcpyDeviceToHost, st));
+            }
+            if (vc[l] && pos > 0 && kv_total_bytes > 0) {
+                snap.vc[l].resize(kv_total_bytes);
+                CK(cudaMemcpy2DAsync(snap.vc[l].data(), kv_row_bytes, vc[l], kv_pitch_bytes, kv_row_bytes,
+                                     (size_t) n_head_kv, cudaMemcpyDeviceToHost, st));
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        entries.push_front(std::move(snap));
+        return true;
+    }
+
+    /// Returns 0 on hit (restored into device buffers and `out_pos`), 1 on miss (not an error), -1 on error.
+    int restore(const std::string& key, int ctx, bool kv_f16, int n_head_kv, int head_dim,
+                const std::vector<float*>& conv, const std::vector<float*>& S, const std::vector<void*>& kc,
+                const std::vector<void*>& vc, cudaStream_t st, int& out_pos, std::string& err) {
+        if (key.empty()) {
+            err = "empty snapshot key";
+            return -1;
+        }
+        auto found = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->key == key) {
+                found = it;
+                break;
+            }
+        }
+        if (found == entries.end()) return 1;   // cache miss (not an error)
+        if (found != entries.begin()) {
+            HaruStateSnapshot tmp = std::move(*found);
+            entries.erase(found);
+            entries.push_front(std::move(tmp));
+        }
+        const HaruStateSnapshot& snap = entries.front();
+        const size_t n_layers = conv.size();
+        if (snap.kv_f16 != kv_f16 || snap.conv.size() != n_layers || snap.pos < 0 || snap.pos > ctx) {
+            err = "snapshot metadata mismatch (kv_f16 / layer count / ctx)";
+            return -1;
+        }
+        const size_t kv_elem_bytes = kv_f16 ? sizeof(__half) : sizeof(float);
+        const size_t kv_row_bytes = (size_t) snap.pos * (size_t) head_dim * kv_elem_bytes;
+        const size_t kv_pitch_bytes = (size_t) ctx * (size_t) head_dim * kv_elem_bytes;
+
+        for (size_t l = 0; l < n_layers; ++l) {
+            if (conv[l] && !snap.conv[l].empty()) {
+                CK(cudaMemcpyAsync(conv[l], snap.conv[l].data(), snap.conv[l].size(), cudaMemcpyHostToDevice, st));
+            }
+            if (S[l] && !snap.S[l].empty()) {
+                CK(cudaMemcpyAsync(S[l], snap.S[l].data(), snap.S[l].size(), cudaMemcpyHostToDevice, st));
+            }
+            if (kc[l] && snap.pos > 0 && !snap.kc[l].empty()) {
+                CK(cudaMemcpy2DAsync(kc[l], kv_pitch_bytes, snap.kc[l].data(), kv_row_bytes, kv_row_bytes,
+                                     (size_t) n_head_kv, cudaMemcpyHostToDevice, st));
+            }
+            if (vc[l] && snap.pos > 0 && !snap.vc[l].empty()) {
+                CK(cudaMemcpy2DAsync(vc[l], kv_pitch_bytes, snap.vc[l].data(), kv_row_bytes, kv_row_bytes,
+                                     (size_t) n_head_kv, cudaMemcpyHostToDevice, st));
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        out_pos = snap.pos;
+        return 0;
+    }
+};
+
 struct HaruBridgeSession {
     Model model;
     Engine engine;
@@ -5280,8 +5615,10 @@ struct HaruBridgeSession {
     int ev_in_dev = -1;
     cudaEvent_t ev_out = nullptr;   // created on `device` to signal output completion to PyTorch's stream
     int max_batch = 512;
+    HaruSnapshotCache snapshot_cache;
     ~HaruBridgeSession() {
         engine.reset_graphs();
+        engine.free_peer_stream_pf();
         if (d_cvt) cudaFree(d_cvt);
         if (ev_out) cudaEventDestroy(ev_out);
         if (ev_in) {
@@ -5589,6 +5926,38 @@ bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_de
     if (n == 1) E.after_rows(1);
     else if (s->model.hybrid) E.rebalance(8);
     return true;
+}
+
+bool haru_session_snapshot_save(HaruBridgeSession* s, const char* key, int pos, std::string& err) {
+    if (!s || !key || !*key) {
+        err = "null or empty argument to haru_session_snapshot_save";
+        return false;
+    }
+    DeviceGuard guard(s->device);
+    Engine& E = s->engine;
+    const auto& g = s->model.g;
+    const size_t conv_bytes = (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1) * sizeof(float);
+    const size_t S_bytes = (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * (size_t) g.ssm_state_size * sizeof(float);
+    return s->snapshot_cache.save(key, pos, E.ctx, E.kv_f16, conv_bytes, S_bytes, (int) g.n_head_kv, (int) g.head_dim,
+                                  E.conv, E.S, E.kc, E.vc, E.st, err);
+}
+
+int haru_session_snapshot_restore(HaruBridgeSession* s, const char* key, std::string& err) {
+    if (!s || !key || !*key) {
+        err = "null or empty argument to haru_session_snapshot_restore";
+        return -1;
+    }
+    DeviceGuard guard(s->device);
+    Engine& E = s->engine;
+    const auto& g = s->model.g;
+    int saved_pos = 0;
+    const int rc = s->snapshot_cache.restore(key, E.ctx, E.kv_f16, (int) g.n_head_kv, (int) g.head_dim, E.conv, E.S,
+                                             E.kc, E.vc, E.st, saved_pos, err);
+    if (rc == 0) {
+        E.pos = saved_pos;
+        E.sess[(size_t) E.cur].pos = saved_pos;
+    }
+    return rc;
 }
 
 bool haru_phase1_self_test(std::string& err) {
@@ -6043,6 +6412,318 @@ bool haru_phase1_self_test(std::string& err) {
         std::printf("[PASS] FP16 KV vs FP32 KV (k_attn_prep + k_attn_part + k_kv_f16 + rows_mode): "
                     "max_diff=%.2e rows_diff=%.2e kv_f16_mismatches=%zu\n",
                     max_diff_attn, max_diff_rows, kv_f16_mismatches);
+    }
+
+    // ---- Test 6: KV + GDN state snapshot save/restore (bit-exact + LRU 4-entry eviction) ----
+    {
+        const int ctx = 64, pos1 = 19, pos2 = 11, HKV = 2, HD = 32;
+        const size_t conv_floats = 128 * 3;
+        const size_t S_floats = 4 * 16 * 16;
+        const size_t conv_bytes = conv_floats * sizeof(float);
+        const size_t S_bytes = S_floats * sizeof(float);
+        const size_t kv_elem_full = (size_t) HKV * ctx * HD;
+
+        for (int kv_mode = 0; kv_mode < 2; ++kv_mode) {
+            const bool kv_f16 = (kv_mode == 1);
+            const size_t kv_eb = kv_f16 ? sizeof(__half) : sizeof(float);
+            const size_t kv_full_bytes = kv_elem_full * kv_eb;
+
+            // Layer 0: GDN (conv, S), Layer 1: Full Attention (kc, vc)
+            float *d_conv = nullptr, *d_S = nullptr;
+            void *d_kc = nullptr, *d_vc = nullptr;
+            CK(cudaMalloc(&d_conv, conv_bytes));
+            CK(cudaMalloc(&d_S, S_bytes));
+            CK(cudaMalloc(&d_kc, kv_full_bytes));
+            CK(cudaMalloc(&d_vc, kv_full_bytes));
+            std::vector<float*> conv_v = {d_conv, nullptr};
+            std::vector<float*> S_v = {d_S, nullptr};
+            std::vector<void*> kc_v = {nullptr, d_kc};
+            std::vector<void*> vc_v = {nullptr, d_vc};
+
+            auto fill_pattern = [&](uint8_t seed, std::vector<uint8_t>& h_conv, std::vector<uint8_t>& h_S,
+                                    std::vector<uint8_t>& h_kc, std::vector<uint8_t>& h_vc) {
+                h_conv.resize(conv_bytes);
+                h_S.resize(S_bytes);
+                h_kc.resize(kv_full_bytes);
+                h_vc.resize(kv_full_bytes);
+                for (size_t i = 0; i < conv_bytes; ++i) h_conv[i] = (uint8_t) ((i * 37 + seed * 13 + 7) & 0xFF);
+                for (size_t i = 0; i < S_bytes; ++i) h_S[i] = (uint8_t) ((i * 53 + seed * 29 + 3) & 0xFF);
+                for (size_t i = 0; i < kv_full_bytes; ++i) {
+                    h_kc[i] = (uint8_t) ((i * 19 + seed * 41 + 11) & 0xFF);
+                    h_vc[i] = (uint8_t) ((i * 23 + seed * 59 + 17) & 0xFF);
+                }
+                CK(cudaMemcpyAsync(d_conv, h_conv.data(), conv_bytes, cudaMemcpyHostToDevice, st0));
+                CK(cudaMemcpyAsync(d_S, h_S.data(), S_bytes, cudaMemcpyHostToDevice, st0));
+                CK(cudaMemcpyAsync(d_kc, h_kc.data(), kv_full_bytes, cudaMemcpyHostToDevice, st0));
+                CK(cudaMemcpyAsync(d_vc, h_vc.data(), kv_full_bytes, cudaMemcpyHostToDevice, st0));
+                CK(cudaStreamSynchronize(st0));
+            };
+
+            HaruSnapshotCache cache;
+            std::vector<uint8_t> c1, s1, k1, v1, c_junk, s_junk, k_junk, v_junk;
+            fill_pattern(1, c1, s1, k1, v1);
+            if (!cache.save("k1", pos1, ctx, kv_f16, conv_bytes, S_bytes, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, err)) {
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+            // Verify compact KV storage size (only `pos1` cells per KV head)
+            const size_t expected_kv_saved = (size_t) HKV * (size_t) pos1 * (size_t) HD * kv_eb;
+            if (cache.entries.front().kc[1].size() != expected_kv_saved ||
+                cache.entries.front().vc[1].size() != expected_kv_saved) {
+                err = "snapshot KV byte size mismatch";
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+            // Clobber device state with different pattern
+            fill_pattern(99, c_junk, s_junk, k_junk, v_junk);
+
+            // Miss check must return 1 (not an error)
+            int out_pos = -1;
+            int rc_miss = cache.restore("missing", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err);
+            if (rc_miss != 1) {
+                err = "expected cache miss rc=1, got " + std::to_string(rc_miss);
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+
+            // Hit check + bit-exact verification
+            int rc_hit = cache.restore("k1", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err);
+            if (rc_hit != 0 || out_pos != pos1) {
+                err = "expected cache hit rc=0 pos=" + std::to_string(pos1) + ", got rc=" + std::to_string(rc_hit) +
+                      " pos=" + std::to_string(out_pos);
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+            std::vector<uint8_t> rc_conv(conv_bytes), rc_S(S_bytes), rc_kc(kv_full_bytes), rc_vc(kv_full_bytes);
+            CK(cudaMemcpyAsync(rc_conv.data(), d_conv, conv_bytes, cudaMemcpyDeviceToHost, st0));
+            CK(cudaMemcpyAsync(rc_S.data(), d_S, S_bytes, cudaMemcpyDeviceToHost, st0));
+            CK(cudaMemcpyAsync(rc_kc.data(), d_kc, kv_full_bytes, cudaMemcpyDeviceToHost, st0));
+            CK(cudaMemcpyAsync(rc_vc.data(), d_vc, kv_full_bytes, cudaMemcpyDeviceToHost, st0));
+            CK(cudaStreamSynchronize(st0));
+
+            bool exact = (std::memcmp(rc_conv.data(), c1.data(), conv_bytes) == 0) &&
+                         (std::memcmp(rc_S.data(), s1.data(), S_bytes) == 0);
+            const size_t head_pitch = (size_t) ctx * (size_t) HD * kv_eb;
+            const size_t valid_bytes = (size_t) pos1 * (size_t) HD * kv_eb;
+            for (int hkv = 0; hkv < HKV && exact; ++hkv) {
+                const size_t off = (size_t) hkv * head_pitch;
+                if (std::memcmp(rc_kc.data() + off, k1.data() + off, valid_bytes) != 0 ||
+                    std::memcmp(rc_vc.data() + off, v1.data() + off, valid_bytes) != 0) {
+                    exact = false;
+                }
+            }
+            if (!exact) {
+                err = std::string("snapshot restore bit-exact mismatch (kv_f16=") + (kv_f16 ? "1" : "0") + ")";
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+
+            // LRU 4-entry eviction test: save k2, k3, k4 -> touch k1 -> save k5 -> k2 evicted, k1/k3/k4/k5 kept
+            std::vector<uint8_t> tmp_c, tmp_s, tmp_k, tmp_v;
+            for (int id = 2; id <= 4; ++id) {
+                fill_pattern((uint8_t) id, tmp_c, tmp_s, tmp_k, tmp_v);
+                if (!cache.save("k" + std::to_string(id), pos2, ctx, kv_f16, conv_bytes, S_bytes, HKV, HD, conv_v, S_v,
+                                kc_v, vc_v, st0, err)) {
+                    CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                    CK(cudaStreamDestroy(st0));
+                    return false;
+                }
+            }
+            if (cache.restore("k1", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err) != 0) {
+                err = "LRU touch k1 failed";
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+            fill_pattern(5, tmp_c, tmp_s, tmp_k, tmp_v);
+            if (!cache.save("k5", pos2, ctx, kv_f16, conv_bytes, S_bytes, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, err)) {
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+            if (cache.entries.size() != HaruSnapshotCache::kMaxEntries ||
+                cache.restore("k2", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err) != 1 ||
+                cache.restore("k1", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err) != 0 ||
+                out_pos != pos1 ||
+                cache.restore("k5", ctx, kv_f16, HKV, HD, conv_v, S_v, kc_v, vc_v, st0, out_pos, err) != 0 ||
+                out_pos != pos2) {
+                err = "LRU 4-entry eviction behavior mismatch";
+                CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+                CK(cudaStreamDestroy(st0));
+                return false;
+            }
+
+            CK(cudaFree(d_conv)); CK(cudaFree(d_S)); CK(cudaFree(d_kc)); CK(cudaFree(d_vc));
+        }
+        std::printf("[PASS] KV+GDN state snapshot save/restore (FP32 & FP16 KV bit-exact, miss=1, LRU-4 eviction)\n");
+    }
+
+    // ---- Test 7: Sub-layer streaming prefill (64 experts x 4 chunks) grouping + double-buffer + combine parity ----
+    {
+        const int T = 32, Kp = 8, ne = 256, chunk_sz = 64, n_chunks = 4, N = 256;
+        const int n_ent = T * Kp;
+        const size_t dummy_stride = 256;   // 256 B synthetic blob per expert (64 * 256 B = 16 KiB per buffer)
+
+        std::vector<int32_t> h_ids(n_ent);
+        std::vector<float> h_ewts(n_ent), h_parts((size_t) n_ent * N);
+        uint32_t rng = 0x12345678u;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        for (int t = 0; t < T; ++t) {
+            float wsum = 0.0f;
+            for (int k = 0; k < Kp; ++k) {
+                const int e = t * Kp + k;
+                // Distinct experts per token spread across all 4 chunks [0..63], [64..127], [128..191], [192..255]
+                int id = (int) (next_u32() % (uint32_t) ne);
+                bool dup = true;
+                while (dup) {
+                    dup = false;
+                    for (int j = 0; j < k; ++j)
+                        if (h_ids[t * Kp + j] == id) { id = (id + 1) % ne; dup = true; break; }
+                }
+                h_ids[e] = id;
+                h_ewts[e] = 0.05f + (float) (next_u32() & 0x3FFu) / 1024.0f;
+                wsum += h_ewts[e];
+                for (int i = 0; i < N; ++i) {
+                    h_parts[(size_t) e * N + i] = std::sin((double) (id * 17 + t * 13 + i) * 0.07) * 0.5f;
+                }
+            }
+            for (int k = 0; k < Kp; ++k) h_ewts[t * Kp + k] /= wsum;
+        }
+
+        // Pinned host synthetic blobs (each expert x filled with byte tag (x & 0xFF))
+        uint8_t* h_blobs_pin = nullptr;
+        CK(cudaHostAlloc((void**) &h_blobs_pin, (size_t) ne * dummy_stride, cudaHostAllocDefault));
+        for (int x = 0; x < ne; ++x) std::memset(h_blobs_pin + (size_t) x * dummy_stride, x & 0xFF, dummy_stride);
+
+        int32_t *d_ids = nullptr, *d_gs = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr;
+        unsigned long long* d_ptr = nullptr;
+        float *d_ewts = nullptr, *d_parts = nullptr, *d_out_ref = nullptr, *d_out_split = nullptr;
+        uint8_t* d_buf[2] = {nullptr, nullptr};
+        CK(cudaMalloc(&d_ids, (size_t) n_ent * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ewts, (size_t) n_ent * sizeof(float)));
+        CK(cudaMalloc(&d_parts, (size_t) n_ent * N * sizeof(float)));
+        CK(cudaMalloc(&d_out_ref, (size_t) T * N * sizeof(float)));
+        CK(cudaMalloc(&d_out_split, (size_t) T * N * sizeof(float)));
+        CK(cudaMalloc(&d_ptr, (size_t) (chunk_sz + 1) * sizeof(unsigned long long)));
+        CK(cudaMalloc(&d_gs, (size_t) (chunk_sz + 1) * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ng, sizeof(int32_t)));
+        CK(cudaMalloc(&d_dst, (size_t) n_ent * sizeof(int32_t)));
+        CK(cudaMalloc(&d_tok, (size_t) n_ent * sizeof(int32_t)));
+        CK(cudaMalloc(&d_buf[0], (size_t) chunk_sz * dummy_stride));
+        CK(cudaMalloc(&d_buf[1], (size_t) chunk_sz * dummy_stride));
+
+        CK(cudaMemcpyAsync(d_ids, h_ids.data(), (size_t) n_ent * sizeof(int32_t), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_ewts, h_ewts.data(), (size_t) n_ent * sizeof(float), cudaMemcpyHostToDevice, st0));
+        CK(cudaMemcpyAsync(d_parts, h_parts.data(), (size_t) n_ent * N * sizeof(float), cudaMemcpyHostToDevice, st0));
+
+        // Reference: full single-pass combine
+        k_peer_combine_f32<<<dim3((N + 255) / 256, T), 256, 0, st0>>>(d_parts, d_ewts, Kp, N, d_out_ref);
+
+        // Split 4-chunk double-buffered H2D + k_group_range + k_peer_combine_range_acc_f32
+        cudaStream_t st_h2d = nullptr;
+        cudaEvent_t ev_h2d[2] = {nullptr, nullptr}, ev_comp[2] = {nullptr, nullptr};
+        CK(cudaStreamCreateWithFlags(&st_h2d, cudaStreamNonBlocking));
+        for (int b = 0; b < 2; ++b) {
+            CK(cudaEventCreateWithFlags(&ev_h2d[b], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&ev_comp[b], cudaEventDisableTiming));
+        }
+
+        auto kick_h2d = [&](int c) {
+            const int b = c & 1;
+            const int e0 = c * chunk_sz;
+            CK(cudaStreamWaitEvent(st_h2d, ev_comp[b], 0));
+            CK(cudaMemcpyAsync(d_buf[b], h_blobs_pin + (size_t) e0 * dummy_stride, (size_t) chunk_sz * dummy_stride,
+                               cudaMemcpyHostToDevice, st_h2d));
+            CK(cudaEventRecord(ev_h2d[b], st_h2d));
+        };
+
+        int total_grouped_entries = 0;
+        bool ptr_ok = true;
+        kick_h2d(0);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int b = c & 1;
+            const int e0 = c * chunk_sz;
+            const int e1 = e0 + chunk_sz;
+            if (c + 1 < n_chunks) kick_h2d(c + 1);
+            CK(cudaStreamWaitEvent(st0, ev_h2d[b], 0));
+            k_group_range<<<1, kThreads, 0, st0>>>(d_ids, n_ent, Kp, e0, e1, d_buf[b], dummy_stride, d_ptr, d_gs, d_ng,
+                                                   d_dst, d_tok);
+            k_peer_combine_range_acc_f32<<<dim3((N + 255) / 256, T), 256, 0, st0>>>(
+                d_parts, d_ewts, d_ids, Kp, N, e0, e1, c == 0, d_out_split);
+            CK(cudaEventRecord(ev_comp[b], st0));
+
+            // Verify chunk grouping metadata & streamed buffer content
+            int32_t h_ng = 0;
+            CK(cudaStreamSynchronize(st0));
+            CK(cudaMemcpy(&h_ng, d_ng, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::vector<unsigned long long> h_ptr((size_t) h_ng);
+            std::vector<int32_t> h_gs((size_t) h_ng + 1);
+            CK(cudaMemcpy(h_gs.data(), d_gs, ((size_t) h_ng + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            if (h_ng > 0) {
+                CK(cudaMemcpy(h_ptr.data(), d_ptr, (size_t) h_ng * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+                const int chunk_ent = h_gs[(size_t) h_ng];
+                total_grouped_entries += chunk_ent;
+                std::vector<int32_t> h_dst_c((size_t) chunk_ent), h_tok_c((size_t) chunk_ent);
+                CK(cudaMemcpy(h_dst_c.data(), d_dst, (size_t) chunk_ent * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(h_tok_c.data(), d_tok, (size_t) chunk_ent * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                const unsigned long long base_addr = (unsigned long long) d_buf[b];
+                for (int g_i = 0; g_i < h_ng && ptr_ok; ++g_i) {
+                    const int p0 = h_gs[(size_t) g_i], p1 = h_gs[(size_t) g_i + 1];
+                    const int exp_id = h_ids[h_dst_c[(size_t) p0]];
+                    const unsigned long long want_addr = base_addr + (unsigned long long) (exp_id - e0) * dummy_stride;
+                    if (exp_id < e0 || exp_id >= e1 || h_ptr[(size_t) g_i] != want_addr) ptr_ok = false;
+                    uint8_t first_byte = 0;
+                    CK(cudaMemcpy(&first_byte, (const void*) h_ptr[(size_t) g_i], 1, cudaMemcpyDeviceToHost));
+                    if (first_byte != (uint8_t) (exp_id & 0xFF)) ptr_ok = false;
+                    for (int p = p0; p < p1; ++p) {
+                        if (h_ids[h_dst_c[(size_t) p]] != exp_id || h_tok_c[(size_t) p] != h_dst_c[(size_t) p] / Kp)
+                            ptr_ok = false;
+                    }
+                }
+            }
+        }
+
+        std::vector<float> h_ref((size_t) T * N), h_split((size_t) T * N);
+        CK(cudaMemcpyAsync(h_ref.data(), d_out_ref, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        CK(cudaMemcpyAsync(h_split.data(), d_out_split, (size_t) T * N * sizeof(float), cudaMemcpyDeviceToHost, st0));
+        CK(cudaStreamSynchronize(st0));
+        CK(cudaStreamSynchronize(st_h2d));
+
+        double max_diff = 0.0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            max_diff = std::max(max_diff, (double) std::fabs(h_ref[i] - h_split[i]));
+        }
+
+        for (int b = 0; b < 2; ++b) {
+            CK(cudaEventDestroy(ev_h2d[b]));
+            CK(cudaEventDestroy(ev_comp[b]));
+            CK(cudaFree(d_buf[b]));
+        }
+        CK(cudaStreamDestroy(st_h2d));
+        CK(cudaFreeHost(h_blobs_pin));
+        CK(cudaFree(d_ids)); CK(cudaFree(d_ewts)); CK(cudaFree(d_parts));
+        CK(cudaFree(d_out_ref)); CK(cudaFree(d_out_split));
+        CK(cudaFree(d_ptr)); CK(cudaFree(d_gs)); CK(cudaFree(d_ng)); CK(cudaFree(d_dst)); CK(cudaFree(d_tok));
+
+        if (!ptr_ok || total_grouped_entries != n_ent || max_diff >= 1e-5) {
+            err = "sub-layer 64x4 streaming combine mismatch: ptr_ok=" + std::to_string(ptr_ok) +
+                  " grouped=" + std::to_string(total_grouped_entries) + "/" + std::to_string(n_ent) +
+                  " max_diff=" + std::to_string(max_diff);
+            CK(cudaStreamDestroy(st0));
+            return false;
+        }
+        std::printf("[PASS] Sub-layer 64-expert x 4-chunk double-buffer streaming + combine: grouped=%d/%d max_diff=%.2e\n",
+                    total_grouped_entries, n_ent, max_diff);
     }
 
     CK(cudaStreamDestroy(st0));

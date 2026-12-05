@@ -15,6 +15,8 @@ void haru_llama_reset(void* handle);
 int haru_llama_forward(void* handle, const float* x, int n, int start, float* out);
 int haru_llama_forward_cuda(void* handle, const void* x_dev, int x_device, int dtype_code, int n, int start,
                             void* out_dev, int out_device, void* torch_stream);
+int haru_llama_snapshot_save(void* handle, const char* key, int pos);
+int haru_llama_snapshot_restore(void* handle, const char* key);
 }
 
 static int run_synthetic_tests() {
@@ -39,9 +41,17 @@ static int run_synthetic_tests() {
         std::fprintf(stderr, "[FAIL] haru_llama_forward_cuda(nullptr) succeeded\n");
         return 1;
     }
-    std::printf("[PASS] Haru C ABI (including haru_llama_forward_cuda) null/error checks\n");
+    if (haru_llama_snapshot_save(nullptr, "k", 0) == 0) {
+        std::fprintf(stderr, "[FAIL] haru_llama_snapshot_save(nullptr) succeeded\n");
+        return 1;
+    }
+    if (haru_llama_snapshot_restore(nullptr, "k") >= 0) {
+        std::fprintf(stderr, "[FAIL] haru_llama_snapshot_restore(nullptr) did not return error\n");
+        return 1;
+    }
+    std::printf("[PASS] Haru C ABI (forward_cuda + snapshot_save/restore) null/error checks\n");
 
-    // Lightweight CUDA/P2P/SplitGraph/Host-packet self-tests (minimal VRAM footprint)
+    // Lightweight CUDA/P2P/SplitGraph/Host-packet/Snapshot/StreamPF self-tests (minimal VRAM footprint)
     std::string err;
     if (!strata::qwen35::haru_phase1_self_test(err)) {
         std::fprintf(stderr, "[FAIL] haru_phase1_self_test: %s\n", err.c_str());
