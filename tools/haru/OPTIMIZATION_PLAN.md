@@ -120,3 +120,17 @@
    - `tools/haru/haru_e2e.py` で実会話完走を確認し、起動時間・prefill 時間・デコード ms/frame・WebSocket レイテンシ（p50/max）を記録。
 4. **GitHub 反映**:
    - 検証通過した C++/CUDA 変更を `kuraneko1/IKISUGI` の `feat/haru-122b-gguf` ブランチへ push（`main` にはマージしない）。
+
+---
+
+## Phase 4: 次期ステップ（役割分担と追加高速化ロードマップ）
+
+### Python / C++ 役割分担の方針
+- **Python 側に残す（制御層・低コスト・高保守性）**:
+  - `aiohttp` WebSocket サーバー・セッション管理・プロンプト構築・トークナイザ・DRY・`sphn`（実体は Rust ネイティブ）・CPU `lm.embed_tokens`（6 KiB/frame）。
+- **C++/CUDA / Triton 側へ寄せる（重い GPU 演算のみ）**:
+  1. **プロンプト KV+GDN 状態スナップショットキャッシュ（C ABI）**: 同じキャラ＋参照音声の 2 回目以降の会話開始を **23〜25 s → 0.2 s 以下** へ短縮（ホスト RAM 上に LRU 4 件保持、追加 VRAM 0）。
+  2. **Host 13 層向けサブ層 GPU ストリーミング Prefill（`STRATA_HARU_STREAM_PF`）**: 64 Expert × 2 面（`0.63 GiB`）のダブルバッファで Host 固定層を Prefill 時のみ GPU ストリーミング実行し、初回 180 秒音声 Prefill を **23〜25 s → 約 8〜12 s** へ短縮。
+  3. **`lm_head` の Strata C++/CUDA Q8_0 GEMV 化**: `248,320 × 3,072`（1.42 GiB FP16）を C++/CUDA の 1 カーネル Q8_0 GEMV に移し、**VRAM 半減（-0.71 GiB → GPU1 へ +1 層追加可能）と高速化**を同時に達成（`PAD`/`EOP` 行は FP32 保護）。
+  4. **`VibeVoiceCodec` の V100（`tl.float16`）Triton / CUDA 化**: `haru/codec_triton` を `tl.float16` 対応にして、V100 上でのエンコード・デコードを **~4〜6 ms → ~1 ms 未満** へ短縮。
+  5. **余剰 VRAM のホット Expert スロットキャッシュ**: GPU1 の空き VRAM に Host 13 層の頻出 Expert をキャッシュし、デコード時間を **~51 ms → ~35〜40 ms/frame** へ短縮（完全非破壊）。
