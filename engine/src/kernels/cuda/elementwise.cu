@@ -202,7 +202,7 @@ __device__ __forceinline__ float dola_block_sum(float v, float* smem) {
 }
 
 __global__ void dola_contrast_logits_kernel(float* __restrict__ logits39, const float* __restrict__ logits38,
-                                            int64_t n_vocab, float beta, float alpha, float min_entropy) {
+                                            int64_t n_vocab, float beta, float alpha, float min_entropy, int mode) {
     __shared__ float smem[32];
     const int row = blockIdx.x;
     float* __restrict__ z39 = logits39 + (int64_t) row * n_vocab;
@@ -249,22 +249,162 @@ __global__ void dola_contrast_logits_kernel(float* __restrict__ logits39, const 
     const float logZ38 = m38 + logf(s38);
     const float thr = (alpha > 0.0f) ? (m39 + logf(alpha)) : -1e37f;
 
-    for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
-        const float a = z39[i];
-        const float b = z38[i];
-        if (isfinite(a) && isfinite(b) && a >= thr) {
-            const float log_p39 = a - logZ39;
-            const float log_p38 = b - logZ38;
-            z39[i] = a + beta * (log_p39 - log_p38);
+    float gate = 1.0f;
+    if (mode == 2) {
+        float jsd = 0.0f;
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            const float p39 = isfinite(a) ? expf(a - logZ39) : 0.0f;
+            const float p38 = isfinite(b) ? expf(b - logZ38) : 0.0f;
+            const float m = 0.5f * (p39 + p38);
+            if (p39 > 1e-12f && m > 1e-12f) jsd += 0.5f * p39 * logf(p39 / m);
+            if (p38 > 1e-12f && m > 1e-12f) jsd += 0.5f * p38 * logf(p38 / m);
+        }
+        jsd = dola_block_sum(jsd, smem);
+        gate = fminf(1.0f, fmaxf(0.0f, (jsd - 0.04f) / 0.16f));
+        if (gate <= 0.0f) return;
+    }
+
+    if (mode == 4 || mode == 5) {
+        // Safe-DoLa v4:
+        // - Mass-invariant binary step gate: max_{v in V_head} (log_p38 - log_p39) > 0.70 nats
+        // - Negative hinge deadzone delta_0 = 0.25 nats (ignores benign <1.28x particle/citation trims)
+        // - mode == 4: Pure suppression-only (beta_pos = 0.0 -> exact L39 Japanese collocation invariance)
+        // - mode == 5: Asymmetric Pareto (beta_neg = beta, gentle beta_pos = 0.35 with smooth ramp)
+        float max_neg = -1e38f;
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float neg_shift = (b - logZ38) - (a - logZ39);
+                max_neg = fmaxf(max_neg, neg_shift);
+            }
+        }
+        max_neg = dola_block_max(max_neg, smem);
+        if (max_neg <= 0.70f) return;
+
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float log_p39 = a - logZ39;
+                const float log_p38_raw = b - logZ38;
+                const float raw_delta = log_p39 - log_p38_raw;
+                if (raw_delta < -0.25f) {
+                    const float delta = fmaxf(-5.0f, raw_delta + 0.25f);
+                    z39[i] = a + beta * delta;
+                } else if (mode == 5 && raw_delta > 0.0f && log_p39 >= -6.907755f) {
+                    const float log_p38_fl = fmaxf(log_p38_raw, -9.210340f);
+                    const float delta_pos = fminf(2.5f, log_p39 - log_p38_fl);
+                    const float w = expf(0.5f * (a - m39));
+                    z39[i] = a + 0.35f * w * delta_pos;
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == 6 || mode == 8 || mode == 9) {
+        // Safe-DoLa v3.5 (Asymmetric Suppression beta_neg=beta vs Moderate Promotion beta_pos=1.0 / 1.15 / 1.25):
+        // Strong suppression kills `fairly` while tuned beta_pos clears remaining 5/6 prompts.
+        const float beta_pos = (mode == 6) ? 1.0f : (mode == 8 ? 1.15f : 1.25f);
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float log_p39 = a - logZ39;
+                const float log_p38_raw = b - logZ38;
+                const float raw_delta = log_p39 - log_p38_raw;
+                if (raw_delta < 0.0f) {
+                    const float delta = fmaxf(-5.0f, raw_delta);
+                    z39[i] = a + beta * delta;
+                } else if (log_p39 >= -6.907755f) {
+                    const float log_p38_fl = fmaxf(log_p38_raw, -9.210340f);
+                    const float delta_pos = fminf(2.5f, log_p39 - log_p38_fl);
+                    const float w = expf(0.5f * (a - m39));
+                    z39[i] = a + beta_pos * w * delta_pos;
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == 7) {
+        // Frozen-Gate Stream-Contrastive Decoding (SCD) one-sided suppression with deadzone tau=0.50 nats:
+        // Penalizes tokens where noisy stream (s1 or s1+s2) exceeds full 4-stream prob by > exp(0.50)=1.65x.
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float raw_delta = (a - logZ39) - (b - logZ38);
+                if (raw_delta < -0.50f) {
+                    const float delta = fmaxf(-5.0f, raw_delta + 0.50f);
+                    z39[i] = a + beta * delta;
+                }
+            }
+        }
+        return;
+    }
+
+    const float eff_beta = beta * gate;
+    if (mode == 0) {
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float log_p39 = a - logZ39;
+                const float log_p38 = b - logZ38;
+                z39[i] = a + eff_beta * (log_p39 - log_p38);
+            }
+        }
+    } else if (mode == 3) {
+        // Safe-DoLa v3 (Asymmetric Suppression vs Promotion):
+        // - Negative delta (L38 pivot leaks): FULL unattenuated suppression (w = 1.0, clamp >= -5.0)
+        // - Positive delta (L39 promotion): p39 >= 1e-3, p38 >= 1e-4 floor, clamp <= +2.5, smooth ramp (p39/p_max)^0.5
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float log_p39 = a - logZ39;
+                const float log_p38 = fmaxf(b - logZ38, -9.210340f);
+                const float raw_delta = log_p39 - log_p38;
+                if (raw_delta < 0.0f) {
+                    const float delta = fmaxf(-5.0f, raw_delta);
+                    z39[i] = a + eff_beta * delta;
+                } else if (log_p39 >= -6.907755f) {
+                    const float delta = fminf(2.5f, raw_delta);
+                    const float w = expf(0.5f * (a - m39));
+                    z39[i] = a + eff_beta * w * delta;
+                }
+            }
+        }
+    } else {
+        // Safe-DoLa (mode 1/2):
+        // - Hard absolute probability floor p39 >= 1e-3 (log_p39 >= -6.907755)
+        // - Floor p38 >= 1e-4 (log_p38 >= -9.210340) to eliminate tail log-ratio singularity
+        // - Asymmetric delta clamp [-5.0, +2.5] (strong pivot suppression, capped promotion)
+        // - Smooth plausibility ramp (p39 / p_max)^0.5 = exp(0.5 * (a - m39))
+        for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+            const float a = z39[i];
+            const float b = z38[i];
+            if (isfinite(a) && isfinite(b) && a >= thr) {
+                const float log_p39 = a - logZ39;
+                if (log_p39 < -6.907755f) continue;
+                const float log_p38 = fmaxf(b - logZ38, -9.210340f);
+                const float delta = fminf(2.5f, fmaxf(-5.0f, log_p39 - log_p38));
+                const float w = expf(0.5f * (a - m39));
+                z39[i] = a + eff_beta * w * delta;
+            }
         }
     }
 }
 
 void dola_contrast_logits(float* logits39, const float* logits38, int rows, int64_t n_vocab,
-                          float beta, float alpha, float min_entropy, void* stream) {
+                          float beta, float alpha, float min_entropy, void* stream, int mode) {
     if (rows <= 0 || n_vocab <= 0 || beta == 0.0f || logits39 == nullptr || logits38 == nullptr) return;
     dola_contrast_logits_kernel<<<rows, THREADS, 0, (cudaStream_t) stream>>>(
-        logits39, logits38, n_vocab, beta, alpha, min_entropy);
+        logits39, logits38, n_vocab, beta, alpha, min_entropy, mode);
     check_launch("dola_contrast_logits");
     sync_if_needed(stream, "dola_contrast_logits");
 }

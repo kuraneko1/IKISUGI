@@ -471,6 +471,68 @@ static bool no_multi_gr() {
     return off;
 }
 
+__global__ void gr_stream_subset_norm_match_kernel(const float* __restrict__ gated, const float* __restrict__ h_full,
+                                                   int n_embd, int hc, int stream_mask, float* __restrict__ out) {
+    __shared__ float smem[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    float sq_sub = 0.0f;
+    float sq_full = 0.0f;
+    for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
+        float m = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            if (stream_mask & (1 << c)) m += gated[(size_t) c * n_embd + d];
+        }
+        out[d] = m;
+        sq_sub += m * m;
+        const float f = h_full[d];
+        sq_full += f * f;
+    }
+    sq_sub = warp_sumf(sq_sub);
+    if (lane == 0) smem[warp] = sq_sub;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        v = warp_sumf(v);
+        if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    const float norm_sub = sqrtf(smem[0] + 1e-12f);
+
+    sq_full = warp_sumf(sq_full);
+    if (lane == 0) smem[warp] = sq_full;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? smem[lane] : 0.0f;
+        v = warp_sumf(v);
+        if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    const float scale = sqrtf(smem[0] + 1e-12f) / norm_sub;
+
+    for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
+        out[d] *= scale;
+    }
+}
+
+void gr_read_stream_subset(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
+                           const float* h_full, float eps, const GrShapes& s, const GrWorkspace& ws,
+                           int stream_mask, float* out_mixed, void* stream) {
+    if (s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
+    const int n_embd = (int) s.n_embd, hc = (int) s.hc, hc_lr = (int) s.hc_lr;
+    const int hc_dim = (int) (s.hc * s.n_embd);
+    cudaStream_t st = (cudaStream_t) stream;
+    gr_norm_kernel<true><<<hc, THREADS, 0, st>>>(R, w_norm, eps, n_embd, ws.xn, ws.xq);
+    gr_down_kernel<float><<<hc_lr, THREADS, 0, st>>>(
+        ws.xn, w_down, hc_dim, hc_lr, hc, ws.lo, nullptr, nullptr, false);
+    gr_gate_kernel<float><<<(hc_dim + WARPS - 1) / WARPS, THREADS, 0, st>>>(
+        ws.lo, w_up, ws.xn, hc_dim, hc_lr, ws.gated);
+    gr_stream_subset_norm_match_kernel<<<1, THREADS, 0, st>>>(
+        ws.gated, h_full, n_embd, hc, stream_mask, out_mixed);
+}
+
 void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
                    const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws,
                    float* xn_multi, float* lo_multi, float* gated_multi, float* mixed, float* inject,

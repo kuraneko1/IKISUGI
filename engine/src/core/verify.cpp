@@ -1080,15 +1080,16 @@ void Verifier::set_l39_ffn_scale(float s) {
     cudaMemcpy(d_l39_ffn_scale_, &s, sizeof(float), cudaMemcpyHostToDevice);
 }
 
-void Verifier::set_dola(float beta, float alpha, float min_entropy, int layer) {
+void Verifier::set_dola(float beta, float alpha, float min_entropy, int layer, int mode) {
     if (next_ != nullptr) {
-        next_->set_dola(beta, alpha, min_entropy, layer);
+        next_->set_dola(beta, alpha, min_entropy, layer, mode);
         return;
     }
     dola_beta_ = beta;
     dola_alpha_ = alpha;
     dola_entropy_ = min_entropy;
     dola_layer_ = layer;
+    dola_mode_ = mode;
 }
 
 void Verifier::set_hc_stream_scales(const float scales[4]) {
@@ -1367,10 +1368,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* da = std::getenv("STRATA_DOLA_ALPHA");
         const char* dh = std::getenv("STRATA_DOLA_ENTROPY");
         const char* dl = std::getenv("STRATA_DOLA_LAYER");
+        const char* dm = std::getenv("STRATA_DOLA_MODE");
         if (db && db[0]) dola_beta_ = std::strtof(db, nullptr);
         if (da && da[0]) dola_alpha_ = std::clamp(std::strtof(da, nullptr), 0.0f, 1.0f);
         if (dh && dh[0]) dola_entropy_ = std::max(0.0f, std::strtof(dh, nullptr));
         if (dl && dl[0]) dola_layer_ = std::atoi(dl);
+        if (dm && dm[0]) dola_mode_ = std::atoi(dm);
         const WeightRef* hn = wt.find("output_hc_norm.weight");
         if (hn != nullptr && hn->kind == WeightKind::F32) {
             const size_t n_el = (size_t) HC * (size_t) N;
@@ -4225,44 +4228,79 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 
             float* ref_mixed = dola_mixed38_ + 4 * m_plane;
             float eff_beta = dola_beta_;
-            if (!multi_mode) {
-                if (!project_hc_slot(single_slot, ref_mixed)) return false;
-            } else {
-                for (int s = 0; s < 4; ++s) {
-                    if (!project_hc_slot(s, dola_mixed38_ + (size_t) s * m_plane)) return false;
-                }
-                const float* m0 = dola_mixed38_ + 0 * m_plane;
-                const float* m1 = dola_mixed38_ + 1 * m_plane;
-                const float* m2 = dola_mixed38_ + 2 * m_plane;
-                const float* m3 = dola_mixed38_ + 3 * m_plane;
-                if (dola_layer_ == -1) {
-                    // Smooth 4-layer mean anchor: mean(L35..L38)
-                    strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
-                                                     0.25f, 0.25f, 0.25f, 0.25f, 0.0f,
-                                                     ref_mixed, (int64_t) T * N, cs_);
-                } else {
-                    // Exact 5-layer DeLTa OLS virtual-L40 extrapolation: [-0.4, -0.1, +0.2, +0.5, +0.8]
-                    strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
-                                                     -0.4f, -0.1f, 0.2f, 0.5f, 0.8f,
-                                                     ref_mixed, (int64_t) T * N, cs_);
-                    eff_beta = -dola_beta_;   // logits39 + beta * (log_p40 - log_p39)
-                }
-            }
+            const bool scd_only = (dola_layer_ == 41 || dola_layer_ == 42);
+            const bool scd_stack = (dola_layer_ == 43);
 
-            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
-                const int HT = std::min(T - h0, kFusedGrMaxT);
-                float* const hl38 = dola_logits38_ + (size_t) h0 * (size_t) n_vocab_;
-                native_quantize_q8_1(ref_mixed + (size_t) h0 * N, xq_, (int) N, HT, cs_);
-                if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs_);
-                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl38, (int) N,
-                                                    (int) n_vocab_, (int) HT, cs_);
+            auto project_scd_subset = [&](int stream_mask, float* dst_mixed) {
+                const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+                for (int t = 0; t < T; ++t) {
+                    strata::kernels::gr_read_stream_subset(
+                        R_ + (size_t) t * (size_t) (HC * N),
+                        hn_ptr,
+                        (const uint16_t*) hd->data,
+                        (const uint16_t*) hu->data,
+                        head_mixed_ + (size_t) t * (size_t) N,
+                        1e-6f, gs, ss_->block.gr, stream_mask,
+                        dst_mixed + (size_t) t * (size_t) N, cs_);
+                }
+            };
+
+            auto project_head_logits38 = [&](const float* src_mixed) {
+                for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
+                    const int HT = std::min(T - h0, kFusedGrMaxT);
+                    float* const hl38 = dola_logits38_ + (size_t) h0 * (size_t) n_vocab_;
+                    native_quantize_q8_1(src_mixed + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+                    if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                        if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs_);
+                        strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl38, (int) N,
+                                                        (int) n_vocab_, (int) HT, cs_);
+                    } else {
+                        native_mmvq(head_->type(), head_->weights(), xq_, hl38, (int) N, (int) n_vocab_, HT, cs_);
+                    }
+                }
+            };
+
+            if (scd_only) {
+                // Frozen-Gate SCD: 41 = s1-only (0x2), 42 = s1+s2 (0x6)
+                project_scd_subset((dola_layer_ == 41) ? 0x2 : 0x6, ref_mixed);
+                project_head_logits38(ref_mixed);
+                strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
+                                                      eff_beta, dola_alpha_, dola_entropy_, cs_, dola_mode_);
+            } else {
+                if (!multi_mode) {
+                    if (!project_hc_slot(single_slot, ref_mixed)) return false;
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, hl38, (int) N, (int) n_vocab_, HT, cs_);
+                    for (int s = 0; s < 4; ++s) {
+                        if (!project_hc_slot(s, dola_mixed38_ + (size_t) s * m_plane)) return false;
+                    }
+                    const float* m0 = dola_mixed38_ + 0 * m_plane;
+                    const float* m1 = dola_mixed38_ + 1 * m_plane;
+                    const float* m2 = dola_mixed38_ + 2 * m_plane;
+                    const float* m3 = dola_mixed38_ + 3 * m_plane;
+                    if (dola_layer_ == -1) {
+                        // Smooth 4-layer mean anchor: mean(L35..L38)
+                        strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
+                                                         0.25f, 0.25f, 0.25f, 0.25f, 0.0f,
+                                                         ref_mixed, (int64_t) T * N, cs_);
+                    } else {
+                        // Exact 5-layer DeLTa OLS virtual-L40 extrapolation: [-0.4, -0.1, +0.2, +0.5, +0.8]
+                        strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
+                                                         -0.4f, -0.1f, 0.2f, 0.5f, 0.8f,
+                                                         ref_mixed, (int64_t) T * N, cs_);
+                        eff_beta = -dola_beta_;   // logits39 + beta * (log_p40 - log_p39)
+                    }
+                }
+                project_head_logits38(ref_mixed);
+                strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
+                                                      eff_beta, dola_alpha_, dola_entropy_, cs_, dola_mode_);
+                if (scd_stack) {
+                    // Orthogonal Depth (L38->L39) + Width (Frozen-Gate SCD s1-only, mode=7, beta=0.75)
+                    project_scd_subset(0x2, ref_mixed);
+                    project_head_logits38(ref_mixed);
+                    strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
+                                                          0.75f, dola_alpha_, dola_entropy_, cs_, 7);
                 }
             }
-            strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
-                                                  eff_beta, dola_alpha_, dola_entropy_, cs_);
             const bool will_resample = (!sampling_.greedy && sampling_.temperature > 0.0f) ||
                                        hist_d_ != nullptr || sampling_.logit_bias != nullptr;
             if (!will_resample) {

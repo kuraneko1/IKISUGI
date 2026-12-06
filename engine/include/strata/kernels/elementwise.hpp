@@ -49,7 +49,7 @@ void scale_inplace_dev(float* x, int64_t n, const float* d_scale, void* stream);
 ///   logits39[v] += beta * ((logits39[v] - logZ39) - (logits38[v] - logZ38)).
 /// Tokens outside V_head are left untouched (prevents tail blowup while preserving top-p/EOS calibration).
 void dola_contrast_logits(float* logits39, const float* logits38, int rows, int64_t n_vocab,
-                          float beta, float alpha, float min_entropy, void* stream);
+                          float beta, float alpha, float min_entropy, void* stream, int mode = 0);
 /// `out[i] = w0*x0[i] + w1*x1[i] + w2*x2[i] + w3*x3[i] + w4*x4[i]` (for multi-layer DeLTa / smooth-anchor fusion).
 void linear_combine5(const float* x0, const float* x1, const float* x2, const float* x3, const float* x4,
                      float w0, float w1, float w2, float w3, float w4, float* out, int64_t n, void* stream);

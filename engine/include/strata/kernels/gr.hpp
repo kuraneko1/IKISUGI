@@ -112,6 +112,12 @@ inline size_t gr_workspace_bytes(const GrShapes& s) { GrWorkspace w; return gr_w
 void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
              const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws, float* mixed,
              float* inject, void* stream);
+/// Frozen-Gate Stream-Contrastive Decoding (SCD): computes the exact full-4-stream output_hc gate,
+/// extracts the selected stream subset (bitmask `stream_mask`, e.g. 0x2=s1, 0x6=s1+s2), and L2-norm-matches
+/// the subset vector to `h_full` into `out_mixed`.
+void gr_read_stream_subset(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
+                           const float* h_full, float eps, const GrShapes& s, const GrWorkspace& ws,
+                           int stream_mask, float* out_mixed, void* stream);
 
 void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
                    const uint16_t* w_inject, float eps, const GrShapes& s, const GrWorkspace& ws,
