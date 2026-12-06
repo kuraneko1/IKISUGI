@@ -169,6 +169,106 @@ void scale_inplace_dev(float* x, int64_t n, const float* d_scale, void* stream) 
     sync_if_needed(stream, "scale_inplace_dev");
 }
 
+__device__ __forceinline__ float dola_block_max(float v, float* smem) {
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        const int nwarps = blockDim.x >> 5;
+        v = (lane < nwarps) ? smem[lane] : -1e38f;
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+        if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__device__ __forceinline__ float dola_block_sum(float v, float* smem) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) smem[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        const int nwarps = blockDim.x >> 5;
+        v = (lane < nwarps) ? smem[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) smem[0] = v;
+    }
+    __syncthreads();
+    return smem[0];
+}
+
+__global__ void dola_contrast_logits_kernel(float* __restrict__ logits39, const float* __restrict__ logits38,
+                                            int64_t n_vocab, float beta, float alpha, float min_entropy) {
+    __shared__ float smem[32];
+    const int row = blockIdx.x;
+    float* __restrict__ z39 = logits39 + (int64_t) row * n_vocab;
+    const float* __restrict__ z38 = logits38 + (int64_t) row * n_vocab;
+
+    float m39 = -1e38f;
+    float m38 = -1e38f;
+    for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+        const float a = z39[i];
+        const float b = z38[i];
+        if (isfinite(a)) m39 = fmaxf(m39, a);
+        if (isfinite(b)) m38 = fmaxf(m38, b);
+    }
+    m39 = dola_block_max(m39, smem);
+    m38 = dola_block_max(m38, smem);
+    if (m39 <= -1e37f || m38 <= -1e37f) return;
+
+    float s39 = 0.0f;
+    float sz39 = 0.0f;
+    float s38 = 0.0f;
+    for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+        const float a = z39[i];
+        if (isfinite(a)) {
+            const float x = a - m39;
+            const float e = expf(x);
+            s39 += e;
+            sz39 += x * e;
+        }
+        const float b = z38[i];
+        if (isfinite(b)) {
+            s38 += expf(b - m38);
+        }
+    }
+    s39 = dola_block_sum(s39, smem);
+    sz39 = dola_block_sum(sz39, smem);
+    s38 = dola_block_sum(s38, smem);
+    if (s39 <= 0.0f || s38 <= 0.0f) return;
+
+    const float log_s39 = logf(s39);
+    const float H39 = log_s39 - (sz39 / s39);
+    if (H39 < min_entropy) return;
+
+    const float logZ39 = m39 + log_s39;
+    const float logZ38 = m38 + logf(s38);
+    const float thr = (alpha > 0.0f) ? (m39 + logf(alpha)) : -1e37f;
+
+    for (int64_t i = threadIdx.x; i < n_vocab; i += blockDim.x) {
+        const float a = z39[i];
+        const float b = z38[i];
+        if (isfinite(a) && isfinite(b) && a >= thr) {
+            const float log_p39 = a - logZ39;
+            const float log_p38 = b - logZ38;
+            z39[i] = a + beta * (log_p39 - log_p38);
+        }
+    }
+}
+
+void dola_contrast_logits(float* logits39, const float* logits38, int rows, int64_t n_vocab,
+                          float beta, float alpha, float min_entropy, void* stream) {
+    if (rows <= 0 || n_vocab <= 0 || beta == 0.0f || logits39 == nullptr || logits38 == nullptr) return;
+    dola_contrast_logits_kernel<<<rows, THREADS, 0, (cudaStream_t) stream>>>(
+        logits39, logits38, n_vocab, beta, alpha, min_entropy);
+    check_launch("dola_contrast_logits");
+    sync_if_needed(stream, "dola_contrast_logits");
+}
+
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     add_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);

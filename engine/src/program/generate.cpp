@@ -18173,6 +18173,12 @@ int main(int argc, char** argv) {
             bool req_slot_read = false;
             const char* l39_env = std::getenv("STRATA_L39_FFN_SCALE");
             float req_l39_ffn = (l39_env && l39_env[0]) ? std::strtof(l39_env, nullptr) : 1.0f;
+            const char* dola_b_env = std::getenv("STRATA_DOLA_BETA");
+            const char* dola_a_env = std::getenv("STRATA_DOLA_ALPHA");
+            const char* dola_h_env = std::getenv("STRATA_DOLA_ENTROPY");
+            float req_dola_beta = (dola_b_env && dola_b_env[0]) ? std::strtof(dola_b_env, nullptr) : 0.0f;
+            float req_dola_alpha = (dola_a_env && dola_a_env[0]) ? std::strtof(dola_a_env, nullptr) : 0.1f;
+            float req_dola_entropy = (dola_h_env && dola_h_env[0]) ? std::strtof(dola_h_env, nullptr) : 0.0f;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -18228,6 +18234,9 @@ int main(int argc, char** argv) {
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "l39_ffn" && std::isfinite(fv)) req_l39_ffn = fv;
+                    else if (key == "dola_beta" && std::isfinite(fv)) req_dola_beta = fv;
+                    else if (key == "dola_alpha" && std::isfinite(fv)) req_dola_alpha = std::clamp(fv, 0.0f, 1.0f);
+                    else if (key == "dola_entropy" && std::isfinite(fv)) req_dola_entropy = std::max(0.0f, fv);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -18245,6 +18254,7 @@ int main(int argc, char** argv) {
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
             ver.set_l39_ffn_scale(req_l39_ffn);
+            ver.set_dola(req_dola_beta, req_dola_alpha, req_dola_entropy);
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;

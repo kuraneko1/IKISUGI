@@ -43,6 +43,13 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
 void scale_inplace(float* x, int64_t n, float s, void* stream);
 /// `x[i] *= *d_scale` in place (reads scalar from device memory so CUDA Graphs can update scale without recapture).
 void scale_inplace_dev(float* x, int64_t n, const float* d_scale, void* stream);
+/// In-place soft-APC late-layer logit contrast (DoLa L39 vs L38):
+/// For each row, if Shannon entropy H(softmax(logits39)) >= min_entropy, adjusts every token in
+/// V_head = {v : logits39[v] >= max(logits39) + log(alpha)} by:
+///   logits39[v] += beta * ((logits39[v] - logZ39) - (logits38[v] - logZ38)).
+/// Tokens outside V_head are left untouched (prevents tail blowup while preserving top-p/EOS calibration).
+void dola_contrast_logits(float* logits39, const float* logits38, int rows, int64_t n_vocab,
+                          float beta, float alpha, float min_entropy, void* stream);
 /// `dst[i] += src[i]`.  **ADDED FOR R4's HIT/MISS SPLIT, WHERE THE TWO HALVES COME FROM DIFFERENT
 /// ENGINES.**  The CPU writes the misses into `parts` and the GPU writes the resident experts into a
 /// buffer of their own, so that the GPU's work can run CONCURRENTLY with the CPU's instead of after it -

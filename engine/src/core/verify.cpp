@@ -783,13 +783,17 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
-    if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_ || d_l39_ffn_scale_) {
+    if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_ || d_l39_ffn_scale_ ||
+        dola_h38_ || dola_mixed38_ || dola_logits38_) {
         const OnDevice on_ll(device_);
         if (ll_dev_) cudaFree(ll_dev_);
         if (ll_proj_R_) cudaFree(ll_proj_R_);
         if (ll_proj_mixed_) cudaFree(ll_proj_mixed_);
         if (ll_proj_logits_) cudaFree(ll_proj_logits_);
         if (d_l39_ffn_scale_) cudaFree(d_l39_ffn_scale_);
+        if (dola_h38_) cudaFree(dola_h38_);
+        if (dola_mixed38_) cudaFree(dola_mixed38_);
+        if (dola_logits38_) cudaFree(dola_logits38_);
     }
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
@@ -972,6 +976,15 @@ void Verifier::logit_lens_write(int row0, int n_rows, const int32_t* tokens, int
                         last->head_ != nullptr && last->head_->loaded() &&
                         last->lo_ != nullptr && last->rs_ != nullptr && last->xn_ != nullptr;
 
+    std::vector<float> hn_host;
+    if (hn != nullptr && hn->kind == WeightKind::F32 && last->head_ != nullptr && last->head_->loaded()) {
+        hn_host.resize((size_t) D);
+        if (cudaMemcpy(hn_host.data(), hn->data, (size_t) D * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            hn_host.clear();
+        }
+    }
+    std::vector<float> stream_mixed((size_t) N);
+
     BlockBuffers bb = last->ss_->block;
     bb.R = last->ll_proj_R_;
     bb.mixed = last->ll_proj_mixed_;
@@ -1024,6 +1037,29 @@ void Verifier::logit_lens_write(int row0, int n_rows, const int32_t* tokens, int
                 }
                 summaries.push_back(logit_lens_summarize(sl.v->ll_slot_labels_[si], logits_host.data(),
                                                          V, out[t], cfg.top_k));
+
+                // Also probe each individual HC stream (L39_s0..L39_s3) right before output_hc gating.
+                if (sl.v == last && si + 1 == sl.n_slots && !hn_host.empty()) {
+                    for (int64_t s = 0; s < HC; ++s) {
+                        const float* rs = src + (size_t) s * (size_t) N;
+                        double ss2 = 0.0;
+                        for (int64_t j = 0; j < N; ++j) ss2 += (double) rs[j] * (double) rs[j];
+                        const float inv = (float) (1.0 / std::sqrt(ss2 / (double) N + 1e-6));
+                        const float* wn = hn_host.data() + (size_t) s * (size_t) N;
+                        for (int64_t j = 0; j < N; ++j) stream_mixed[(size_t) j] = rs[j] * inv * wn[j];
+                        if (cudaMemcpyAsync(last->ll_proj_mixed_, stream_mixed.data(), (size_t) N * sizeof(float),
+                                            cudaMemcpyHostToDevice, last->cs_) != cudaSuccess ||
+                            !last->head_->run(last->ll_proj_mixed_, last->ll_proj_logits_, last->cs_, perr) ||
+                            cudaMemcpyAsync(logits_host.data(), last->ll_proj_logits_, (size_t) V * sizeof(float),
+                                            cudaMemcpyDeviceToHost, last->cs_) != cudaSuccess ||
+                            cudaStreamSynchronize(last->cs_) != cudaSuccess) {
+                            std::fprintf(stderr, "strata: logit-lens stream s%lld projection failed\n", (long long) s);
+                            return;
+                        }
+                        summaries.push_back(logit_lens_summarize("L39_s" + std::to_string(s), logits_host.data(),
+                                                                 V, out[t], cfg.top_k));
+                    }
+                }
             }
         }
         if (!logit_lens_write_record(pos0 + t, tokens[t], out[t], ple_s, summaries)) {
@@ -1041,6 +1077,16 @@ void Verifier::set_l39_ffn_scale(float s) {
     if (d_l39_ffn_scale_ == nullptr) return;
     const OnDevice on_device(device_);
     cudaMemcpy(d_l39_ffn_scale_, &s, sizeof(float), cudaMemcpyHostToDevice);
+}
+
+void Verifier::set_dola(float beta, float alpha, float min_entropy) {
+    if (next_ != nullptr) {
+        next_->set_dola(beta, alpha, min_entropy);
+        return;
+    }
+    dola_beta_ = beta;
+    dola_alpha_ = alpha;
+    dola_entropy_ = min_entropy;
 }
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
@@ -1290,6 +1336,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: d_l39_ffn_scale allocation failed";
             return false;
         }
+        if (cudaMalloc((void**) &dola_h38_, (size_t) T * (size_t) HC * (size_t) N * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &dola_mixed38_, (size_t) T * (size_t) N * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &dola_logits38_, (size_t) T * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+            err = "verify: dola scratch allocation failed";
+            return false;
+        }
+        const char* db = std::getenv("STRATA_DOLA_BETA");
+        const char* da = std::getenv("STRATA_DOLA_ALPHA");
+        const char* dh = std::getenv("STRATA_DOLA_ENTROPY");
+        if (db && db[0]) dola_beta_ = std::strtof(db, nullptr);
+        if (da && da[0]) dola_alpha_ = std::clamp(std::strtof(da, nullptr), 0.0f, 1.0f);
+        if (dh && dh[0]) dola_entropy_ = std::max(0.0f, std::strtof(dh, nullptr));
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -2899,6 +2957,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
+        if (le_ >= g.n_layers && l == g.n_layers - 2 && dola_h38_ != nullptr && !batch_rec_) {
+            const bool already_written = cvec().covers(l);
+            for (int t = tb; t < te; ++t) {
+                float* dst = dola_h38_ + (size_t) t * (size_t) (HC * N);
+                if (already_written) {
+                    cudaMemcpyAsync(dst, Rt(t), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+                } else {
+                    gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, dst, cs);
+                }
+            }
+        }
         if (ll_on_ && !batch_rec_ && l < (int64_t) ll_layer_slot_.size() && ll_layer_slot_[(size_t) l] >= 0) {
             const size_t n_slots = ll_slot_labels_.size();
             const int slot = ll_layer_slot_[(size_t) l];
@@ -4067,6 +4136,79 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
+    }
+    if (head_sampling_ && dola_beta_ != 0.0f && dola_h38_ != nullptr && dola_mixed38_ != nullptr &&
+        dola_logits38_ != nullptr && head_ != nullptr && head_->loaded()) {
+        const WeightRef* hn = wt_->find("output_hc_norm.weight");
+        const WeightRef* hd = wt_->find("output_hc_down.weight");
+        const WeightRef* hu = wt_->find("output_hc_up.weight");
+        if (hn && hd && hu) {
+            const int64_t HC = g.hc, N = g.n_embd;
+            const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
+            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
+                const int HT = std::min(T - h0, kFusedGrMaxT);
+                bool q8_head = false;
+                if (mix_q8 || head_mix_multi_enabled()) {
+                    FusedGrArgs fa[kFusedGrMaxT];
+                    for (int t = h0; t < h0 + HT; ++t) {
+                        FusedGrArgs& a = fa[t - h0];
+                        float* r38 = dola_h38_ + (size_t) t * (size_t) (HC * N);
+                        a.R = r38;
+                        a.R_out = r38;
+                        a.apply = false;
+                        a.w_norm = (const float*) hn->data;
+                        a.w_down = (const uint16_t*) hd->data;
+                        a.w_up = (const uint16_t*) hu->data;
+                        a.w_inject = nullptr;
+                        a.q8_down = mix_q8 ? (const uint8_t*) hd->hc_q8 : nullptr;
+                        a.q8_up = mix_q8 ? (const uint8_t*) hu->hc_q8 : nullptr;
+                        a.eps = 1e-6f;
+                        a.lo = lo_ + t * g.hc_lr;
+                        a.rs = rs_ + t * HC;
+                        a.mixed = dola_mixed38_ + (size_t) t * (size_t) N;
+                        if (qcnt_ != nullptr) {
+                            a.q8_cnt = qcnt_;
+                            a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36;
+                        }
+                    }
+                    q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs_);
+                } else {
+                    for (int t = h0; t < h0 + HT; ++t) {
+                        BlockBuffers bb = ss_->block;
+                        bb.R = dola_h38_ + (size_t) t * (size_t) (HC * N);
+                        bb.mixed = dola_mixed38_ + (size_t) t * (size_t) N;
+                        if (!lm_head_mix(*wt_, g, bb, cs_, err)) return false;
+                    }
+                }
+                float* const hl38 = dola_logits38_ + (size_t) h0 * (size_t) n_vocab_;
+                if (!q8_head) native_quantize_q8_1(dola_mixed38_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+                if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs_);
+                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl38, (int) N,
+                                                    (int) n_vocab_, (int) HT, cs_);
+                } else {
+                    native_mmvq(head_->type(), head_->weights(), xq_, hl38, (int) N, (int) n_vocab_, HT, cs_);
+                }
+            }
+            strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
+                                                  dola_beta_, dola_alpha_, dola_entropy_, cs_);
+            const bool will_resample = (!sampling_.greedy && sampling_.temperature > 0.0f) ||
+                                       hist_d_ != nullptr || sampling_.logit_bias != nullptr;
+            if (!will_resample) {
+                if (argmax_rows_wanted()) {
+                    argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+                } else {
+                    SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs_);
+                }
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                    err = "verify: dola greedy argmax failed";
+                    return false;
+                }
+            }
+        }
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {

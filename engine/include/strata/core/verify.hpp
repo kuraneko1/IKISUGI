@@ -402,6 +402,9 @@ public:
     /// Dynamically update Layer-39 FFN residual delta scale (device scalar; CUDA-graph safe, 1.0 = stock).
     void set_l39_ffn_scale(float s);
 
+    /// Dynamically configure soft-APC L38->L39 logit contrast (beta=0 disables with zero head overhead).
+    void set_dola(float beta, float alpha, float min_entropy);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -730,6 +733,12 @@ private:
     float* ll_proj_mixed_ = nullptr;              ///< [n_embd] scratch on final stage for lm_head
     float* ll_proj_logits_ = nullptr;             ///< [n_vocab] scratch on final stage for lm_head
     float* d_l39_ffn_scale_ = nullptr;            ///< [1] device scalar on final stage for dynamic L39 FFN scaling
+    float* dola_h38_ = nullptr;                   ///< [max_t][hc * n_embd] L38 completed residual on final stage
+    float* dola_mixed38_ = nullptr;               ///< [max_t][n_embd] output_hc(L38) scratch on final stage
+    float* dola_logits38_ = nullptr;              ///< [max_t][n_vocab] L38 projected logits on final stage
+    float dola_beta_ = 0.0f;                      ///< DoLa L39-L38 contrast weight (0 = disabled)
+    float dola_alpha_ = 0.1f;                     ///< soft-APC threshold alpha in [0, 1]
+    float dola_entropy_ = 0.0f;                   ///< minimum L39 entropy (nats) to trigger DoLa contrast
     bool ll_owner_ = false;                       ///< true on stage 0 (lb_ == 0) when logit-lens is enabled
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
