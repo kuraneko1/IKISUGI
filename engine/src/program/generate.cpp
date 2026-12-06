@@ -18179,6 +18179,7 @@ int main(int argc, char** argv) {
             float req_dola_beta = (dola_b_env && dola_b_env[0]) ? std::strtof(dola_b_env, nullptr) : 0.0f;
             float req_dola_alpha = (dola_a_env && dola_a_env[0]) ? std::strtof(dola_a_env, nullptr) : 0.1f;
             float req_dola_entropy = (dola_h_env && dola_h_env[0]) ? std::strtof(dola_h_env, nullptr) : 0.0f;
+            float req_hc_streams[4] = {1.0f, 1.0f, 1.0f, 1.0f};
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -18237,6 +18238,12 @@ int main(int argc, char** argv) {
                     else if (key == "dola_beta" && std::isfinite(fv)) req_dola_beta = fv;
                     else if (key == "dola_alpha" && std::isfinite(fv)) req_dola_alpha = std::clamp(fv, 0.0f, 1.0f);
                     else if (key == "dola_entropy" && std::isfinite(fv)) req_dola_entropy = std::max(0.0f, fv);
+                    else if (key == "hc_streams") {
+                        float vals[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                        if (std::sscanf(tok.c_str() + eq + 1, "%f,%f,%f,%f", &vals[0], &vals[1], &vals[2], &vals[3]) == 4) {
+                            for (int i = 0; i < 4; ++i) if (std::isfinite(vals[i])) req_hc_streams[i] = vals[i];
+                        }
+                    }
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -18255,6 +18262,7 @@ int main(int argc, char** argv) {
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
             ver.set_l39_ffn_scale(req_l39_ffn);
             ver.set_dola(req_dola_beta, req_dola_alpha, req_dola_entropy);
+            ver.set_hc_stream_scales(req_hc_streams);
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;

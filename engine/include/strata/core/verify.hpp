@@ -405,6 +405,9 @@ public:
     /// Dynamically configure soft-APC L38->L39 logit contrast (beta=0 disables with zero head overhead).
     void set_dola(float beta, float alpha, float min_entropy);
 
+    /// Dynamically scale the 4 streams of output_hc_norm.weight in-place (bit-exact with GGUF weight patch).
+    void set_hc_stream_scales(const float scales[4]);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -739,6 +742,8 @@ private:
     float dola_beta_ = 0.0f;                      ///< DoLa L39-L38 contrast weight (0 = disabled)
     float dola_alpha_ = 0.1f;                     ///< soft-APC threshold alpha in [0, 1]
     float dola_entropy_ = 0.0f;                   ///< minimum L39 entropy (nats) to trigger DoLa contrast
+    float* d_hc_norm_scaled_ = nullptr;           ///< [hc * n_embd] device copy of output_hc_norm.weight (CUDA-graph safe)
+    std::vector<float> h_hc_norm_orig_;           ///< host backup of original output_hc_norm.weight
     bool ll_owner_ = false;                       ///< true on stage 0 (lb_ == 0) when logit-lens is enabled
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()

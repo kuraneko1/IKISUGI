@@ -784,7 +784,7 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_ || d_l39_ffn_scale_ ||
-        dola_h38_ || dola_mixed38_ || dola_logits38_) {
+        dola_h38_ || dola_mixed38_ || dola_logits38_ || d_hc_norm_scaled_) {
         const OnDevice on_ll(device_);
         if (ll_dev_) cudaFree(ll_dev_);
         if (ll_proj_R_) cudaFree(ll_proj_R_);
@@ -794,6 +794,7 @@ Verifier::~Verifier() {
         if (dola_h38_) cudaFree(dola_h38_);
         if (dola_mixed38_) cudaFree(dola_mixed38_);
         if (dola_logits38_) cudaFree(dola_logits38_);
+        if (d_hc_norm_scaled_) cudaFree(d_hc_norm_scaled_);
     }
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
@@ -1089,6 +1090,25 @@ void Verifier::set_dola(float beta, float alpha, float min_entropy) {
     dola_entropy_ = min_entropy;
 }
 
+void Verifier::set_hc_stream_scales(const float scales[4]) {
+    if (next_ != nullptr) {
+        next_->set_hc_stream_scales(scales);
+        return;
+    }
+    if (d_hc_norm_scaled_ == nullptr || h_hc_norm_orig_.empty() || g_ == nullptr) return;
+    const int64_t HC = g_->hc, N = g_->n_embd;
+    if ((int64_t) h_hc_norm_orig_.size() != HC * N) return;
+    std::vector<float> scaled((size_t) (HC * N));
+    for (int64_t s = 0; s < HC; ++s) {
+        const float f = (s < 4) ? scales[s] : 1.0f;
+        for (int64_t j = 0; j < N; ++j) {
+            scaled[(size_t) (s * N + j)] = h_hc_norm_orig_[(size_t) (s * N + j)] * f;
+        }
+    }
+    const OnDevice on_device(device_);
+    cudaMemcpy(d_hc_norm_scaled_, scaled.data(), scaled.size() * sizeof(float), cudaMemcpyHostToDevice);
+}
+
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
     if (le_ >= 0 && le_ < g_->n_layers) return true;   // (the Metal window never sets le_: -1 = the last stage)
@@ -1348,6 +1368,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (db && db[0]) dola_beta_ = std::strtof(db, nullptr);
         if (da && da[0]) dola_alpha_ = std::clamp(std::strtof(da, nullptr), 0.0f, 1.0f);
         if (dh && dh[0]) dola_entropy_ = std::max(0.0f, std::strtof(dh, nullptr));
+        const WeightRef* hn = wt.find("output_hc_norm.weight");
+        if (hn != nullptr && hn->kind == WeightKind::F32) {
+            const size_t n_el = (size_t) HC * (size_t) N;
+            h_hc_norm_orig_.resize(n_el);
+            if (cudaMalloc((void**) &d_hc_norm_scaled_, n_el * sizeof(float)) != cudaSuccess ||
+                cudaMemcpy(h_hc_norm_orig_.data(), hn->data, n_el * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(d_hc_norm_scaled_, hn->data, n_el * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                err = "verify: d_hc_norm_scaled allocation failed";
+                return false;
+            }
+        }
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -3012,6 +3043,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        const float* const hn_ptr = (d_hc_norm_scaled_ != nullptr) ? d_hc_norm_scaled_ : (const float*) hn->data;
       for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (STRATA_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
@@ -3026,7 +3058,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
-                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_norm = hn_ptr; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.w_inject = nullptr;
                 a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
@@ -3041,7 +3073,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
                 a.bo_prev = bo_ + t * N; a.inj_prev = inj2_ + t * HC;
-                a.w_norm = (const float*) hn->data;
+                a.w_norm = hn_ptr;
                 a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data;
                 a.w_inject = nullptr;
@@ -3067,7 +3099,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
-                a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data;
+                a.w_norm = hn_ptr; a.w_down = (const uint16_t*) hd->data;
                 a.w_up = (const uint16_t*) hu->data; a.eps = EPS;
                 a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC; a.mixed = head_mixed_ + t * N;
                 if (qcnt_ != nullptr) { a.q8_cnt = qcnt_; a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36; }
