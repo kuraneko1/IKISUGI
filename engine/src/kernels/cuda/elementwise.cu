@@ -148,11 +148,25 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
     sync_if_needed(stream, "gdn_gate");
 }
 
+__global__ void scale_dev_kernel(float* __restrict__ x, int64_t n, const float* __restrict__ d_scale) {
+    const float s = *d_scale;
+    if (s == 1.0f) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+}
+
 void scale_inplace(float* x, int64_t n, float s, void* stream) {
     if (n <= 0) return;
     scale_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, s);
     check_launch("scale_inplace");
     sync_if_needed(stream, "scale_inplace");
+}
+
+void scale_inplace_dev(float* x, int64_t n, const float* d_scale, void* stream) {
+    if (n <= 0 || d_scale == nullptr) return;
+    scale_dev_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(x, n, d_scale);
+    check_launch("scale_inplace_dev");
+    sync_if_needed(stream, "scale_inplace_dev");
 }
 
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {

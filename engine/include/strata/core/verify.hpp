@@ -399,6 +399,9 @@ public:
     /// STOP/follow/cap filtering) so warmup, prompt, and rejected draft rows are excluded.
     void logit_lens_write(int row0, int n_rows, const int32_t* tokens, int64_t pos0, const int32_t* out);
 
+    /// Dynamically update Layer-39 FFN residual delta scale (device scalar; CUDA-graph safe, 1.0 = stock).
+    void set_l39_ffn_scale(float s);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -726,6 +729,7 @@ private:
     float* ll_proj_R_ = nullptr;                  ///< [hc * n_embd] scratch on final stage for lm_head_mix
     float* ll_proj_mixed_ = nullptr;              ///< [n_embd] scratch on final stage for lm_head
     float* ll_proj_logits_ = nullptr;             ///< [n_vocab] scratch on final stage for lm_head
+    float* d_l39_ffn_scale_ = nullptr;            ///< [1] device scalar on final stage for dynamic L39 FFN scaling
     bool ll_owner_ = false;                       ///< true on stage 0 (lb_ == 0) when logit-lens is enabled
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()

@@ -783,12 +783,13 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
-    if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_) {
+    if (ll_dev_ || ll_proj_R_ || ll_proj_mixed_ || ll_proj_logits_ || d_l39_ffn_scale_) {
         const OnDevice on_ll(device_);
         if (ll_dev_) cudaFree(ll_dev_);
         if (ll_proj_R_) cudaFree(ll_proj_R_);
         if (ll_proj_mixed_) cudaFree(ll_proj_mixed_);
         if (ll_proj_logits_) cudaFree(ll_proj_logits_);
+        if (d_l39_ffn_scale_) cudaFree(d_l39_ffn_scale_);
     }
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
@@ -1032,6 +1033,16 @@ void Verifier::logit_lens_write(int row0, int n_rows, const int32_t* tokens, int
     }
 }
 
+void Verifier::set_l39_ffn_scale(float s) {
+    if (next_ != nullptr) {
+        next_->set_l39_ffn_scale(s);
+        return;
+    }
+    if (d_l39_ffn_scale_ == nullptr) return;
+    const OnDevice on_device(device_);
+    cudaMemcpy(d_l39_ffn_scale_, &s, sizeof(float), cudaMemcpyHostToDevice);
+}
+
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
     if (le_ >= 0 && le_ < g_->n_layers) return true;   // (the Metal window never sets le_: -1 = the last stage)
@@ -1270,6 +1281,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ll_cfg.path.c_str(), ll_cfg.top_k, (long long) g.n_layers);
         }
         ll_on_ = true;
+    }
+    if (le_ >= g.n_layers) {
+        const char* e = std::getenv("STRATA_L39_FFN_SCALE");
+        const float init_s = (e && e[0]) ? std::strtof(e, nullptr) : 1.0f;
+        if (cudaMalloc((void**) &d_l39_ffn_scale_, sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(d_l39_ffn_scale_, &init_s, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "verify: d_l39_ffn_scale allocation failed";
+            return false;
+        }
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -2522,6 +2542,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         stamp(l, 16, grp);
+        static const float g_l39_attn_scale = [] {
+            const char* e = std::getenv("STRATA_L39_ATTN_SCALE");
+            return (e && e[0]) ? std::strtof(e, nullptr) : 1.0f;
+        }();
+        if (l == g.n_layers - 1 && g_l39_attn_scale != 1.0f) {
+            strata::kernels::scale_inplace(bo_ + tb * N, (int64_t) n * N, g_l39_attn_scale, cs);
+        }
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (STRATA_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
@@ -2845,6 +2872,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
+        if (l == g.n_layers - 1 && d_l39_ffn_scale_ != nullptr) {
+            strata::kernels::scale_inplace_dev(bo_ + tb * N, (int64_t) n * N, d_l39_ffn_scale_, cs);
+        }
         if (tap_on_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch

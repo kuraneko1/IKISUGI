@@ -41,6 +41,8 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
 
 /// `x[i] *= s`, in place.
 void scale_inplace(float* x, int64_t n, float s, void* stream);
+/// `x[i] *= *d_scale` in place (reads scalar from device memory so CUDA Graphs can update scale without recapture).
+void scale_inplace_dev(float* x, int64_t n, const float* d_scale, void* stream);
 /// `dst[i] += src[i]`.  **ADDED FOR R4's HIT/MISS SPLIT, WHERE THE TWO HALVES COME FROM DIFFERENT
 /// ENGINES.**  The CPU writes the misses into `parts` and the GPU writes the resident experts into a
 /// buffer of their own, so that the GPU's work can run CONCURRENTLY with the CPU's instead of after it -
