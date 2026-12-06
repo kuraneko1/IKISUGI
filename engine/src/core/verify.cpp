@@ -1080,14 +1080,15 @@ void Verifier::set_l39_ffn_scale(float s) {
     cudaMemcpy(d_l39_ffn_scale_, &s, sizeof(float), cudaMemcpyHostToDevice);
 }
 
-void Verifier::set_dola(float beta, float alpha, float min_entropy) {
+void Verifier::set_dola(float beta, float alpha, float min_entropy, int layer) {
     if (next_ != nullptr) {
-        next_->set_dola(beta, alpha, min_entropy);
+        next_->set_dola(beta, alpha, min_entropy, layer);
         return;
     }
     dola_beta_ = beta;
     dola_alpha_ = alpha;
     dola_entropy_ = min_entropy;
+    dola_layer_ = layer;
 }
 
 void Verifier::set_hc_stream_scales(const float scales[4]) {
@@ -1356,8 +1357,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: d_l39_ffn_scale allocation failed";
             return false;
         }
-        if (cudaMalloc((void**) &dola_h38_, (size_t) T * (size_t) HC * (size_t) N * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &dola_mixed38_, (size_t) T * (size_t) N * sizeof(float)) != cudaSuccess ||
+        if (cudaMalloc((void**) &dola_h38_, 4 * (size_t) T * (size_t) HC * (size_t) N * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &dola_mixed38_, 5 * (size_t) T * (size_t) N * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &dola_logits38_, (size_t) T * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
             err = "verify: dola scratch allocation failed";
             return false;
@@ -1365,9 +1366,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* db = std::getenv("STRATA_DOLA_BETA");
         const char* da = std::getenv("STRATA_DOLA_ALPHA");
         const char* dh = std::getenv("STRATA_DOLA_ENTROPY");
+        const char* dl = std::getenv("STRATA_DOLA_LAYER");
         if (db && db[0]) dola_beta_ = std::strtof(db, nullptr);
         if (da && da[0]) dola_alpha_ = std::clamp(std::strtof(da, nullptr), 0.0f, 1.0f);
         if (dh && dh[0]) dola_entropy_ = std::max(0.0f, std::strtof(dh, nullptr));
+        if (dl && dl[0]) dola_layer_ = std::atoi(dl);
         const WeightRef* hn = wt.find("output_hc_norm.weight");
         if (hn != nullptr && hn->kind == WeightKind::F32) {
             const size_t n_el = (size_t) HC * (size_t) N;
@@ -2988,10 +2991,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
         }
-        if (le_ >= g.n_layers && l == g.n_layers - 2 && dola_h38_ != nullptr && !batch_rec_) {
+        if (le_ >= g.n_layers && l >= g.n_layers - 5 && l <= g.n_layers - 2 && dola_h38_ != nullptr && !batch_rec_) {
+            const int64_t slot = l - (g.n_layers - 5);   // 0=L35, 1=L36, 2=L37, 3=L38
+            const size_t plane = (size_t) max_t_ * (size_t) (HC * N);
             const bool already_written = cvec().covers(l);
             for (int t = tb; t < te; ++t) {
-                float* dst = dola_h38_ + (size_t) t * (size_t) (HC * N);
+                float* dst = dola_h38_ + (size_t) slot * plane + (size_t) t * (size_t) (HC * N);
                 if (already_written) {
                     cudaMemcpyAsync(dst, Rt(t), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
                 } else {
@@ -4177,43 +4182,77 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (hn && hd && hu) {
             const int64_t HC = g.hc, N = g.n_embd;
             const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
-            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
-                const int HT = std::min(T - h0, kFusedGrMaxT);
-                bool q8_head = false;
-                if (mix_q8 || head_mix_multi_enabled()) {
-                    FusedGrArgs fa[kFusedGrMaxT];
-                    for (int t = h0; t < h0 + HT; ++t) {
-                        FusedGrArgs& a = fa[t - h0];
-                        float* r38 = dola_h38_ + (size_t) t * (size_t) (HC * N);
-                        a.R = r38;
-                        a.R_out = r38;
-                        a.apply = false;
-                        a.w_norm = (const float*) hn->data;
-                        a.w_down = (const uint16_t*) hd->data;
-                        a.w_up = (const uint16_t*) hu->data;
-                        a.w_inject = nullptr;
-                        a.q8_down = mix_q8 ? (const uint8_t*) hd->hc_q8 : nullptr;
-                        a.q8_up = mix_q8 ? (const uint8_t*) hu->hc_q8 : nullptr;
-                        a.eps = 1e-6f;
-                        a.lo = lo_ + t * g.hc_lr;
-                        a.rs = rs_ + t * HC;
-                        a.mixed = dola_mixed38_ + (size_t) t * (size_t) N;
-                        if (qcnt_ != nullptr) {
-                            a.q8_cnt = qcnt_;
-                            a.q8_mixed = xq_ + (size_t) (t - h0) * (N / 32) * 36;
+            const float* const hn_ptr = (d_hc_norm_scaled_ != nullptr) ? d_hc_norm_scaled_ : (const float*) hn->data;
+            const size_t h_plane = (size_t) max_t_ * (size_t) (HC * N);
+            const size_t m_plane = (size_t) max_t_ * (size_t) N;
+            const bool multi_mode = (dola_layer_ == -1 || dola_layer_ == 40);
+            const int single_slot = std::clamp((int) (dola_layer_ - (g.n_layers - 5)), 0, 3);
+
+            auto project_hc_slot = [&](int slot, float* dst_mixed) -> bool {
+                for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
+                    const int HT = std::min(T - h0, kFusedGrMaxT);
+                    if (mix_q8 || head_mix_multi_enabled()) {
+                        FusedGrArgs fa[kFusedGrMaxT];
+                        for (int t = h0; t < h0 + HT; ++t) {
+                            FusedGrArgs& a = fa[t - h0];
+                            float* r_src = dola_h38_ + (size_t) slot * h_plane + (size_t) t * (size_t) (HC * N);
+                            a.R = r_src;
+                            a.R_out = r_src;
+                            a.apply = false;
+                            a.w_norm = hn_ptr;
+                            a.w_down = (const uint16_t*) hd->data;
+                            a.w_up = (const uint16_t*) hu->data;
+                            a.w_inject = nullptr;
+                            a.q8_down = mix_q8 ? (const uint8_t*) hd->hc_q8 : nullptr;
+                            a.q8_up = mix_q8 ? (const uint8_t*) hu->hc_q8 : nullptr;
+                            a.eps = 1e-6f;
+                            a.lo = lo_ + t * g.hc_lr;
+                            a.rs = rs_ + t * HC;
+                            a.mixed = dst_mixed + (size_t) t * (size_t) N;
+                        }
+                        fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs_);
+                    } else {
+                        for (int t = h0; t < h0 + HT; ++t) {
+                            BlockBuffers bb = ss_->block;
+                            bb.R = dola_h38_ + (size_t) slot * h_plane + (size_t) t * (size_t) (HC * N);
+                            bb.mixed = dst_mixed + (size_t) t * (size_t) N;
+                            if (!lm_head_mix(*wt_, g, bb, cs_, err)) return false;
                         }
                     }
-                    q8_head = fused_gr_read_multi(fa, HT, xn_ + (size_t) h0 * HC * N, cs_);
-                } else {
-                    for (int t = h0; t < h0 + HT; ++t) {
-                        BlockBuffers bb = ss_->block;
-                        bb.R = dola_h38_ + (size_t) t * (size_t) (HC * N);
-                        bb.mixed = dola_mixed38_ + (size_t) t * (size_t) N;
-                        if (!lm_head_mix(*wt_, g, bb, cs_, err)) return false;
-                    }
                 }
+                return true;
+            };
+
+            float* ref_mixed = dola_mixed38_ + 4 * m_plane;
+            float eff_beta = dola_beta_;
+            if (!multi_mode) {
+                if (!project_hc_slot(single_slot, ref_mixed)) return false;
+            } else {
+                for (int s = 0; s < 4; ++s) {
+                    if (!project_hc_slot(s, dola_mixed38_ + (size_t) s * m_plane)) return false;
+                }
+                const float* m0 = dola_mixed38_ + 0 * m_plane;
+                const float* m1 = dola_mixed38_ + 1 * m_plane;
+                const float* m2 = dola_mixed38_ + 2 * m_plane;
+                const float* m3 = dola_mixed38_ + 3 * m_plane;
+                if (dola_layer_ == -1) {
+                    // Smooth 4-layer mean anchor: mean(L35..L38)
+                    strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
+                                                     0.25f, 0.25f, 0.25f, 0.25f, 0.0f,
+                                                     ref_mixed, (int64_t) T * N, cs_);
+                } else {
+                    // Exact 5-layer DeLTa OLS virtual-L40 extrapolation: [-0.4, -0.1, +0.2, +0.5, +0.8]
+                    strata::kernels::linear_combine5(m0, m1, m2, m3, head_mixed_,
+                                                     -0.4f, -0.1f, 0.2f, 0.5f, 0.8f,
+                                                     ref_mixed, (int64_t) T * N, cs_);
+                    eff_beta = -dola_beta_;   // logits39 + beta * (log_p40 - log_p39)
+                }
+            }
+
+            for (int h0 = 0; h0 < T; h0 += kFusedGrMaxT) {
+                const int HT = std::min(T - h0, kFusedGrMaxT);
                 float* const hl38 = dola_logits38_ + (size_t) h0 * (size_t) n_vocab_;
-                if (!q8_head) native_quantize_q8_1(dola_mixed38_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+                native_quantize_q8_1(ref_mixed + (size_t) h0 * N, xq_, (int) N, HT, cs_);
                 if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                     if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs_);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl38, (int) N,
@@ -4223,7 +4262,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             }
             strata::kernels::dola_contrast_logits(head_logits_, dola_logits38_, T, n_vocab_,
-                                                  dola_beta_, dola_alpha_, dola_entropy_, cs_);
+                                                  eff_beta, dola_alpha_, dola_entropy_, cs_);
             const bool will_resample = (!sampling_.greedy && sampling_.temperature > 0.0f) ||
                                        hist_d_ != nullptr || sampling_.logit_bias != nullptr;
             if (!will_resample) {

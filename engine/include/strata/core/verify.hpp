@@ -402,8 +402,8 @@ public:
     /// Dynamically update Layer-39 FFN residual delta scale (device scalar; CUDA-graph safe, 1.0 = stock).
     void set_l39_ffn_scale(float s);
 
-    /// Dynamically configure soft-APC L38->L39 logit contrast (beta=0 disables with zero head overhead).
-    void set_dola(float beta, float alpha, float min_entropy);
+    /// Dynamically configure soft-APC late-layer logit contrast (layer: 35..38 anchor, -1 smooth mean(L35..L38), 40 DeLTa virtual L40).
+    void set_dola(float beta, float alpha, float min_entropy, int layer = 38);
 
     /// Dynamically scale the 4 streams of output_hc_norm.weight in-place (bit-exact with GGUF weight patch).
     void set_hc_stream_scales(const float scales[4]);
@@ -736,12 +736,13 @@ private:
     float* ll_proj_mixed_ = nullptr;              ///< [n_embd] scratch on final stage for lm_head
     float* ll_proj_logits_ = nullptr;             ///< [n_vocab] scratch on final stage for lm_head
     float* d_l39_ffn_scale_ = nullptr;            ///< [1] device scalar on final stage for dynamic L39 FFN scaling
-    float* dola_h38_ = nullptr;                   ///< [max_t][hc * n_embd] L38 completed residual on final stage
-    float* dola_mixed38_ = nullptr;               ///< [max_t][n_embd] output_hc(L38) scratch on final stage
-    float* dola_logits38_ = nullptr;              ///< [max_t][n_vocab] L38 projected logits on final stage
-    float dola_beta_ = 0.0f;                      ///< DoLa L39-L38 contrast weight (0 = disabled)
+    float* dola_h38_ = nullptr;                   ///< [4][max_t][hc * n_embd] L35..L38 completed residuals on final stage
+    float* dola_mixed38_ = nullptr;               ///< [5][max_t][n_embd] output_hc(L35..L38) + combined ref scratch on final stage
+    float* dola_logits38_ = nullptr;              ///< [max_t][n_vocab] reference projected logits on final stage
+    float dola_beta_ = 0.0f;                      ///< DoLa/DeLTa contrast weight (0 = disabled)
     float dola_alpha_ = 0.1f;                     ///< soft-APC threshold alpha in [0, 1]
     float dola_entropy_ = 0.0f;                   ///< minimum L39 entropy (nats) to trigger DoLa contrast
+    int dola_layer_ = 38;                         ///< 35..38 anchor, -1 mean(L35..L38), 40 DeLTa virtual L40
     float* d_hc_norm_scaled_ = nullptr;           ///< [hc * n_embd] device copy of output_hc_norm.weight (CUDA-graph safe)
     std::vector<float> h_hc_norm_orig_;           ///< host backup of original output_hc_norm.weight
     bool ll_owner_ = false;                       ///< true on stage 0 (lb_ == 0) when logit-lens is enabled

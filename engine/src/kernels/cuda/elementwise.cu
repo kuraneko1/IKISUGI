@@ -269,6 +269,24 @@ void dola_contrast_logits(float* logits39, const float* logits38, int rows, int6
     sync_if_needed(stream, "dola_contrast_logits");
 }
 
+__global__ void linear_combine5_kernel(const float* __restrict__ x0, const float* __restrict__ x1,
+                                       const float* __restrict__ x2, const float* __restrict__ x3,
+                                       const float* __restrict__ x4,
+                                       float w0, float w1, float w2, float w3, float w4,
+                                       float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = w0 * x0[i] + w1 * x1[i] + w2 * x2[i] + w3 * x3[i] + w4 * x4[i];
+}
+
+void linear_combine5(const float* x0, const float* x1, const float* x2, const float* x3, const float* x4,
+                     float w0, float w1, float w2, float w3, float w4, float* out, int64_t n, void* stream) {
+    if (n <= 0 || out == nullptr) return;
+    linear_combine5_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(
+        x0, x1, x2, x3, x4, w0, w1, w2, w3, w4, out, n);
+    check_launch("linear_combine5");
+    sync_if_needed(stream, "linear_combine5");
+}
+
 void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     add_kernel<<<grid_for(n), THREADS, 0, (cudaStream_t) stream>>>(dst, src, n);
