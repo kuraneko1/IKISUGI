@@ -5982,7 +5982,7 @@ int main(int argc, char** argv) {
     strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
     strata::core::layer_set_fast_select(!o.no_fast_select);
     strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                                     o.dump_halves.empty() && !o.stage_timing && o.logit_lens_path.empty());
+                                     o.dump_halves.empty() && !o.stage_timing && (o.serve || o.logit_lens_path.empty()));
     strata::core::layer_set_native_bf16(o.native_bf16);
     strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
     strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
