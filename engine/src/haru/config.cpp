@@ -3,10 +3,24 @@
 
 #include "json_min.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 
 namespace strata::haru {
+
+int clamp_host_topk(int v) {
+    if (v < 1) return 8;
+    return std::min(8, v);
+}
+
+int resolve_host_topk_env(int fallback) {
+    if (const char* env = std::getenv("STRATA_HOST_TOPK"); env && *env) {
+        return clamp_host_topk(std::atoi(env));
+    }
+    return clamp_host_topk(fallback);
+}
 
 namespace {
 void read_int_vec(const detail::JsonVal* v, std::vector<int>& out) {
@@ -40,6 +54,8 @@ bool load_haru_config(const std::string& json_path, HaruConfig& out, std::string
     if (auto* v = root.get("latent_dim")) out.latent_dim = v->as_int(out.latent_dim);
     if (auto* v = root.get("pad_token_id")) out.pad_token_id = v->as_int(out.pad_token_id);
     if (auto* v = root.get("eop_token_id")) out.eop_token_id = v->as_int(out.eop_token_id);
+    if (auto* v = root.get("host_topk")) out.host_topk = clamp_host_topk(v->as_int(out.host_topk));
+    out.host_topk = resolve_host_topk_env(out.host_topk);
 
     if (auto* lm = root.get("lm"); lm && lm->type == detail::JsonVal::Object) {
         if (auto* v = lm->get("model_type")) out.lm.model_type = v->as_str();

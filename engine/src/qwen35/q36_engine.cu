@@ -42,6 +42,7 @@
 #include "host_huge_alloc.hpp"
 #include "q36_kernels.cuh"
 #include "hot_expert_cache.cuh"
+#include "adaptive_topk.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -2940,7 +2941,8 @@ struct Engine {
         const int r_ld = out_ext ? (int) g.n_expert + 1 : (int) g.n_expert;
         grouped_by_route = false;
         if (!(allow_route_group && route_group(L, slot_of, T, r_ld))) {
-            if (L.exp_bias)
+            if (::strata::qwen35::adaptive::try_route_host_t1(logits_r, L.exp_bias, ids, ewts, (int) g.n_expert, Kp, T, li, m->layers.size(), lhy(li) && L.n_slots == 0, st)) {}
+            else if (L.exp_bias)
                 q36k::k_route_topk_biased<<<(unsigned) ((T + 7) / 8), dim3(32, 8), 0, st>>>(logits_r, L.exp_bias, ids, ewts,
                                                                                             (int) g.n_expert, Kp, T, r_ld);
             else
@@ -3444,23 +3446,8 @@ struct Engine {
             const int32_t* ids_src = h_host_pkt ? reinterpret_cast<const int32_t*>(h_host_pkt + host_pkt_ids_off) : h_ids;
             const float* ewts_src = h_host_pkt ? reinterpret_cast<const float*>(h_host_pkt + host_pkt_ewts_off) : h_ewts;
             C::native_quant_act(H.fmt, h_src, acts);
-            C::ExpertJobMulti jbuf[16];
-            for (int k = 0; k < Kp; ++k) {
-                jbuf[k].blob = L.hblobs + (size_t) ids_src[k] * L.stride;
-                jbuf[k].nact[0] = acts;
-                jbuf[k].out[0] = cpu_out + (size_t) k * N;
-                jbuf[k].nt = 1;
-            }
-            pool->run_split_multi_native(H.fmt, jbuf, Kp);
-            const float w0 = ewts_src[0];
-            const float* p0 = cpu_out;
-            for (int i = 0; i < N; ++i) h_moe_out[i] = w0 * p0[i];
-            for (int k = 1; k < Kp; ++k) {
-                const float wk = ewts_src[k];
-                const float* pk = cpu_out + (size_t) k * N;
-                for (int i = 0; i < N; ++i) h_moe_out[i] = std::fma(wk, pk[i], h_moe_out[i]);
-            }
-            hy_cpu += Kp;
+            hy_cpu += ::strata::qwen35::adaptive::run_host_experts_t1<C::ExpertJobMulti>(
+                pool, H.fmt, L.hblobs, L.stride, acts, ids_src, ewts_src, Kp, N, cpu_out, h_moe_out);
             hy_cpu_ms += ms_since(t0);
             CK(cudaMemcpyAsync(moe_out, h_moe_out, (size_t) N * sizeof(float), cudaMemcpyHostToDevice, st));
             return;
