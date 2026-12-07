@@ -578,12 +578,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_haru_core STATIC EXCLUDE_FROM_ALL
     src/haru/config.cpp
     src/haru/safetensors.cpp
-    src/haru/audio_head.cu)
+    src/haru/audio_head.cu
+    src/haru/vibevoice_codec.cu)
   set_target_properties(strata_haru_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(strata_haru_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_haru_core PUBLIC ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
   add_executable(haru_m2_test EXCLUDE_FROM_ALL src/haru/haru_m2_test.cpp)
   target_link_libraries(haru_m2_test PRIVATE strata_haru_core)
+  add_executable(haru_m3_test EXCLUDE_FROM_ALL src/haru/haru_m3_test.cpp)
+  target_link_libraries(haru_m3_test PRIVATE strata_haru_core)
   strata_utf8_manifest(strata-q36)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)
