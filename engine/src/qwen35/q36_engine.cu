@@ -39,6 +39,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "dense_q8_quant.cuh"
+#include "host_huge_alloc.hpp"
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -2323,6 +2324,7 @@ struct Engine {
     // ---- Host-only layer (L.n_slots == 0) sub-layer GPU streaming prefill on dev_peer (STRATA_HARU_STREAM_PF) ----
     static constexpr int kStreamPfChunk = 64;
     bool host_blobs_pinned = false;
+    strata::qwen35::HostHugeBuffer host_blobs_buf;
     int stream_pf_state = 0;   // 0: uninitialized, 1: active, -1: disabled/unavailable
     cudaStream_t p_h2d_st = nullptr;
     cudaEvent_t ev_p_h2d_done[2] = {nullptr, nullptr};
@@ -4499,17 +4501,12 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     E.use_split_graph = allow_split_graph;
     E.use_pf = false;      // no streamed prompt path: a host layer's rows all go to the pool
     E.hybrid_t = E.tmax;
-    uint8_t* arena = nullptr;
-    const bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
-    E.host_blobs_pinned = pinned;
-    if (!pinned) {
-        (void) cudaGetLastError();
-        arena = (uint8_t*) std::malloc(host);
-        if (!arena) {
-            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
-            return false;
-        }
+    if (!E.host_blobs_buf.allocate(host)) {
+        err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
+        return false;
     }
+    uint8_t* arena = E.host_blobs_buf.data();
+    E.host_blobs_pinned = false;
     size_t off = 0;
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
@@ -4565,7 +4562,7 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     std::fprintf(stderr, "strata-q36: layer-split experts: %d layers on device %d (%.2f GiB), %d on device %d (%.2f GiB, "
                  "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads; %.1f s\n", n_main, dev,
                  (double) used_main / (1 << 30), n_peer, peer, (double) used_peer / (1 << 30), n_host,
-                 pinned ? "pinned" : "pageable", (double) host / (1 << 30),
+                 E.host_blobs_buf.kind_str(), (double) host / (1 << 30),
                  E.pool->workers() + (E.pool->host_works() ? 1 : 0), ms_since(t0) / 1000.0);
     return true;
 #endif
