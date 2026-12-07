@@ -191,7 +191,7 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
 void HaruEngine::sample_latent_cpu(const float* mean, float* out_sampled) {
     const int D = cfg_.latent_dim;
     std::normal_distribution<float> norm01(0.0f, 1.0f);
-    const float scale = norm01(rng_) * cfg_.codec.latent_std;
+    const float scale = norm01(rng_) * (cfg_.codec.latent_std / 0.8f);
     for (int i = 0; i < D; ++i) out_sampled[i] = mean[i] + scale * norm01(rng_);
 }
 
@@ -220,11 +220,17 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
     }
     const int D = cfg_.latent_dim;
     const int H = cfg_.hidden_size();
+    const int F = cfg_.frame_samples;
     const int n_ref = static_cast<int>(ref_means.size()) / D;
 
+    // Official VibeVoiceCodec.sample(): one clip-level scale * (latent_std / 0.8) * noise
     std::vector<float> ref_latents(ref_means.size());
-    for (int f = 0; f < n_ref; ++f) {
-        sample_latent_cpu(ref_means.data() + (size_t)f * D, ref_latents.data() + (size_t)f * D);
+    if (n_ref > 0) {
+        std::normal_distribution<float> norm01(0.0f, 1.0f);
+        const float scale = norm01(rng_) * (cfg_.codec.latent_std / 0.8f);
+        for (size_t i = 0; i < ref_means.size(); ++i) {
+            ref_latents[i] = ref_means[i] + scale * norm01(rng_);
+        }
     }
 
     // Assemble prompt token sequence: [system_prompt_ids] + [PAD*(n_ref-1), EOP] + ([PAD, EOP] if speak_first)
@@ -234,11 +240,45 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
         for (int i = 0; i < n_ref - 1; ++i) tokens.push_back(cfg_.pad_token_id);
         tokens.push_back(cfg_.eop_token_id);
     }
+    int n_grid = 0;
     if (speak_first) {
         tokens.push_back(cfg_.pad_token_id);
         tokens.push_back(cfg_.eop_token_id);
+        n_grid = 2;
+    } else if (tokens.empty()) {
+        tokens.push_back(cfg_.pad_token_id);
+        n_grid = 1;
     }
-    if (tokens.empty()) tokens.push_back(cfg_.pad_token_id);
+
+    // Match official haru/prompt.py: grid positions carry room_tone on model stream & silence_latent on user stream.
+    std::vector<float> silence_lat, room_tone_lat;
+    if (n_grid > 0) {
+        std::vector<float> zeros((size_t)16 * F, 0.0f);
+        std::vector<float> sil_means;
+        if (!codec_.encode_clip_host(cublas_, stream_, zeros.data(), static_cast<int>(zeros.size()), sil_means, 16, err))
+            return false;
+        if (!codec_.reset_encoder_state(stream_, err)) return false;
+        silence_lat.assign(sil_means.end() - D, sil_means.end());
+
+        const int whole = (ref_audio && ref_samples >= F) ? (ref_samples / F) : 0;
+        if (n_ref > 0 && whole > 0) {
+            int best_f = 0;
+            double best_e = std::numeric_limits<double>::infinity();
+            for (int f = 0; f < std::min(whole, n_ref); ++f) {
+                double e = 0.0;
+                const float* p = ref_audio + (size_t)f * F;
+                for (int i = 0; i < F; ++i) e += (double)p[i] * p[i];
+                if (e < best_e) {
+                    best_e = e;
+                    best_f = f;
+                }
+            }
+            room_tone_lat.assign(ref_latents.begin() + (size_t)best_f * D,
+                                 ref_latents.begin() + (size_t)(best_f + 1) * D);
+        } else {
+            room_tone_lat = silence_lat;
+        }
+    }
 
     const int n_total = static_cast<int>(tokens.size());
     const float l_scale = codec_.latent_scale();
@@ -260,6 +300,7 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
     }
 
     bool ok = true;
+    const int grid_start = n_total - n_grid;
     for (int s = 0; s < n_total; s += max_chunk) {
         const int cnt = std::min(max_chunk, n_total - s);
         for (int i = 0; i < cnt; ++i) {
@@ -288,6 +329,36 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
                                      /*add_to_out=*/true, err)) {
                 ok = false;
                 break;
+            }
+        }
+
+        // Add room_tone (model) + silence_latent (user) on grid positions [grid_start, n_total)
+        if (n_grid > 0) {
+            const int g_lo = std::max(s, grid_start);
+            const int g_hi = std::min(s + cnt, n_total);
+            if (g_hi > g_lo) {
+                const int gc = g_hi - g_lo;
+                std::vector<uint16_t> m_f16((size_t)gc * D), u_f16((size_t)gc * D);
+                for (int r = 0; r < gc; ++r) {
+                    for (int d = 0; d < D; ++d) {
+                        m_f16[(size_t)r * D + d] = f32_to_f16((room_tone_lat[d] + l_bias) * l_scale);
+                        u_f16[(size_t)r * D + d] = f32_to_f16((silence_lat[d] + l_bias) * l_scale);
+                    }
+                }
+                cudaMemcpyAsync(d_chunk_lat, m_f16.data(), m_f16.size() * sizeof(__half), cudaMemcpyHostToDevice,
+                                stream_);
+                if (!model_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
+                                         /*add_to_out=*/true, err)) {
+                    ok = false;
+                    break;
+                }
+                cudaMemcpyAsync(d_chunk_lat, u_f16.data(), u_f16.size() * sizeof(__half), cudaMemcpyHostToDevice,
+                                stream_);
+                if (!user_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
+                                        /*add_to_out=*/true, err)) {
+                    ok = false;
+                    break;
+                }
             }
         }
 

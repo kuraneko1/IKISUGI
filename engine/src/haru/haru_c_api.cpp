@@ -14,9 +14,8 @@ namespace {
 struct StandaloneHandle {
     strata::haru::HaruEngine engine;
     strata::haru::BpeTokenizer tok;
+    std::unique_ptr<strata::haru::StreamDetokenizer> detok;
     bool has_tok = false;
-    std::string prev_decoded;
-    std::vector<int> spoken_tokens;
     strata::haru::FrameResult last;
 };
 
@@ -28,21 +27,8 @@ void copy_str(const std::string& s, char* buf, int cap) {
 }
 
 std::string decode_delta(StandaloneHandle* h, int token) {
-    const auto& cfg = h->engine.config();
-    if (token == cfg.pad_token_id || token == cfg.eop_token_id || token == cfg.lm.eos_token_id || token < 0) {
-        return {};
-    }
-    if (!h->has_tok) return {};
-    h->spoken_tokens.push_back(token);
-    const std::string full = h->tok.decode(h->spoken_tokens);
-    std::string delta;
-    if (full.size() > h->prev_decoded.size() && full.compare(0, h->prev_decoded.size(), h->prev_decoded) == 0) {
-        delta = full.substr(h->prev_decoded.size());
-    } else if (full != h->prev_decoded) {
-        delta = h->tok.decode_token_bytes(token);
-    }
-    h->prev_decoded = full;
-    return delta;
+    if (!h->has_tok || !h->detok || token < 0) return {};
+    return h->detok->push(token);
 }
 
 }  // namespace
@@ -80,6 +66,11 @@ void* strata_haru_standalone_create(const char* model_dir, const char* quant, in
         copy_str(err, err_buf, err_cap);
         return nullptr;
     }
+    if (h->has_tok) {
+        const auto& cfg = h->engine.config();
+        h->detok = std::make_unique<strata::haru::StreamDetokenizer>(
+            h->tok, cfg.pad_token_id, cfg.eop_token_id, cfg.lm.eos_token_id);
+    }
     return h.release();
 }
 
@@ -99,12 +90,11 @@ int strata_haru_standalone_start(void* handle, const char* system_prompt, const 
         return -1;
     }
     auto* h = static_cast<StandaloneHandle*>(handle);
-    h->prev_decoded.clear();
-    h->spoken_tokens.clear();
+    if (h->detok) h->detok->reset();
 
     std::vector<int> prompt_ids;
     if (h->has_tok && system_prompt && *system_prompt) {
-        prompt_ids = h->tok.encode(system_prompt);
+        prompt_ids = h->tok.encode_system_prompt(system_prompt);
     }
 
     strata::haru::SampleConfig scfg;
