@@ -43,6 +43,7 @@
 #include "q36_kernels.cuh"
 #include "hot_expert_cache.cuh"
 #include "adaptive_topk.cuh"
+#include "strata/haru/expert_placement_policy.hpp"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -4369,14 +4370,44 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     for (Layer& L : m.layers) all.push_back(&L);
     if (m.has_mtp) all.push_back(&m.mtp);
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
-    // which layers go where: in order, this card's budget, then the peer's, then the host
+    // Optional offline router trace (Issue #11): place highest-entropy layers on GPU first,
+    // keeping skewed layers on Host for hot-expert slot caching + prewarm.
+    strata::haru::RouterActivityTable trace_tbl;
+    bool has_trace = false;
+    if (const char* tp = std::getenv("STRATA_HARU_ROUTER_TRACE"); tp && *tp) {
+        std::string terr;
+        if (strata::haru::RouterActivityTable::load_binary(tp, trace_tbl, terr) ||
+            strata::haru::RouterActivityTable::load_json(tp, trace_tbl, terr)) {
+            if ((size_t) trace_tbl.num_layers() >= all.size() && trace_tbl.num_experts() == (int) ne) {
+                has_trace = true;
+                std::fprintf(stderr, "strata-q36: loaded router trace %s (%d layers) for entropy placement + prewarm\n",
+                             tp, trace_tbl.num_layers());
+            }
+        }
+    }
+    std::vector<size_t> place_order(all.size());
+    for (size_t i = 0; i < all.size(); ++i) place_order[i] = i;
+    if (has_trace) {
+        std::vector<double> ent(all.size(), 0.0);
+        for (size_t i = 0; i < all.size(); ++i) ent[i] = trace_tbl.layer_entropy((int) i);
+        std::stable_sort(place_order.begin(), place_order.end(), [&](size_t a, size_t b) { return ent[a] > ent[b]; });
+    }
+    const int hot_cap_env = strata::qwen35::hot_cache::parse_hot_slot_cap_env();
+    const int reserve_hot_layers = (hot_cap_env != 0) ? strata::qwen35::hot_cache::parse_reserve_hot_layers_env() : 0;
+    size_t eff_main_budget = main_budget;
+    if (reserve_hot_layers > 0 && !all.empty()) {
+        const size_t one_layer = all[0]->stride * (size_t) ne + kMmqTail;
+        const size_t hold = (size_t) reserve_hot_layers * one_layer;
+        if (eff_main_budget > hold) eff_main_budget -= hold;
+    }
+    // which layers go where: in priority order, this card's budget, then the peer's, then the host
     std::vector<int> where(all.size(), -1);   // -1 host, else the device
     size_t used_main = 0, used_peer = 0, host = 0;
     int n_main = 0, n_peer = 0, n_host = 0;
-    for (size_t li = 0; li < all.size(); ++li) {
+    for (size_t li : place_order) {
         const size_t need = all[li]->stride * (size_t) ne + kMmqTail;
         const bool cap = force_gpu_layers >= 0 && n_main + n_peer >= force_gpu_layers;
-        if (!cap && used_main + need <= main_budget) {
+        if (!cap && used_main + need <= eff_main_budget) {
             where[li] = dev;
             used_main += need;
             ++n_main;
@@ -4575,14 +4606,23 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
         if (want_slots > 0) {
             const size_t sbytes = L.stride * (size_t) want_slots + kMmqTail;
             if (cudaMalloc((void**) &L.blobs, sbytes) == cudaSuccess) {
-                CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) want_slots, cudaMemcpyHostToDevice));
+                std::vector<int> init_exp((size_t) want_slots);
+                if (has_trace) {
+                    const auto ranked = trace_tbl.sorted_experts((int) li);
+                    for (int s = 0; s < want_slots; ++s)
+                        init_exp[(size_t) s] = (s < (int) ranked.size()) ? ranked[(size_t) s] : s;
+                } else {
+                    for (int s = 0; s < want_slots; ++s) init_exp[(size_t) s] = s;
+                }
+                for (int s = 0; s < want_slots; ++s) {
+                    const int e = init_exp[(size_t) s];
+                    CK(cudaMemcpy(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) e * L.stride, L.stride,
+                                  cudaMemcpyHostToDevice));
+                    H.slot_of[(size_t) e] = s;
+                    H.exp_in_slot.push_back(e);
+                }
                 CK(cudaMemset(L.blobs + (size_t) want_slots * L.stride, 0, kMmqTail));
                 L.n_slots = want_slots;
-                H.exp_in_slot.resize((size_t) want_slots);
-                for (int s = 0; s < want_slots; ++s) {
-                    H.slot_of[(size_t) s] = s;
-                    H.exp_in_slot[(size_t) s] = s;
-                }
                 hot_slots_alloc += want_slots;
                 ++hot_layers_alloc;
                 hot_vram_used += sbytes;

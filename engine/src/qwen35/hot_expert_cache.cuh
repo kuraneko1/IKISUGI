@@ -27,6 +27,15 @@ inline int parse_hot_slot_cap_env() {
     return n < 0 ? -1 : n;
 }
 
+/// Optional STRATA_HARU_RESERVE_HOT_LAYERS=<N>: hold back N full GPU layers on main GPU
+/// so their VRAM (~1.27 GiB/layer) feeds the hot-expert slot cache across host layers.
+inline int parse_reserve_hot_layers_env() {
+    const char* v = std::getenv("STRATA_HARU_RESERVE_HOT_LAYERS");
+    if (!v || !*v) return 0;
+    const int n = std::atoi(v);
+    return n > 0 ? n : 0;
+}
+
 /// Distribute surplus main-GPU VRAM across host layers (where[li] < 0) while ensuring every cached layer
 /// receives at least `min_slots_per_layer` slots (avoiding 1-3 slot layers whose hybrid dispatch overhead
 /// exceeds their hit savings). Keeps every host layer strictly below `ne` slots.
@@ -138,7 +147,8 @@ inline std::vector<SwapOp> plan_and_apply_rebalance(std::vector<LayerView>& laye
             while (vi < victims.size()) {
                 const int s = victims[vi];
                 const int y = exp_in_slot[(size_t) s];
-                if (score[(size_t) y] >= score[(size_t) x]) {
+                // SLRU-style admission hysteresis (1.15x margin) prevents thrashing when slots <= top_k.
+                if (score[(size_t) x] <= score[(size_t) y] * 1.15) {
                     vi = victims.size();
                     break;
                 }
