@@ -15,6 +15,7 @@
 
 #include <immintrin.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +44,24 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
     }
 };
 constexpr Ue4m3Table kUe4m3;
+
+// 2 KiB LUT of duplicated UE4M3 scales ({u, u} packed as 64-bit) for fast vmovsd/vmovhpd/vinsertf128 scale assembly.
+struct alignas(64) Ue4m3PairTable {
+    double v[256];
+    constexpr Ue4m3PairTable() : v() {
+        for (int x = 0; x < 256; ++x) {
+            const uint32_t bits = std::bit_cast<uint32_t>(kUe4m3.v[x]);
+            v[x] = std::bit_cast<double>((uint64_t) bits | ((uint64_t) bits << 32));
+        }
+    }
+};
+constexpr Ue4m3PairTable kUe4m3Pair;
+
+inline __m256 load_ue4m3_4(const uint8_t d[4]) {
+    const __m128d lo = _mm_loadh_pd(_mm_load_sd(&kUe4m3Pair.v[d[0]]), &kUe4m3Pair.v[d[1]]);
+    const __m128d hi = _mm_loadh_pd(_mm_load_sd(&kUe4m3Pair.v[d[2]]), &kUe4m3Pair.v[d[3]]);
+    return _mm256_castpd_ps(_mm256_insertf128_pd(_mm256_castpd128_pd256(lo), hi, 1));
+}
 
 // software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
 // (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
@@ -117,13 +136,49 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
     int nt = 0, nb = 0;
     const block_q8_0* y[kMaxW] = {};
     float dy[kMaxW * kMaxBlocks * 2];
+    // Pre-shuffled Q8_0 activations and scale vectors for NT == 1: matches raw nibble lo/hi byte layout
+    // ([sb0_lo, sb1_lo | sb2_lo, sb3_lo] and [sb0_hi, sb1_hi | sb2_hi, sb3_hi]), eliminating weight unpack/permute
+    // shuffles from the inner loop on single-Port-5 AVX2 cores (Skylake).
+    alignas(32) int8_t q_lo[kMaxBlocks * 32];
+    alignas(32) int8_t q_hi[kMaxBlocks * 32];
+    alignas(32) float dy_vec[kMaxBlocks * 8];
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
         for (int t = 0; t < nt; ++t) {
             y[t] = (const block_q8_0*) act[t];
             for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t][ib].d);
         }
+        if (nt == 1) {
+            const block_q8_0* yb = y[0];
+            for (int ib = 0; ib < nb; ++ib) {
+                const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[2 * ib].qs);
+                const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[2 * ib + 1].qs);
+                const __m256i t02 = _mm256_permute2x128_si256(q01, q23, 0x20);
+                const __m256i t13 = _mm256_permute2x128_si256(q01, q23, 0x31);
+                _mm256_store_si256((__m256i*) (q_lo + (size_t) ib * 32), _mm256_unpacklo_epi64(t02, t13));
+                _mm256_store_si256((__m256i*) (q_hi + (size_t) ib * 32), _mm256_unpackhi_epi64(t02, t13));
+                const __m128 d0 = _mm_set1_ps(dy[2 * ib]);
+                const __m128 d1 = _mm_set1_ps(dy[2 * ib + 1]);
+                _mm256_store_ps(dy_vec + (size_t) ib * 8, _mm256_set_m128(d1, d0));
+            }
+        }
     }
 };
+
+// Accumulate one 64-value NVFP4 block against pre-shuffled Q8_0 activations:
+// 2x vpshufb (no unpack/permute), INT32 pl + ph merge, 2 KiB kUe4m3Pair scale assembly, and a single cvt/mul/fmadd.
+inline void nvfp4_block_accum_preshuf(const block_nvfp4& blk, const __m256i kv, const __m256i ones, const __m256i m4,
+                                      const __m256i q_lo, const __m256i q_hi, const __m256 dy_v, __m256& acc) {
+    const __m256i q = _mm256_loadu_si256((const __m256i*) blk.qs);
+    const __m256i ql = _mm256_and_si256(q, m4);
+    const __m256i qh = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+    const __m256i lo = _mm256_shuffle_epi8(kv, ql);
+    const __m256i hi = _mm256_shuffle_epi8(kv, qh);
+    const __m256i pl = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(lo), _mm256_sign_epi8(q_lo, lo)), ones);
+    const __m256i ph = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(hi), _mm256_sign_epi8(q_hi, hi)), ones);
+    const __m256i p = _mm256_add_epi32(pl, ph);
+    const __m256 u = load_ue4m3_4(blk.d);
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(u, dy_v), _mm256_cvtepi32_ps(p), acc);
+}
 
 template <int NT>
 inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
@@ -133,8 +188,20 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
     const block_nvfp4* x = (const block_nvfp4*) row;
     const int prefetch_ahead = prefetch_distance((size_t) a.nb * sizeof(block_nvfp4));
+    if constexpr (NT == 1) {
+        const __m256i m4 = _mm256_set1_epi8(0x0F);
+        for (int ib = 0; ib < a.nb; ++ib) {
+            if (prefetch_ahead > 0 && (ib & 1) == 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T1);
+            const __m256i q_lo = _mm256_load_si256((const __m256i*) (a.q_lo + (size_t) ib * 32));
+            const __m256i q_hi = _mm256_load_si256((const __m256i*) (a.q_hi + (size_t) ib * 32));
+            const __m256 dy_v = _mm256_load_ps(a.dy_vec + (size_t) ib * 8);
+            nvfp4_block_accum_preshuf(x[ib], kv, ones, m4, q_lo, q_hi, dy_v, acc[0]);
+        }
+        res[0] = hsum8(acc[0]);
+        return;
+    }
     for (int ib = 0; ib < a.nb; ++ib) {
-        if (prefetch_ahead > 0 && (ib & 1) == 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
+        if (prefetch_ahead > 0 && (ib & 1) == 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T1);
         __m256i v01, a01, v23, a23;
         values64_both(x[ib].qs, kv, v01, a01, v23, a23);
         const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
@@ -155,7 +222,7 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum8(acc[t]);
 }
 
-// Fused 2-row dot (gate+up or adjacent down rows): loads activations ONCE per block & doubles Zen3 FMA ILP, bit-exact.
+// Fused 2-row dot (gate+up or adjacent down rows): loads activations ONCE per block & doubles FMA ILP.
 template <int NT>
 inline void row_dot_pair(const uint8_t* row0, const uint8_t* row1, const Acts& a, float* res0, float* res1) {
     const __m256i kv = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
@@ -166,38 +233,36 @@ inline void row_dot_pair(const uint8_t* row0, const uint8_t* row1, const Acts& a
     const block_nvfp4* x1 = (const block_nvfp4*) row1;
     const int prefetch_ahead = prefetch_distance((size_t) a.nb * sizeof(block_nvfp4));
     if constexpr (NT == 1) {
-        // Sequential row0 -> row1 per block keeps peak live YMMs <= 13 (zero stack spills) while sharing q01/q23 loads!
-        for (int ib = 0; ib < a.nb; ++ib) {
-            if (prefetch_ahead > 0 && (ib & 1) == 0) {
-                _mm_prefetch((const char*) (x0 + ib) + prefetch_ahead, _MM_HINT_T0);
-                _mm_prefetch((const char*) (x1 + ib) + prefetch_ahead, _MM_HINT_T0);
+        // Sequential row0 -> row1 per block keeps peak live YMMs <= 13 (zero stack spills) while sharing q_lo/q_hi/dy_v.
+        // 2x unroll eliminates the per-block (ib & 1) branch and halves loop overhead.
+        const __m256i m4 = _mm256_set1_epi8(0x0F);
+        int ib = 0;
+        if (prefetch_ahead > 0) {
+            for (; ib + 1 < a.nb; ib += 2) {
+                _mm_prefetch((const char*) (x0 + ib) + prefetch_ahead, _MM_HINT_T1);
+                _mm_prefetch((const char*) (x1 + ib) + prefetch_ahead, _MM_HINT_T1);
+                {
+                    const __m256i q_lo = _mm256_load_si256((const __m256i*) (a.q_lo + (size_t) ib * 32));
+                    const __m256i q_hi = _mm256_load_si256((const __m256i*) (a.q_hi + (size_t) ib * 32));
+                    const __m256 dy_v = _mm256_load_ps(a.dy_vec + (size_t) ib * 8);
+                    nvfp4_block_accum_preshuf(x0[ib], kv, ones, m4, q_lo, q_hi, dy_v, acc0[0]);
+                    nvfp4_block_accum_preshuf(x1[ib], kv, ones, m4, q_lo, q_hi, dy_v, acc1[0]);
+                }
+                {
+                    const __m256i q_lo = _mm256_load_si256((const __m256i*) (a.q_lo + (size_t) (ib + 1) * 32));
+                    const __m256i q_hi = _mm256_load_si256((const __m256i*) (a.q_hi + (size_t) (ib + 1) * 32));
+                    const __m256 dy_v = _mm256_load_ps(a.dy_vec + (size_t) (ib + 1) * 8);
+                    nvfp4_block_accum_preshuf(x0[ib + 1], kv, ones, m4, q_lo, q_hi, dy_v, acc0[0]);
+                    nvfp4_block_accum_preshuf(x1[ib + 1], kv, ones, m4, q_lo, q_hi, dy_v, acc1[0]);
+                }
             }
-            const block_q8_0* yb = a.y[0] + 2 * ib;
-            const __m256i q01 = _mm256_loadu_si256((const __m256i*) yb[0].qs);
-            const __m256i q23 = _mm256_loadu_si256((const __m256i*) yb[1].qs);
-            const float* dy = a.dy + 2 * ib;
-            const __m256 dy0 = _mm256_broadcast_ss(dy);
-            const __m256 dy1 = _mm256_broadcast_ss(dy + 1);
-            {
-                __m256i v01, a01, v23, a23;
-                values64_both(x0[ib].qs, kv, v01, a01, v23, a23);
-                const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[0]]));
-                const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x0[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x0[ib].d[2]]));
-                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
-                const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
-                acc0[0] = _mm256_fmadd_ps(_mm256_mul_ps(u01, dy0), _mm256_cvtepi32_ps(p1), acc0[0]);
-                acc0[0] = _mm256_fmadd_ps(_mm256_mul_ps(u23, dy1), _mm256_cvtepi32_ps(p2), acc0[0]);
-            }
-            {
-                __m256i v01, a01, v23, a23;
-                values64_both(x1[ib].qs, kv, v01, a01, v23, a23);
-                const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[0]]));
-                const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x1[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x1[ib].d[2]]));
-                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(q01, v01)), ones);
-                const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(q23, v23)), ones);
-                acc1[0] = _mm256_fmadd_ps(_mm256_mul_ps(u01, dy0), _mm256_cvtepi32_ps(p1), acc1[0]);
-                acc1[0] = _mm256_fmadd_ps(_mm256_mul_ps(u23, dy1), _mm256_cvtepi32_ps(p2), acc1[0]);
-            }
+        }
+        for (; ib < a.nb; ++ib) {
+            const __m256i q_lo = _mm256_load_si256((const __m256i*) (a.q_lo + (size_t) ib * 32));
+            const __m256i q_hi = _mm256_load_si256((const __m256i*) (a.q_hi + (size_t) ib * 32));
+            const __m256 dy_v = _mm256_load_ps(a.dy_vec + (size_t) ib * 8);
+            nvfp4_block_accum_preshuf(x0[ib], kv, ones, m4, q_lo, q_hi, dy_v, acc0[0]);
+            nvfp4_block_accum_preshuf(x1[ib], kv, ones, m4, q_lo, q_hi, dy_v, acc1[0]);
         }
         res0[0] = hsum8(acc0[0]);
         res1[0] = hsum8(acc1[0]);
@@ -205,8 +270,8 @@ inline void row_dot_pair(const uint8_t* row0, const uint8_t* row1, const Acts& a
     }
     for (int ib = 0; ib < a.nb; ++ib) {
         if (prefetch_ahead > 0 && (ib & 1) == 0) {
-            _mm_prefetch((const char*) (x0 + ib) + prefetch_ahead, _MM_HINT_T0);
-            _mm_prefetch((const char*) (x1 + ib) + prefetch_ahead, _MM_HINT_T0);
+            _mm_prefetch((const char*) (x0 + ib) + prefetch_ahead, _MM_HINT_T1);
+            _mm_prefetch((const char*) (x1 + ib) + prefetch_ahead, _MM_HINT_T1);
         }
         __m256i v0_01, a0_01, v0_23, a0_23;
         values64_both(x0[ib].qs, kv, v0_01, a0_01, v0_23, a0_23);
@@ -344,10 +409,10 @@ void ktile_gu_rows(const uint8_t* blob, const Acts& a, float* const* ff, int r0,
                 const uint8_t* kt = tile_base + (size_t) kbx * kTileBytes;
                 if (prefetch_ahead > 0 && kbx + 1 < a.nb) {
                     const char* pf = (const char*) (kt + kTileBytes);
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf + 512, _MM_HINT_T0);
-                    _mm_prefetch(pf + 2560, _MM_HINT_T0);
-                    _mm_prefetch(pf + 3072, _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf + 512, _MM_HINT_T1);
+                    _mm_prefetch(pf + 2560, _MM_HINT_T1);
+                    _mm_prefetch(pf + 3072, _MM_HINT_T1);
                 }
                 __m256i aq01[NT], aq23[NT];
                 __m256 ady0[NT], ady1[NT];
@@ -396,9 +461,9 @@ void ktile_dot_rows(const uint8_t* w, const Acts& a, float* const* out, int r0, 
                 const uint8_t* kt = tile_base + (size_t) kbx * kTileBytes;
                 if (prefetch_ahead > 0 && kbx + 1 < a.nb) {
                     const char* pf = (const char*) (kt + kTileBytes);
-                    _mm_prefetch(pf, _MM_HINT_T0);
-                    _mm_prefetch(pf + 512, _MM_HINT_T0);
-                    _mm_prefetch(pf + 2560, _MM_HINT_T0);
+                    _mm_prefetch(pf, _MM_HINT_T1);
+                    _mm_prefetch(pf + 512, _MM_HINT_T1);
+                    _mm_prefetch(pf + 2560, _MM_HINT_T1);
                 }
                 __m256i aq01[NT], aq23[NT];
                 __m256 ady0[NT], ady1[NT];
