@@ -178,12 +178,13 @@ inline int run_host_experts_t1(PoolPtrT& pool, const FmtT& fmt, const uint8_t* h
     }
     pool->run_split_multi_native(fmt, jbuf, n_active);
     const float w0 = active_w[0];
-    const float* p0 = cpu_out;
-    for (int i = 0; i < N; ++i) h_moe_out[i] = w0 * p0[i];
+    const float* __restrict__ p0 = cpu_out;
+    float* __restrict__ out = h_moe_out;
+    for (int i = 0; i < N; ++i) out[i] = w0 * p0[i];
     for (int k = 1; k < n_active; ++k) {
         const float wk = active_w[k];
-        const float* pk = cpu_out + static_cast<size_t>(k) * N;
-        for (int i = 0; i < N; ++i) h_moe_out[i] = std::fma(wk, pk[i], h_moe_out[i]);
+        const float* __restrict__ pk = cpu_out + static_cast<size_t>(k) * N;
+        for (int i = 0; i < N; ++i) out[i] += wk * pk[i];
     }
     return n_active;
 }

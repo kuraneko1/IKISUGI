@@ -4622,6 +4622,7 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     E.pool = threads == 1 ? std::make_unique<C::ExpertPool>(1, true, false)
                           : std::make_unique<C::ExpertPool>(threads > 1 ? threads - 1 : 0);
     CK(cudaDeviceSynchronize());
+    E.host_blobs_buf.advise_willneed();
     E.ensure_host_pinned();
     if (E.host_pinned) {
         std::fprintf(stderr, "strata-q36: host thread pinned to CPU %d\n", E.host_pinned_core);

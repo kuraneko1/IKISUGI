@@ -50,16 +50,29 @@ public:
         if (bytes == 0) return true;
 
 #if defined(__linux__)
-        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p != MAP_FAILED) {
-            bool advised = false;
+        // Over-allocate by 2 MiB and trim leading/trailing slack so the base address is strictly 2 MiB-aligned,
+        // enabling full Transparent HugePage (THP) coverage across the entire MoE arena.
+        constexpr size_t kHuge = 2ull << 20;
+        if (bytes <= SIZE_MAX - kHuge) {
+            const size_t req = bytes + kHuge;
+            void* raw = ::mmap(nullptr, req, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+                const uintptr_t aligned_addr = (raw_addr + (kHuge - 1)) & ~(kHuge - 1);
+                const size_t lead = static_cast<size_t>(aligned_addr - raw_addr);
+                const size_t trail = req - lead - bytes;
+                if (lead > 0) ::munmap(raw, lead);
+                if (trail > 0) ::munmap(reinterpret_cast<void*>(aligned_addr + bytes), trail);
+                void* p = reinterpret_cast<void*>(aligned_addr);
+                bool advised = false;
 #if defined(MADV_HUGEPAGE)
-            advised = (::madvise(p, bytes, MADV_HUGEPAGE) == 0);
+                advised = (::madvise(p, bytes, MADV_HUGEPAGE) == 0);
 #endif
-            ptr_ = static_cast<uint8_t*>(p);
-            bytes_ = bytes;
-            kind_ = advised ? Kind::MmapHuge : Kind::Mmap;
-            return true;
+                ptr_ = static_cast<uint8_t*>(p);
+                bytes_ = bytes;
+                kind_ = advised ? Kind::MmapHuge : Kind::Mmap;
+                return true;
+            }
         }
 #endif
 
@@ -106,6 +119,15 @@ public:
     const uint8_t* data() const noexcept { return ptr_; }
     size_t size() const noexcept { return bytes_; }
     Kind kind() const noexcept { return kind_; }
+
+    /// Advise the kernel to keep resident pages in RAM (prevents swap-out after long GGUF loads).
+    void advise_willneed() noexcept {
+#if defined(__linux__) && defined(MADV_WILLNEED)
+        if (ptr_ && bytes_ > 0 && (kind_ == Kind::MmapHuge || kind_ == Kind::Mmap)) {
+            (void) ::madvise(ptr_, bytes_, MADV_WILLNEED);
+        }
+#endif
+    }
     bool is_huge_mmap() const noexcept { return kind_ == Kind::MmapHuge; }
 
     const char* kind_str() const noexcept {
