@@ -76,6 +76,9 @@ private:
 
     cublasHandle_t cublas_ = nullptr;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t ev_fork_ = nullptr;
+    cudaEvent_t ev_join_ = nullptr;
 
     // Non-LM modules (loaded first so LM auto-placement sees exact remaining free VRAM)
     VibeVoiceCodec codec_;
@@ -111,7 +114,7 @@ private:
     float* d_mf_out_f32_ = nullptr;      // [D]
     float* d_logits_f32_ = nullptr;      // [V]
     float* d_stream_logits_ = nullptr;   // [3]
-    std::vector<float> h_logits_;        // [V]
+    float* h_logits_pin_ = nullptr;      // [V] pinned host logits for fast async D2H
 };
 
 }  // namespace strata::haru

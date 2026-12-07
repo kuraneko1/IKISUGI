@@ -74,7 +74,11 @@ void HaruEngine::close() {
     free_f(d_mf_out_f32_);
     free_f(d_logits_f32_);
     free_f(d_stream_logits_);
+    if (h_logits_pin_) { cudaFreeHost(h_logits_pin_); h_logits_pin_ = nullptr; }
 
+    if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
+    if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
+    if (aux_stream_) { cudaStreamDestroy(aux_stream_); aux_stream_ = nullptr; }
     if (stream_) {
         cudaStreamDestroy(stream_);
         stream_ = nullptr;
@@ -105,8 +109,11 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
         err = "cublasCreate failed";
         return false;
     }
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
-        err = "cudaStreamCreate failed";
+    if (cudaStreamCreate(&stream_) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cudaStreamCreate/cudaEventCreate failed";
         return false;
     }
 
@@ -140,11 +147,11 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
         cudaMalloc(&d_noise_f16_, (size_t)D * sizeof(__half)) != cudaSuccess ||
         cudaMalloc(&d_mf_out_f32_, (size_t)D * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_logits_f32_, (size_t)V * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_stream_logits_, stream_ids.size() * sizeof(float)) != cudaSuccess) {
-        err = "cudaMalloc failed for HaruEngine streaming buffers";
+        cudaMalloc(&d_stream_logits_, stream_ids.size() * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc(&h_logits_pin_, (size_t)V * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        err = "cudaMalloc/cudaHostAlloc failed for HaruEngine streaming buffers";
         return false;
     }
-    h_logits_.resize(static_cast<size_t>(V));
     last_model_latent_.assign(static_cast<size_t>(D), 0.0f);
 
     const size_t non_lm_vram = codec_.vram_bytes() + user_proj_.vram_bytes() + model_proj_.vram_bytes() +
@@ -354,34 +361,50 @@ bool HaruEngine::emit_from_hidden(const __half* d_hidden_f16, FrameResult& out, 
     for (int i = 0; i < D; ++i) noise_f16[i] = f32_to_f16(norm01(rng_));
     cudaMemcpyAsync(d_noise_f16_, noise_f16.data(), (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_);
 
-    // 2. Run MeanFlowHead (graphed) + lm_head + FP32 stream logits
-    if (!mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
-                            cfg_.head.num_steps, err))
-        return false;
-    if (!text_io_.compute_logits(cublas_, stream_, d_hidden_f16, d_logits_f32_, err)) return false;
-    if (!text_io_.compute_fp32_stream_logits(stream_, d_hidden_f16, d_stream_logits_, err)) return false;
-
+    // 2. Run MeanFlowHead (graphed on stream_) + lm_head/stream_logits (concurrent on aux_stream_ in INT8 mode)
     float stream_logits[3] = {0.0f, 0.0f, 0.0f};
     std::vector<float> norm_lat(D);
-    cudaMemcpyAsync(norm_lat.data(), d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(h_logits_.data(), d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(stream_logits, d_stream_logits_, sizeof(stream_logits), cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
+    if (opts_.lm_head_int8) {
+        cudaEventRecord(ev_fork_, stream_);
+        cudaStreamWaitEvent(aux_stream_, ev_fork_, 0);
+        if (!text_io_.compute_logits(cublas_, aux_stream_, d_hidden_f16, d_logits_f32_, err)) return false;
+        if (!text_io_.compute_fp32_stream_logits(aux_stream_, d_hidden_f16, d_stream_logits_, err)) return false;
+        cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, aux_stream_);
+        cudaMemcpyAsync(stream_logits, d_stream_logits_, sizeof(stream_logits), cudaMemcpyDeviceToHost, aux_stream_);
+        cudaEventRecord(ev_join_, aux_stream_);
+
+        if (!mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
+                                cfg_.head.num_steps, err))
+            return false;
+        cudaMemcpyAsync(norm_lat.data(), d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamWaitEvent(stream_, ev_join_, 0);
+        cudaStreamSynchronize(stream_);
+    } else {
+        if (!mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
+                                cfg_.head.num_steps, err))
+            return false;
+        if (!text_io_.compute_logits(cublas_, stream_, d_hidden_f16, d_logits_f32_, err)) return false;
+        if (!text_io_.compute_fp32_stream_logits(stream_, d_hidden_f16, d_stream_logits_, err)) return false;
+        cudaMemcpyAsync(norm_lat.data(), d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(stream_logits, d_stream_logits_, sizeof(stream_logits), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+    }
 
     // Patch exact FP32 PAD/EOP/EOS logits + DRY + eop_bias + force_text
-    h_logits_[cfg_.pad_token_id] = stream_logits[0];
-    h_logits_[cfg_.eop_token_id] = stream_logits[1];
-    h_logits_[cfg_.lm.eos_token_id] = stream_logits[2];
-    if (sample_cfg_.use_dry && dry_) dry_->apply(h_logits_.data(), V);
-    if (sample_cfg_.eop_bias != 0.0f) h_logits_[cfg_.eop_token_id] += sample_cfg_.eop_bias;
+    h_logits_pin_[cfg_.pad_token_id] = stream_logits[0];
+    h_logits_pin_[cfg_.eop_token_id] = stream_logits[1];
+    h_logits_pin_[cfg_.lm.eos_token_id] = stream_logits[2];
+    if (sample_cfg_.use_dry && dry_) dry_->apply(h_logits_pin_, V);
+    if (sample_cfg_.eop_bias != 0.0f) h_logits_pin_[cfg_.eop_token_id] += sample_cfg_.eop_bias;
     if (force_text_ > 0) {
-        h_logits_[cfg_.pad_token_id] = -std::numeric_limits<float>::infinity();
-        h_logits_[cfg_.eop_token_id] = -std::numeric_limits<float>::infinity();
-        h_logits_[cfg_.lm.eos_token_id] = -std::numeric_limits<float>::infinity();
+        h_logits_pin_[cfg_.pad_token_id] = -std::numeric_limits<float>::infinity();
+        h_logits_pin_[cfg_.eop_token_id] = -std::numeric_limits<float>::infinity();
+        h_logits_pin_[cfg_.lm.eos_token_id] = -std::numeric_limits<float>::infinity();
         --force_text_;
     }
 
-    const int token = sample_text_token(h_logits_.data(), V, sample_cfg_, rng_);
+    const int token = sample_text_token(h_logits_pin_, V, sample_cfg_, rng_);
     if (sample_cfg_.use_dry && dry_) dry_->update(token);
     last_token_ = token;
 

@@ -163,11 +163,9 @@ private:
     // GPU lm_head (FP16 mode)
     __half* d_lm_head_f16_ = nullptr;  // [V, H]
 
-    // GPU lm_head (INT8 per-row mode)
+    // GPU lm_head (INT8 per-row fused GEMV mode — zero temp dequant buffer)
     int8_t* d_lm_head_i8_ = nullptr;   // [V, H]
     float* d_lm_head_scale_ = nullptr; // [V]
-    __half* d_deq_chunk_ = nullptr;    // [chunk, H]
-    int int8_chunk_ = 16384;
 
     // Preserved FP32 rows for PAD/EOP/EOS
     std::vector<int> fp32_ids_;

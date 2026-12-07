@@ -236,16 +236,41 @@ __global__ void k_f16_to_f32(const __half* src, float* dst, int total) {
     dst[idx] = __half2float(src[idx]);
 }
 
-__global__ void k_dequant_i8_to_f16(const int8_t* src, __half* dst, int total) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    dst[idx] = __float2half_rn(static_cast<float>(src[idx]));
-}
+// Fused single-kernel per-row INT8 GEMV: out[r] = scale[r] * dot(w_i8[r, :], hidden_f16[:])
+// 4 warps/block (1 warp per output row), caches hidden in shared memory (12 KB for H=3072), 128-bit LDG.E.128 loads.
+__global__ void k_lm_head_i8_gemv(const int8_t* __restrict__ w_i8, const float* __restrict__ scale,
+                                  const __half* __restrict__ hidden_f16, float* __restrict__ out_f32,
+                                  int V, int H) {
+    extern __shared__ float s_h[];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        s_h[i] = __half2float(hidden_f16[i]);
+    }
+    __syncthreads();
 
-__global__ void k_scale_logits_i8(const __half* raw_f16, const float* scale, float* out_f32, int n, float post_mul) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    out_f32[idx] = __half2float(raw_f16[idx]) * post_mul * scale[idx];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= V) return;
+
+    const int vec_n = H >> 4;  // 16 int8 per int4
+    const int4* __restrict__ wv = reinterpret_cast<const int4*>(w_i8 + (size_t)row * H);
+    float acc = 0.0f;
+    for (int v = lane; v < vec_n; v += 32) {
+        const int4 q = wv[v];
+        const int base = v << 4;
+        const int words[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int w = words[j];
+            const int o = base + (j << 2);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>(w & 0xFF)), s_h[o + 0], acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFF)), s_h[o + 1], acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFF)), s_h[o + 2], acc);
+            acc = fmaf(static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFF)), s_h[o + 3], acc);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if (lane == 0) out_f32[row] = acc * scale[row];
 }
 
 // Exact FP32 dot products for preserved stream tokens (PAD / EOP / EOS)
@@ -573,11 +598,10 @@ void TextIOHead::release() {
     if (d_lm_head_f16_) cudaFree(d_lm_head_f16_);
     if (d_lm_head_i8_) cudaFree(d_lm_head_i8_);
     if (d_lm_head_scale_) cudaFree(d_lm_head_scale_);
-    if (d_deq_chunk_) cudaFree(d_deq_chunk_);
     if (d_fp32_rows_) cudaFree(d_fp32_rows_);
     if (d_logits_f16_) cudaFree(d_logits_f16_);
     h_embed_pin_ = nullptr;
-    d_lm_head_f16_ = d_deq_chunk_ = d_logits_f16_ = nullptr;
+    d_lm_head_f16_ = d_logits_f16_ = nullptr;
     d_lm_head_i8_ = nullptr;
     d_lm_head_scale_ = d_fp32_rows_ = nullptr;
     embed_f16_.clear();
@@ -732,12 +756,13 @@ bool TextIOHead::load_from_gguf(const std::string& gguf_path, int vocab_size, in
         HARU_CK_CUDA(cudaMemcpy(d_lm_head_i8_, w_i8.data(), (size_t)V_ * H_, cudaMemcpyHostToDevice), err);
         HARU_CK_CUDA(cudaMalloc(&d_lm_head_scale_, (size_t)V_ * sizeof(float)), err);
         HARU_CK_CUDA(cudaMemcpy(d_lm_head_scale_, scale.data(), (size_t)V_ * sizeof(float), cudaMemcpyHostToDevice), err);
-        HARU_CK_CUDA(cudaMalloc(&d_deq_chunk_, (size_t)int8_chunk_ * H_ * sizeof(__half)), err);
-        vram_bytes_ += (size_t)V_ * H_ + (size_t)V_ * sizeof(float) + (size_t)int8_chunk_ * H_ * sizeof(__half);
+        vram_bytes_ += (size_t)V_ * H_ + (size_t)V_ * sizeof(float);
     }
 
-    HARU_CK_CUDA(cudaMalloc(&d_logits_f16_, (size_t)V_ * sizeof(__half)), err);
-    vram_bytes_ += (size_t)V_ * sizeof(__half);
+    if (!int8_mode_) {
+        HARU_CK_CUDA(cudaMalloc(&d_logits_f16_, (size_t)V_ * sizeof(__half)), err);
+        vram_bytes_ += (size_t)V_ * sizeof(__half);
+    }
     return true;
 }
 
@@ -760,16 +785,9 @@ bool TextIOHead::compute_logits(cublasHandle_t cublas, cudaStream_t stream, cons
         k_f16_to_f32<<<(V_ + 255) / 256, 256, 0, stream>>>(d_logits_f16_, d_logits_f32, V_);
         return true;
     }
-    // Chunked per-row INT8 dequant + FP16 TensorCore GEMV (alpha=0.0625f avoids FP16 output overflow).
-    for (int s = 0; s < V_; s += int8_chunk_) {
-        const int n = std::min(int8_chunk_, V_ - s);
-        const int tot = n * H_;
-        k_dequant_i8_to_f16<<<(tot + 255) / 256, 256, 0, stream>>>(d_lm_head_i8_ + (size_t)s * H_, d_deq_chunk_, tot);
-        if (!gemm_f16_nt(cublas, stream, 1, n, H_, d_hidden_f16, d_deq_chunk_, d_logits_f16_ + s, 0.0625f, 0.0f, err))
-            return false;
-        k_scale_logits_i8<<<(n + 255) / 256, 256, 0, stream>>>(d_logits_f16_ + s, d_lm_head_scale_ + s,
-                                                               d_logits_f32 + s, n, 16.0f);
-    }
+    const int grid = (V_ + 3) / 4;
+    const size_t smem = static_cast<size_t>(H_) * sizeof(float);
+    k_lm_head_i8_gemv<<<grid, 128, smem, stream>>>(d_lm_head_i8_, d_lm_head_scale_, d_hidden_f16, d_logits_f32, V_, H_);
     return true;
 }
 
