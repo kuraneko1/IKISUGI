@@ -1099,12 +1099,12 @@ struct Layer {
     // attention
     Mat wq, wk, wv, wo;
     const float *q_norm = nullptr, *k_norm = nullptr;
-    // MoE
-    const float* router = nullptr;   // [n_expert][N] f32
+    // MoE (router and sh_gate_inp are non-owning aliases into router_ext; only router_ext owns the CUDA allocation)
+    const float* router = nullptr;   // [n_expert][N] f32 (non-owning alias: router_ext)
     const float* exp_bias = nullptr; // [n_expert] f32 optional (blk.N.exp_probs_b.bias: Haru-122B / Qwen3.5-MoE)
-    float* router_ext = nullptr;     // the same with the shared expert's gate row appended: [n_expert + 1][N]
+    float* router_ext = nullptr;     // owned [n_expert + 1][N] f32: router rows followed by sh_gate_inp row
     Mat sh_gate, sh_up, sh_down;
-    const float* sh_gate_inp = nullptr;   // [N]
+    const float* sh_gate_inp = nullptr;   // [N] f32 (non-owning alias: router_ext + n_expert * N)
     K::NativeExpertLayout L;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
     size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
@@ -1415,7 +1415,6 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
         }
-        y.router = f32(L(l, "ffn_gate_inp.weight"));
         {
             size_t sb = 0;
             if (gm.find(L(l, "exp_probs_b.bias"), &sb)) y.exp_bias = f32(L(l, "exp_probs_b.bias"));
@@ -1423,12 +1422,25 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
         y.sh_down = mat(L(l, "ffn_down_shexp.weight"));
-        y.sh_gate_inp = f32(L(l, "ffn_gate_inp_shexp.weight"));
-        CK(cudaMalloc(&y.router_ext, (size_t) (g.n_expert + 1) * g.n_embd * 4));
-        CK(cudaMemcpy(y.router_ext, y.router, (size_t) g.n_expert * g.n_embd * 4, cudaMemcpyDeviceToDevice));
-        CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
-                      cudaMemcpyDeviceToDevice));
-        bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
+        {
+            size_t sr = 0, ss = 0;
+            const strata::TensorInfo* tr = find(L(l, "ffn_gate_inp.weight"), sr);
+            const strata::TensorInfo* ts = find(L(l, "ffn_gate_inp_shexp.weight"), ss);
+            const size_t router_elems = (size_t) g.n_expert * g.n_embd;
+            const size_t sh_gate_elems = (size_t) g.n_embd;
+            float* tmp_router = upload_f32(*tr, gm.shard(sr).tensor_data(*tr));
+            float* tmp_sh_gate_inp = upload_f32(*ts, gm.shard(ss).tensor_data(*ts));
+            CK(cudaMalloc(&y.router_ext, (router_elems + sh_gate_elems) * sizeof(float)));
+            CK(cudaMemcpy(y.router_ext, tmp_router, router_elems * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(y.router_ext + router_elems, tmp_sh_gate_inp, sh_gate_elems * sizeof(float),
+                          cudaMemcpyDeviceToDevice));
+            CK(cudaFree(tmp_router));
+            CK(cudaFree(tmp_sh_gate_inp));
+            // Non-owning aliases into y.router_ext (only y.router_ext owns the CUDA allocation).
+            y.router = y.router_ext;
+            y.sh_gate_inp = y.router_ext + router_elems;
+            bytes += (router_elems + sh_gate_elems) * sizeof(float);
+        }
         // the routed experts: [gate | up | down] per expert, the native expert layout
         size_t sg = 0, su = 0, sd = 0;
         const strata::TensorInfo* tg = find(L(l, "ffn_gate_exps.weight"), sg);
