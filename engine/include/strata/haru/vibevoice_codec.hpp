@@ -22,7 +22,8 @@ public:
     VibeVoiceCodec(const VibeVoiceCodec&) = delete;
     VibeVoiceCodec& operator=(const VibeVoiceCodec&) = delete;
 
-    bool load(const SafeTensorsFile& st, const CodecConfig& cfg, std::string& err);
+    /// Load VibeVoiceCodec weights. `quantize_int8`: -1 = env STRATA_HARU_NON_LM_INT8 (default ON), 0 = FP16, 1 = per-row INT8 Stage 5-6 FFN.
+    bool load(const SafeTensorsFile& st, const CodecConfig& cfg, std::string& err, int quantize_int8 = -1);
     void release();
 
     /// Zero all encoder and decoder causal states (call when starting a new conversation/clip).
@@ -51,6 +52,7 @@ public:
     float latent_bias() const { return latent_bias_; }
     int latent_dim() const { return cfg_.latent_dim; }
     int frame_samples() const { return frame_samples_; }
+    bool int8_ffn_enabled() const { return int8_ffn_; }
     size_t vram_bytes() const { return vram_bytes_; }
 
 private:
@@ -76,14 +78,19 @@ private:
 
     struct BlockLayer {
         int dim = 0;
+        bool ffn_int8 = false;
         float* norm_w = nullptr;      // [dim] FP32
         __half* dw_w = nullptr;       // [7, dim] transposed from [dim, 1, 7] for coalesced access
         __half* dw_b = nullptr;       // [dim]
         __half* gamma = nullptr;      // [dim]
         float* ffn_norm_w = nullptr;  // [dim] FP32
-        __half* fc1_w = nullptr;      // [4*dim, dim]
+        __half* fc1_w = nullptr;      // [4*dim, dim] (FP16 mode)
+        int8_t* fc1_i8 = nullptr;     // [4*dim, dim] (per-row INT8 mode, Stage 5-6)
+        __half* fc1_scale = nullptr;  // [4*dim] FP16 row scale
         __half* fc1_b = nullptr;      // [4*dim]
-        __half* fc2_w = nullptr;      // [dim, 4*dim]
+        __half* fc2_w = nullptr;      // [dim, 4*dim] (FP16 mode)
+        int8_t* fc2_i8 = nullptr;     // [dim, 4*dim] (per-row INT8 mode, Stage 5-6)
+        __half* fc2_scale = nullptr;  // [dim] FP16 row scale
         __half* fc2_b = nullptr;      // [dim]
         __half* ffn_gamma = nullptr;  // [dim]
         __half* state = nullptr;      // [6, dim]
@@ -105,6 +112,7 @@ private:
     int frame_samples_ = 3200;
     float latent_scale_ = 1.0f;
     float latent_bias_ = 0.0f;
+    bool int8_ffn_ = false;
 
     // Encoder layers
     Conv1dLayer enc_stem_;
