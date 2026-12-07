@@ -41,6 +41,7 @@
 #include "dense_q8_quant.cuh"
 #include "host_huge_alloc.hpp"
 #include "q36_kernels.cuh"
+#include "hot_expert_cache.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -1772,6 +1773,7 @@ struct Engine {
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
+    size_t rebalance_cursor = 0;                      // round-robin start layer for rebalance()
     double hy_cpu_ms = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
@@ -3106,18 +3108,21 @@ struct Engine {
                 }
             });
         }
-        bool prev_deferred = false;
+        // 0: none, 1: precombined in moe_out (peer or host-only), 2: per-entry in eparts (hot-expert hybrid)
+        int prev_moe_mode = 0;
         for (size_t li = n_main_prefix; li < NL; ++li) {
             const Layer& L = m->layers[li];
             const bool peer_l = is_peer_layer(L);
-            const bool host_l = lhy(li) && L.n_slots == 0;
+            const bool host_l = lhy(li);
             if (peer_l) {
                 graph_run_on(st, sg.peer_pre[li], [&] {
                     xq_ready = false;
                     xq_post = false;
                     if (li == 0) k_rms<<<1, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
-                    else if (prev_deferred)
+                    else if (prev_moe_mode == 1)
                         moe_end_precombined(1, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
+                    else if (prev_moe_mode == 2)
+                        moe_end(1, nullptr, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
                     bool ext = true;
                     layer_mixer_and_route(L, li, 1, 0, pos0, true, false, false, nullptr, ext);
                     if (!xq_post) quant(h, N, 1, xq);
@@ -3141,30 +3146,45 @@ struct Engine {
                 graph_run_on(st, sg.peer_sh[li], [&] { run_shared_expert(L, 1); });
                 CK(cudaStreamWaitEvent(st, ev_pout, 0));
                 CK(cudaMemcpyPeerAsync(moe_out, dev_main, p_moe_out, dev_peer, (size_t) N * sizeof(float), st));
-                prev_deferred = true;
+                prev_moe_mode = 1;
             } else if (host_l) {
-                const bool need_q = !is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up);
+                const bool has_slots = L.n_slots > 0;
+                const bool need_q = has_slots || !is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up);
                 graph_run_on(st, sg.host_pre[li], [&] {
                     xq_ready = false;
                     xq_post = false;
                     if (li == 0) k_rms<<<1, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
-                    else if (prev_deferred)
+                    else if (prev_moe_mode == 1)
                         moe_end_precombined(1, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
+                    else if (prev_moe_mode == 2)
+                        moe_end(1, nullptr, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
                     bool ext = true;
-                    layer_mixer_and_route(L, li, 1, 0, pos0, true, false, false, nullptr, ext, need_q);
+                    layer_mixer_and_route(L, li, 1, 0, pos0, true, false, has_slots,
+                                          has_slots ? hy[li].slot_of_d : nullptr, ext, need_q);
                     if (!xq_post && need_q) quant(h, N, 1, xq);
                     k_pack_host_in<<<1, 256, 0, st>>>(h, ids, ewts, N, Kp, (int) host_pkt_ids_off,
                                                       (int) host_pkt_ewts_off, m_host_pkt);
                 });
                 CK(cudaMemcpyAsync(h_host_pkt, m_host_pkt, host_pkt_bytes, cudaMemcpyDeviceToHost, st));
                 CK(cudaEventRecord(ev_route, st));
-                graph_run_on(st, sg.host_sh[li], [&] { run_shared_expert(L, 1); });
+                // GPU-resident hot-expert hits + shared expert run inside sg.host_sh[li] overlapped with CPU misses.
+                graph_run_on(st, sg.host_sh[li], [&] {
+                    if (has_slots) {
+                        group_entries(L, hy[li].slot_of_d, 1);
+                        K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                                 std::min<int64_t>(Kp, g.n_expert), Kp, xq, escr, eparts, st);
+                    }
+                    run_shared_expert(L, 1);
+                });
                 moe_hybrid_cpu(li, 1);
-                prev_deferred = true;
+                prev_moe_mode = has_slots ? 2 : 1;
             } else {
-                if (prev_deferred) {
+                if (prev_moe_mode == 1) {
                     moe_end_precombined(1, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
-                    prev_deferred = false;
+                    prev_moe_mode = 0;
+                } else if (prev_moe_mode == 2) {
+                    moe_end(1, nullptr, sy, logits_r + g.n_expert, L.attn_norm, h, (int) g.n_expert + 1);
+                    prev_moe_mode = 0;
                 } else if (li == 0) {
                     k_rms<<<1, kThreads, 0, st>>>(x, L.attn_norm, h, N, m->eps);
                 }
@@ -3173,9 +3193,12 @@ struct Engine {
                       last ? hmain : h);
             }
         }
-        if (prev_deferred) {
+        if (prev_moe_mode != 0) {
             graph_run_on(st, sg.final_moe_end, [&] {
-                moe_end_precombined(1, sy, logits_r + g.n_expert, m->out_norm, hmain, (int) g.n_expert + 1);
+                if (prev_moe_mode == 1)
+                    moe_end_precombined(1, sy, logits_r + g.n_expert, m->out_norm, hmain, (int) g.n_expert + 1);
+                else
+                    moe_end(1, nullptr, sy, logits_r + g.n_expert, m->out_norm, hmain, (int) g.n_expert + 1);
             });
         }
     }
@@ -3355,12 +3378,19 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
-        if (L.n_slots == 0 && T == 1 && m_host_pkt && h_host_pkt) {
+        if (T == 1 && m_host_pkt && h_host_pkt) {
             k_pack_host_in<<<1, 256, 0, st>>>(h, ids, ewts, N, Kp, (int) host_pkt_ids_off,
                                               (int) host_pkt_ewts_off, m_host_pkt);
             CK(cudaMemcpyAsync(h_host_pkt, m_host_pkt, host_pkt_bytes, cudaMemcpyDeviceToHost, st));
             CK(cudaEventRecord(ev_route, st));
-            if (!xq_post && (!is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up))) quant(h, N, 1, xq);
+            if (L.n_slots == 0) {
+                if (!xq_post && (!is_fp_mat(L.sh_gate) || !is_fp_mat(L.sh_up))) quant(h, N, 1, xq);
+                return;
+            }
+            group_entries(L, hy[li].slot_of_d, 1);
+            if (!xq_post) quant(h, N, 1, xq);
+            K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
             return;
         }
         CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
@@ -3433,6 +3463,47 @@ struct Engine {
             hy_cpu += Kp;
             hy_cpu_ms += ms_since(t0);
             CK(cudaMemcpyAsync(moe_out, h_moe_out, (size_t) N * sizeof(float), cudaMemcpyHostToDevice, st));
+            return;
+        }
+        // Fast path for hot-expert cached hybrid layers (L.n_slots > 0) at T == 1: read from single pinned h_host_pkt,
+        // run only dynamic CPU misses on the pool, and merge back into eparts (skipping H2D/merge on 100% GPU hit).
+        if (L.n_slots > 0 && T == 1 && Kp <= 16) {
+            const float* h_src = h_host_pkt ? reinterpret_cast<const float*>(h_host_pkt) : h_h;
+            const int32_t* ids_src = h_host_pkt ? reinterpret_cast<const int32_t*>(h_host_pkt + host_pkt_ids_off) : h_ids;
+            const bool defer = rows_deferred && li < m->layers.size();
+            if (defer) {
+                if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
+                row_ids[li].assign(ids_src, ids_src + Kp);
+            }
+            int miss_entries[16];
+            int n_miss = 0;
+            for (int k = 0; k < Kp; ++k) {
+                const int x = ids_src[k];
+                if (!defer) H.score[(size_t) x] += 1.0;
+                const int miss = H.slot_of[(size_t) x] < 0;
+                h_miss[k] = miss;
+                if (miss) miss_entries[n_miss++] = k;
+            }
+            hy_cpu += n_miss;
+            hy_gpu += Kp - n_miss;
+            if (n_miss == 0) {
+                hy_cpu_ms += ms_since(t0);
+                return;
+            }
+            C::native_quant_act(H.fmt, h_src, acts);
+            C::ExpertJobMulti jbuf[16];
+            for (int mi = 0; mi < n_miss; ++mi) {
+                const int e = miss_entries[mi];
+                jbuf[mi].blob = L.hblobs + (size_t) ids_src[e] * L.stride;
+                jbuf[mi].nact[0] = acts;
+                jbuf[mi].out[0] = cpu_out + (size_t) e * N;
+                jbuf[mi].nt = 1;
+            }
+            pool->run_split_multi_native(H.fmt, jbuf, n_miss);
+            hy_cpu_ms += ms_since(t0);
+            CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) Kp * N * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) Kp * 4, cudaMemcpyHostToDevice, st));
+            k_merge_cpu<<<Kp, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
             return;
         }
         // General path (T > 1 or mixed GPU+CPU hybrid slots): fixed-array bucket sort by Expert ID (no std::map).
@@ -3539,59 +3610,34 @@ struct Engine {
 #endif
     }
 
-    /// The slots to the experts the routing used most (the counts halved each time): at most max_swaps replacements
-    /// over all layers, between forwards (the copies are on the engine's stream).
+    /// The slots to the experts the routing used most (with per-layer cap, round-robin cursor, and full-layer decay):
+    /// at most max_swaps replacements over all layers, between forwards (in-place H2D into fixed L.blobs / H.slot_of_d
+    /// pointers so SplitGraphs never needs re-capture).
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
-        if (!m->hybrid || off || warming) return;
-        const int64_t ne = m->g.n_expert;
-        bool any_swappable = false;
+        if (!m->hybrid || off || warming || hy.empty()) return;
+        const int ne = (int) m->g.n_expert;
+        std::vector<strata::qwen35::hot_cache::LayerView> views(hy.size());
         for (size_t li = 0; li < hy.size(); ++li) {
-            const int S = layer_at((int) li).n_slots;
-            if (S > 0 && S < ne) { any_swappable = true; break; }
+            views[li].n_slots = layer_at((int) li).n_slots;
+            views[li].slot_of = &hy[li].slot_of;
+            views[li].exp_in_slot = &hy[li].exp_in_slot;
+            views[li].score = &hy[li].score;
         }
-        if (!any_swappable) return;
-        int left = max_swaps;
-        for (size_t li = 0; li < hy.size() && left > 0; ++li) {
-            Hy& H = hy[li];
-            const Layer& L = layer_at((int) li);
-            const int S = L.n_slots;
-            if (S <= 0 || S >= ne) continue;
-            std::vector<int> order((size_t) ne);
-            for (int x = 0; x < ne; ++x) order[(size_t) x] = x;
-            std::sort(order.begin(), order.end(), [&](int a, int b) { return H.score[(size_t) a] > H.score[(size_t) b]; });
-            // residents outside the top S, lowest score first: the slots to give away
-            std::vector<int> victims;
-            for (int s = 0; s < S; ++s) victims.push_back(s);
-            std::sort(victims.begin(), victims.end(), [&](int a, int b) {
-                return H.score[(size_t) H.exp_in_slot[(size_t) a]] < H.score[(size_t) H.exp_in_slot[(size_t) b]];
-            });
-            size_t vi = 0;
-            bool changed = false;
-            for (int i = 0; i < S && left > 0; ++i) {
-                const int x = order[(size_t) i];
-                if (H.slot_of[(size_t) x] >= 0) continue;
-                while (vi < victims.size()) {
-                    const int s = victims[vi];
-                    const int y = H.exp_in_slot[(size_t) s];
-                    if (H.score[(size_t) y] >= H.score[(size_t) x]) { vi = victims.size(); break; }
-                    // y must not be in the top S itself
-                    ++vi;
-                    H.slot_of[(size_t) y] = -1;
-                    H.slot_of[(size_t) x] = s;
-                    H.exp_in_slot[(size_t) s] = x;
-                    CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
-                                       cudaMemcpyHostToDevice, st));
-                    --left;
-                    ++hy_swaps;
-                    changed = true;
-                    break;
-                }
-                if (vi >= victims.size()) break;
-            }
-            if (changed)
-                CK(cudaMemcpyAsync(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
-            for (double& v : H.score) v *= 0.5;
+        const auto swaps =
+            strata::qwen35::hot_cache::plan_and_apply_rebalance(views, ne, max_swaps, rebalance_cursor, 0.5);
+        if (swaps.empty()) return;
+        std::vector<uint8_t> dirty(hy.size(), 0);
+        for (const auto& op : swaps) {
+            const Layer& L = layer_at((int) op.layer);
+            CK(cudaMemcpyAsync(L.blobs + (size_t) op.slot * L.stride, L.hblobs + (size_t) op.hot_expert * L.stride,
+                               L.L.bytes, cudaMemcpyHostToDevice, st));
+            dirty[op.layer] = 1;
+            ++hy_swaps;
+        }
+        for (size_t li = 0; li < hy.size(); ++li) {
+            if (!dirty[li]) continue;
+            CK(cudaMemcpyAsync(hy[li].slot_of_d, hy[li].slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
         }
         CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
     }
@@ -4507,7 +4553,19 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     }
     uint8_t* arena = E.host_blobs_buf.data();
     E.host_blobs_pinned = false;
+    const size_t pkt_ids_off_est = ((N * sizeof(float) + 15) & ~(size_t) 15);
+    const size_t pkt_ewts_off_est = pkt_ids_off_est + ((Kp * sizeof(int32_t) + 15) & ~(size_t) 15);
+    const size_t pkt_bytes_est = pkt_ewts_off_est + ((Kp * sizeof(float) + 15) & ~(size_t) 15);
+    const size_t aux_vram = (size_t) n_host * (size_t) ne * 4 + pkt_bytes_est + T * Kp * N * 4 + T * Kp * 4 +
+                            (4ull << 20);
+    const size_t rem_main = main_budget > used_main + aux_vram ? main_budget - used_main - aux_vram : 0;
+    std::vector<size_t> all_strides(all.size(), 0);
+    for (size_t li = 0; li < all.size(); ++li) all_strides[li] = all[li]->stride;
+    const auto hot_plan = strata::qwen35::hot_cache::plan_hot_expert_slots(
+        where, all_strides, rem_main, (int) ne, kMmqTail, strata::qwen35::hot_cache::parse_hot_slot_cap_env());
     size_t off = 0;
+    int hot_slots_alloc = 0, hot_layers_alloc = 0;
+    size_t hot_vram_used = 0;
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
         if (where[li] >= 0) continue;
@@ -4521,10 +4579,32 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
         release_mmap(L.src_d, (size_t) ne * L.src_dsz);
         L.n_slots = 0;
         L.blobs = nullptr;
+        L.dev = -1;
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
         H.exp_in_slot.clear();
         H.score.assign((size_t) ne, 0.0);
+        const int want_slots = hot_plan.slots_per_layer[li];
+        if (want_slots > 0) {
+            const size_t sbytes = L.stride * (size_t) want_slots + kMmqTail;
+            if (cudaMalloc((void**) &L.blobs, sbytes) == cudaSuccess) {
+                CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) want_slots, cudaMemcpyHostToDevice));
+                CK(cudaMemset(L.blobs + (size_t) want_slots * L.stride, 0, kMmqTail));
+                L.n_slots = want_slots;
+                H.exp_in_slot.resize((size_t) want_slots);
+                for (int s = 0; s < want_slots; ++s) {
+                    H.slot_of[(size_t) s] = s;
+                    H.exp_in_slot[(size_t) s] = s;
+                }
+                hot_slots_alloc += want_slots;
+                ++hot_layers_alloc;
+                hot_vram_used += sbytes;
+            } else {
+                (void) cudaGetLastError();
+                L.blobs = nullptr;
+                L.n_slots = 0;
+            }
+        }
         CK(cudaMalloc((void**) &H.slot_of_d, (size_t) ne * 4));
         CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
         if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
@@ -4560,10 +4640,15 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
         std::fprintf(stderr, "strata-q36: host thread pinned to CPU %d\n", E.host_pinned_core);
     }
     std::fprintf(stderr, "strata-q36: layer-split experts: %d layers on device %d (%.2f GiB), %d on device %d (%.2f GiB, "
-                 "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads; %.1f s\n", n_main, dev,
+                 "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads", n_main, dev,
                  (double) used_main / (1 << 30), n_peer, peer, (double) used_peer / (1 << 30), n_host,
                  E.host_blobs_buf.kind_str(), (double) host / (1 << 30),
-                 E.pool->workers() + (E.pool->host_works() ? 1 : 0), ms_since(t0) / 1000.0);
+                 E.pool->workers() + (E.pool->host_works() ? 1 : 0));
+    if (hot_slots_alloc > 0) {
+        std::fprintf(stderr, ", +%d hot slots across %d host layers (%.2f GiB)", hot_slots_alloc, hot_layers_alloc,
+                     (double) hot_vram_used / (1 << 30));
+    }
+    std::fprintf(stderr, "; %.1f s\n", ms_since(t0) / 1000.0);
     return true;
 #endif
 }
@@ -5909,7 +5994,7 @@ bool haru_session_forward(HaruBridgeSession* s, const float* x_host, int n, int 
     std::memcpy(out_host, s->h_out_pin, (size_t) n * N * sizeof(float));
     E.pos = start + n;
     E.sess[(size_t) E.cur].pos = E.pos;
-    if (s->model.hybrid) E.rebalance(8);
+    if (s->model.hybrid) E.rebalance(256);
     return true;
 }
 
@@ -6024,7 +6109,7 @@ bool haru_session_forward_cuda(HaruBridgeSession* s, const void* x_dev, int x_de
     E.pos = start + n;
     E.sess[(size_t) E.cur].pos = E.pos;
     if (n == 1) E.after_rows(1);
-    else if (s->model.hybrid) E.rebalance(8);
+    else if (s->model.hybrid) E.rebalance(256);
     return true;
 }
 

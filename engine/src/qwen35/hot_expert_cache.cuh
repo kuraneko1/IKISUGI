@@ -1,0 +1,181 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+
+namespace strata::qwen35::hot_cache {
+
+struct SlotPlan {
+    std::vector<int> slots_per_layer;
+    int total_slots = 0;
+    int cached_layers = 0;
+    size_t planned_bytes = 0;
+};
+
+/// Parse optional STRATA_HARU_HOT_SLOTS override:
+///   unset / empty -> -1 (auto: use all surplus VRAM)
+///   0             ->  0 (disable hot-expert cache)
+///   > 0           ->  per-layer slot cap
+inline int parse_hot_slot_cap_env() {
+    const char* v = std::getenv("STRATA_HARU_HOT_SLOTS");
+    if (!v || !*v) return -1;
+    const int n = std::atoi(v);
+    return n < 0 ? -1 : n;
+}
+
+/// Distribute surplus main-GPU VRAM across host layers (where[li] < 0) in round-robin order.
+/// Keeps every host layer strictly below `ne` slots so hybrid routing invariants remain intact.
+inline SlotPlan plan_hot_expert_slots(const std::vector<int>& where, const std::vector<size_t>& strides,
+                                      size_t rem_bytes, int ne, size_t mmq_tail, int per_layer_cap = -1) {
+    SlotPlan plan;
+    const size_t n_layers = where.size();
+    plan.slots_per_layer.assign(n_layers, 0);
+    if (n_layers == 0 || strides.size() != n_layers || ne <= 1 || rem_bytes == 0 || per_layer_cap == 0) {
+        return plan;
+    }
+
+    const int cap = (per_layer_cap > 0) ? std::min(per_layer_cap, ne - 1) : (ne - 1);
+    size_t used = 0;
+    bool progressed = true;
+    while (progressed) {
+        progressed = false;
+        for (size_t li = 0; li < n_layers; ++li) {
+            if (where[li] >= 0) continue;
+            if (strides[li] == 0) continue;
+            if (plan.slots_per_layer[li] >= cap) continue;
+            const size_t add = strides[li] + (plan.slots_per_layer[li] == 0 ? mmq_tail : 0);
+            if (used + add <= rem_bytes) {
+                used += add;
+                ++plan.slots_per_layer[li];
+                ++plan.total_slots;
+                progressed = true;
+            }
+        }
+    }
+
+    for (size_t li = 0; li < n_layers; ++li) {
+        if (plan.slots_per_layer[li] > 0) ++plan.cached_layers;
+    }
+    plan.planned_bytes = used;
+    return plan;
+}
+
+struct SwapOp {
+    size_t layer = 0;
+    int slot = 0;
+    int hot_expert = 0;
+    int cold_expert = 0;
+};
+
+struct LayerView {
+    int n_slots = 0;
+    std::vector<int>* slot_of = nullptr;
+    std::vector<int>* exp_in_slot = nullptr;
+    std::vector<double>* score = nullptr;
+};
+
+/// Select and apply host-side slot swaps with:
+///   - per-layer cap (prevents early-layer starvation when max_swaps < n_swappable)
+///   - round-robin layer cursor across rebalance calls
+///   - full-layer score decay for every swappable layer regardless of swap budget exhaustion
+inline std::vector<SwapOp> plan_and_apply_rebalance(std::vector<LayerView>& layers, int ne, int max_swaps,
+                                                    size_t& cursor, double decay = 0.5) {
+    std::vector<SwapOp> swaps;
+    if (layers.empty() || ne <= 1 || max_swaps <= 0) return swaps;
+
+    int n_swappable = 0;
+    for (const LayerView& lv : layers) {
+        if (lv.n_slots > 0 && lv.n_slots < ne && lv.slot_of && lv.exp_in_slot && lv.score) {
+            ++n_swappable;
+        }
+    }
+    if (n_swappable == 0) return swaps;
+
+    const int per_layer_cap = (max_swaps < n_swappable) ? 1 : (max_swaps + n_swappable - 1) / n_swappable;
+    std::vector<int> order((size_t) ne);
+    std::vector<int> victims;
+
+    auto swap_layer = [&](size_t li, int budget) -> int {
+        LayerView& lv = layers[li];
+        const int S = lv.n_slots;
+        if (S <= 0 || S >= ne || !lv.slot_of || !lv.exp_in_slot || !lv.score || budget <= 0) return 0;
+
+        auto& slot_of = *lv.slot_of;
+        auto& exp_in_slot = *lv.exp_in_slot;
+        const auto& score = *lv.score;
+
+        for (int x = 0; x < ne; ++x) order[(size_t) x] = x;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] > score[(size_t) b]; });
+
+        victims.resize((size_t) S);
+        for (int s = 0; s < S; ++s) victims[(size_t) s] = s;
+        std::sort(victims.begin(), victims.end(), [&](int a, int b) {
+            return score[(size_t) exp_in_slot[(size_t) a]] < score[(size_t) exp_in_slot[(size_t) b]];
+        });
+
+        int done = 0;
+        size_t vi = 0;
+        for (int i = 0; i < S && done < budget; ++i) {
+            const int x = order[(size_t) i];
+            if (slot_of[(size_t) x] >= 0) continue;
+            while (vi < victims.size()) {
+                const int s = victims[vi];
+                const int y = exp_in_slot[(size_t) s];
+                if (score[(size_t) y] >= score[(size_t) x]) {
+                    vi = victims.size();
+                    break;
+                }
+                ++vi;
+                slot_of[(size_t) y] = -1;
+                slot_of[(size_t) x] = s;
+                exp_in_slot[(size_t) s] = x;
+                swaps.push_back(SwapOp{li, s, x, y});
+                ++done;
+                break;
+            }
+            if (vi >= victims.size()) break;
+        }
+        return done;
+    };
+
+    int left = max_swaps;
+    const size_t n_layers = layers.size();
+    const size_t start = cursor % n_layers;
+    size_t next_cursor = start;
+
+    for (size_t step = 0; step < n_layers && left > 0; ++step) {
+        const size_t li = (start + step) % n_layers;
+        const LayerView& lv = layers[li];
+        if (lv.n_slots <= 0 || lv.n_slots >= ne || !lv.slot_of || !lv.exp_in_slot || !lv.score) continue;
+        const int take = std::min(left, std::min(lv.n_slots, per_layer_cap));
+        left -= swap_layer(li, take);
+        next_cursor = (li + 1) % n_layers;
+    }
+
+    // If a large rebalance budget (e.g. post-prefill rebalance(256)) still has leftover swaps,
+    // do a second pass so layers with more slots can fill remaining hot entries.
+    if (left > 0 && max_swaps >= n_swappable) {
+        for (size_t step = 0; step < n_layers && left > 0; ++step) {
+            const size_t li = (start + step) % n_layers;
+            const LayerView& lv = layers[li];
+            if (lv.n_slots <= 0 || lv.n_slots >= ne || !lv.slot_of || !lv.exp_in_slot || !lv.score) continue;
+            left -= swap_layer(li, std::min(left, lv.n_slots));
+        }
+    }
+
+    cursor = next_cursor;
+
+    // Decay scores across ALL swappable layers so untouched layers never accumulate stale counts.
+    for (LayerView& lv : layers) {
+        if (lv.n_slots > 0 && lv.n_slots < ne && lv.score) {
+            for (double& v : *lv.score) v *= decay;
+        }
+    }
+
+    return swaps;
+}
+
+}  // namespace strata::qwen35::hot_cache
