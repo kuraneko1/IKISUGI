@@ -16,12 +16,13 @@ struct SlotPlan {
 };
 
 /// Parse optional STRATA_HARU_HOT_SLOTS override:
-///   unset / empty -> -1 (auto: use all surplus VRAM)
-///   0             ->  0 (disable hot-expert cache)
-///   > 0           ->  per-layer slot cap
+///   unset / empty / 0 ->  0 (default disabled until surplus VRAM & hybrid sync are tuned)
+///   "auto" / -1       -> -1 (auto: use all surplus VRAM with min_slots_per_layer guard)
+///   > 0               ->  per-layer slot cap
 inline int parse_hot_slot_cap_env() {
     const char* v = std::getenv("STRATA_HARU_HOT_SLOTS");
-    if (!v || !*v) return -1;
+    if (!v || !*v) return 0;
+    if (v[0] == 'a' || v[0] == 'A') return -1;
     const int n = std::atoi(v);
     return n < 0 ? -1 : n;
 }

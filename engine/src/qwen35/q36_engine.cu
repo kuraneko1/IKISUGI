@@ -5783,6 +5783,11 @@ struct HaruBridgeSession {
     int max_batch = 512;
     HaruSnapshotCache snapshot_cache;
     ~HaruBridgeSession() {
+        if (engine.hy_cpu > 0 || engine.hy_gpu > 0) {
+            std::fprintf(stderr, "strata-q36: hybrid stats: cpu_entries=%lld gpu_entries=%lld swaps=%lld cpu_total=%.1f ms (%.2f ms/entry)\n",
+                         engine.hy_cpu, engine.hy_gpu, engine.hy_swaps, engine.hy_cpu_ms,
+                         engine.hy_cpu > 0 ? engine.hy_cpu_ms / (double) engine.hy_cpu : 0.0);
+        }
 #if defined(STRATA_Q36_CPU_POOL)
         engine.restore_host_affinity();
 #endif
