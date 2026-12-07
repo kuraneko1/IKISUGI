@@ -26,10 +26,12 @@ inline int parse_hot_slot_cap_env() {
     return n < 0 ? -1 : n;
 }
 
-/// Distribute surplus main-GPU VRAM across host layers (where[li] < 0) in round-robin order.
-/// Keeps every host layer strictly below `ne` slots so hybrid routing invariants remain intact.
+/// Distribute surplus main-GPU VRAM across host layers (where[li] < 0) while ensuring every cached layer
+/// receives at least `min_slots_per_layer` slots (avoiding 1-3 slot layers whose hybrid dispatch overhead
+/// exceeds their hit savings). Keeps every host layer strictly below `ne` slots.
 inline SlotPlan plan_hot_expert_slots(const std::vector<int>& where, const std::vector<size_t>& strides,
-                                      size_t rem_bytes, int ne, size_t mmq_tail, int per_layer_cap = -1) {
+                                      size_t rem_bytes, int ne, size_t mmq_tail, int per_layer_cap = -1,
+                                      int min_slots_per_layer = 6) {
     SlotPlan plan;
     const size_t n_layers = where.size();
     plan.slots_per_layer.assign(n_layers, 0);
@@ -38,17 +40,30 @@ inline SlotPlan plan_hot_expert_slots(const std::vector<int>& where, const std::
     }
 
     const int cap = (per_layer_cap > 0) ? std::min(per_layer_cap, ne - 1) : (ne - 1);
+    const int min_slots = std::min(std::max(1, min_slots_per_layer), cap);
+
+    // Phase 1: activate as many host layers as can afford at least `min_slots` slots each.
     size_t used = 0;
-    bool progressed = true;
+    std::vector<size_t> active_layers;
+    for (size_t li = 0; li < n_layers; ++li) {
+        if (where[li] >= 0 || strides[li] == 0) continue;
+        const size_t need = (size_t) min_slots * strides[li] + mmq_tail;
+        if (used + need <= rem_bytes) {
+            used += need;
+            plan.slots_per_layer[li] = min_slots;
+            plan.total_slots += min_slots;
+            active_layers.push_back(li);
+        }
+    }
+
+    // Phase 2: distribute remaining surplus round-robin across activated layers only.
+    bool progressed = !active_layers.empty();
     while (progressed) {
         progressed = false;
-        for (size_t li = 0; li < n_layers; ++li) {
-            if (where[li] >= 0) continue;
-            if (strides[li] == 0) continue;
+        for (size_t li : active_layers) {
             if (plan.slots_per_layer[li] >= cap) continue;
-            const size_t add = strides[li] + (plan.slots_per_layer[li] == 0 ? mmq_tail : 0);
-            if (used + add <= rem_bytes) {
-                used += add;
+            if (used + strides[li] <= rem_bytes) {
+                used += strides[li];
                 ++plan.slots_per_layer[li];
                 ++plan.total_slots;
                 progressed = true;
@@ -56,9 +71,7 @@ inline SlotPlan plan_hot_expert_slots(const std::vector<int>& where, const std::
         }
     }
 
-    for (size_t li = 0; li < n_layers; ++li) {
-        if (plan.slots_per_layer[li] > 0) ++plan.cached_layers;
-    }
+    plan.cached_layers = (int) active_layers.size();
     plan.planned_bytes = used;
     return plan;
 }
