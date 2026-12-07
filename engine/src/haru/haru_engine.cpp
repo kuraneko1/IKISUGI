@@ -303,13 +303,10 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
     const int grid_start = n_total - n_grid;
     for (int s = 0; s < n_total; s += max_chunk) {
         const int cnt = std::min(max_chunk, n_total - s);
-        for (int i = 0; i < cnt; ++i) {
-            if (!text_io_.embed_token(tokens[s + i], d_chunk_emb + (size_t)i * H, stream_, err)) {
-                ok = false;
-                break;
-            }
+        if (!text_io_.embed_tokens(tokens.data() + s, cnt, d_chunk_emb, stream_, err)) {
+            ok = false;
+            break;
         }
-        if (!ok) break;
 
         // Add model audio projection for reference positions [n_card, n_card + n_ref)
         const int ref_lo = std::max(s, n_card);

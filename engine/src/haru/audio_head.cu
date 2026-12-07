@@ -972,6 +972,25 @@ bool TextIOHead::embed_token(int token_id, __half* d_out_f16, cudaStream_t strea
     return true;
 }
 
+bool TextIOHead::embed_tokens(const int* token_ids, int count, __half* d_out_f16, cudaStream_t stream,
+                              std::string& err) {
+    if (count <= 0) return true;
+    std::vector<uint16_t> gathered((size_t)count * (size_t)H_);
+    for (int i = 0; i < count; ++i) {
+        const int tid = token_ids[i];
+        if (tid < 0 || tid >= V_) {
+            err = "token_id out of range: " + std::to_string(tid);
+            return false;
+        }
+        std::memcpy(gathered.data() + (size_t)i * H_, embed_f16_.data() + (size_t)tid * H_,
+                    (size_t)H_ * sizeof(uint16_t));
+    }
+    HARU_CK_CUDA(
+        cudaMemcpyAsync(d_out_f16, gathered.data(), gathered.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
+        err);
+    return true;
+}
+
 bool TextIOHead::compute_logits(cublasHandle_t cublas, cudaStream_t stream, const __half* d_hidden_f16,
                                 float* d_logits_f32, std::string& err) {
     if (!int8_mode_) {

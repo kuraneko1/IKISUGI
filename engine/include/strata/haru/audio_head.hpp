@@ -148,6 +148,9 @@ public:
     /// Look up `token_id` on CPU and copy `[H]` FP16 to `d_out_f16` asynchronously via pinned buffer.
     bool embed_token(int token_id, __half* d_out_f16, cudaStream_t stream, std::string& err);
 
+    /// Gather `count` token embeddings `[count, H]` FP16 on CPU and upload in one race-free H2D transfer.
+    bool embed_tokens(const int* token_ids, int count, __half* d_out_f16, cudaStream_t stream, std::string& err);
+
     /// Compute full text logits `d_logits_f32 [vocab_size]` from `d_hidden_f16 [H]`.
     bool compute_logits(cublasHandle_t cublas, cudaStream_t stream, const __half* d_hidden_f16, float* d_logits_f32,
                         std::string& err);
