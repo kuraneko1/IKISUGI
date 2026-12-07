@@ -1332,7 +1332,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         keep_bf16_env && *keep_bf16_env && std::atoi(keep_bf16_env) != 0)
         bf16_to_f16 = false;
     int bf16_to_f16_ok = 0, bf16_to_f16_fb = 0;
-    bool dense_q8 = true;   // default ON for FP16/BF16 dense weights; set STRATA_Q36_DENSE_Q8=0 to keep FP16/BF16
+    bool dense_q8 = false;  // default OFF (lossless FP16 dense); set STRATA_Q36_DENSE_Q8=1 to opt in
     if (const char* env_dq8 = std::getenv("STRATA_Q36_DENSE_Q8"); env_dq8 && *env_dq8)
         dense_q8 = std::atoi(env_dq8) != 0;
     q36_dense_q8::DenseQ8Quantizer dense_q8_quant;
