@@ -5706,10 +5706,13 @@ HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int con
     s->max_batch = chunk;
     if (!load(gguf_path, s->model, err, false, /*skip_io_weights=*/true)) return nullptr;
     s->engine.init(s->model, ctx, chunk, 1, false, /*kv_f16_default=*/true);
-    const int torch_dev = env_int("STRATA_HARU_TORCH_DEVICE", 0);
-    const double torch_gib = env_gib("STRATA_HARU_TORCH_RESERVE_GIB", 14.5);
+    const bool standalone = env_int("STRATA_HARU_STANDALONE", 0) != 0;
+    const int torch_dev = standalone ? -1 : env_int("STRATA_HARU_TORCH_DEVICE", 0);
+    const double torch_gib = standalone ? 0.0 : env_gib("STRATA_HARU_TORCH_RESERVE_GIB", 14.5);
     const double res_gib = env_gib("STRATA_HARU_RESERVE_GIB", dev == torch_dev ? torch_gib : 1.0);
     const double pres_gib = env_gib("STRATA_HARU_PEER_RESERVE_GIB", peer == torch_dev ? torch_gib : 1.0);
+    cudaDeviceProp dprop{};
+    cudaGetDeviceProperties(&dprop, dev);
     auto budget = [](size_t free_b, double keep_gib) {
         const size_t keep = (size_t) (std::max(0.0, keep_gib) * (double) (1ull << 30));
         return free_b > keep ? free_b - keep : (size_t) 0;
