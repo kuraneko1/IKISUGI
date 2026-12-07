@@ -578,6 +578,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_haru_core STATIC EXCLUDE_FROM_ALL
     src/haru/config.cpp
     src/haru/safetensors.cpp
+    src/haru/bpe_tokenizer.cpp
     src/haru/audio_head.cu
     src/haru/vibevoice_codec.cu)
   set_target_properties(strata_haru_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -587,7 +588,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(haru_m2_test PRIVATE strata_haru_core)
   add_executable(haru_m3_test EXCLUDE_FROM_ALL src/haru/haru_m3_test.cpp)
   target_link_libraries(haru_m3_test PRIVATE strata_haru_core)
-  add_executable(strata-haru EXCLUDE_FROM_ALL src/haru/haru_engine.cpp src/haru/haru_cli.cpp)
+  add_executable(strata-haru EXCLUDE_FROM_ALL src/haru/haru_engine.cpp src/haru/ws_server.cpp src/haru/haru_cli.cpp)
   target_link_libraries(strata-haru PRIVATE strata_haru_core strata_qwen35 ${_strata_gpu_runtime_target})
   strata_utf8_manifest(strata-haru)
   strata_utf8_manifest(strata-q36)

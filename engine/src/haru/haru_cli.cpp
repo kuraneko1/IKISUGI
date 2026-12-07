@@ -1,6 +1,8 @@
-// src/haru/haru_cli.cpp - Zero-PyTorch standalone Haru full-duplex inference & benchmark CLI (`strata-haru`).
+// src/haru/haru_cli.cpp - Zero-PyTorch standalone Haru full-duplex CLI & built-in WebUI server (`strata-haru`).
+#include "strata/haru/bpe_tokenizer.hpp"
 #include "strata/haru/haru_engine.hpp"
 #include "strata/haru/wav_io.hpp"
+#include "strata/haru/ws_server.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -15,7 +17,11 @@ using namespace strata::haru;
 static void print_usage(const char* prog) {
     std::fprintf(stderr,
                  "Usage: %s --model-dir <dir> [options]\n"
+                 "  --serve              Start built-in WebUI + WebSocket server (zero Python)\n"
+                 "  --host <addr>        Server bind address (default: 0.0.0.0)\n"
+                 "  --port <N>           Server port (default: 8998)\n"
                  "  --quant <name>       NVFP4 (default) or IQ2_S-IQ4_XS\n"
+                 "  --system-prompt <s>  Character card / system prompt text\n"
                  "  --user-wav <path>    Input 24 kHz WAV for offline dialogue\n"
                  "  --ref-wav <path>     Reference voice WAV (3s..180s)\n"
                  "  --out-wav <path>     Output reply WAV\n"
@@ -32,7 +38,9 @@ static void print_usage(const char* prog) {
 
 int main(int argc, char** argv) {
     EngineOptions opts;
-    std::string user_wav, ref_wav, out_wav;
+    ServerConfig scfg;
+    bool serve_mode = false;
+    std::string system_prompt, user_wav, ref_wav, out_wav;
     int max_frames = 30;
     bool speak_first = false;
     uint64_t seed = 42;
@@ -47,7 +55,11 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model-dir") opts.model_dir = need("--model-dir");
+        else if (a == "--serve") serve_mode = true;
+        else if (a == "--host") scfg.host = need("--host");
+        else if (a == "--port") scfg.port = std::atoi(need("--port").c_str());
         else if (a == "--quant") opts.quant = need("--quant");
+        else if (a == "--system-prompt") system_prompt = need("--system-prompt");
         else if (a == "--user-wav") user_wav = need("--user-wav");
         else if (a == "--ref-wav") ref_wav = need("--ref-wav");
         else if (a == "--out-wav") out_wav = need("--out-wav");
@@ -74,10 +86,25 @@ int main(int argc, char** argv) {
     }
 
     std::string err;
+    BpeTokenizer tokenizer;
+    if (!tokenizer.load(opts.model_dir + "/tokenizer.json", err)) {
+        std::fprintf(stderr, "BpeTokenizer::load failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[strata-haru] Loaded BPE tokenizer (%zu vocab entries)\n", tokenizer.vocab_size());
+
     HaruEngine engine;
     if (!engine.init(opts, err)) {
         std::fprintf(stderr, "HaruEngine::init failed: %s\n", err.c_str());
         return 1;
+    }
+
+    if (serve_mode) {
+        if (!run_ws_server(engine, tokenizer, scfg, err)) {
+            std::fprintf(stderr, "run_ws_server failed: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
     }
 
     std::vector<float> ref_audio, user_audio;
@@ -99,15 +126,20 @@ int main(int argc, char** argv) {
         user_audio.resize(static_cast<size_t>(max_frames) * F, 0.0f);
     }
 
-    SampleConfig scfg;
+    std::vector<int> prompt_ids = tokenizer.encode_system_prompt(system_prompt);
+    StreamDetokenizer detok(tokenizer, engine.config().pad_token_id, engine.config().eop_token_id,
+                            engine.config().lm.eos_token_id);
+
+    SampleConfig scfg_s;
     FrameResult f0;
-    if (!engine.start({}, ref_audio.empty() ? nullptr : ref_audio.data(), static_cast<int>(ref_audio.size()),
-                      speak_first, seed, 1.5f, scfg, f0, err)) {
+    if (!engine.start(prompt_ids, ref_audio.empty() ? nullptr : ref_audio.data(), static_cast<int>(ref_audio.size()),
+                      speak_first, seed, 1.5f, scfg_s, f0, err)) {
         std::fprintf(stderr, "HaruEngine::start failed: %s\n", err.c_str());
         return 1;
     }
-    std::printf("[strata-haru] start() prefill=%.1f ms, frame0 token=%d (post=%.2f ms, dec=%.2f ms)\n",
-                f0.lm_ms, f0.token, f0.post_ms, f0.dec_ms);
+    std::string transcript = detok.push(f0.token);
+    std::printf("[strata-haru] start() prompt_tokens=%zu, prefill=%.1f ms, frame0 token=%d\n",
+                prompt_ids.size(), f0.lm_ms, f0.token);
 
     std::vector<float> out_pcm;
     out_pcm.insert(out_pcm.end(), f0.audio.begin(), f0.audio.end());
@@ -122,8 +154,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         out_pcm.insert(out_pcm.end(), fr.audio.begin(), fr.audio.end());
+        transcript += detok.push(fr.token);
         if (fr.token != engine.config().pad_token_id && fr.token != engine.config().eop_token_id) ++speech_tokens;
-        if (f >= 2) {  // skip first 2 frames (CUDA Graph capture / warmup)
+        if (f >= 2) {
             tot_ms.push_back(fr.total_ms);
             enc_ms.push_back(fr.enc_ms);
             lm_ms.push_back(fr.lm_ms);
@@ -141,6 +174,7 @@ int main(int argc, char** argv) {
         "| non-silent tokens=%d\n",
         tot_ms.size(), avg_tot, avg_tot / 133.333, mean(enc_ms), mean(lm_ms), mean(post_ms), mean(dec_ms),
         speech_tokens);
+    std::printf("[strata-haru] Transcript: %s\n", transcript.c_str());
 
     if (!out_wav.empty()) {
         if (!write_wav_pcm16(out_wav, out_pcm.data(), out_pcm.size(), engine.config().sample_rate, err)) {
