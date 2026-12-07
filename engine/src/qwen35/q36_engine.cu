@@ -38,6 +38,7 @@
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
+#include "dense_q8_quant.cuh"
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -1327,7 +1328,14 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         keep_bf16_env && *keep_bf16_env && std::atoi(keep_bf16_env) != 0)
         bf16_to_f16 = false;
     int bf16_to_f16_ok = 0, bf16_to_f16_fb = 0;
-    auto mat = [&](const std::string& name) -> Mat {
+    bool dense_q8 = true;   // default ON for FP16/BF16 dense weights; set STRATA_Q36_DENSE_Q8=0 to keep FP16/BF16
+    if (const char* env_dq8 = std::getenv("STRATA_Q36_DENSE_Q8"); env_dq8 && *env_dq8)
+        dense_q8 = std::atoi(env_dq8) != 0;
+    q36_dense_q8::DenseQ8Quantizer dense_q8_quant;
+    int dense_q8_count = 0;
+    uint64_t dense_q8_src_bytes = 0, dense_q8_dst_bytes = 0;
+    double dense_q8_ms = 0.0;
+    auto mat = [&](const std::string& name, bool allow_dense_q8 = true) -> Mat {
         size_t s = 0;
         const strata::TensorInfo* t = find(name, s);
         Mat w;
@@ -1341,6 +1349,23 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         }
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         const void* src_ptr = gm.shard(s).tensor_data(*t);
+        if (dense_q8 && allow_dense_q8 && (w.type == 1 || w.type == 30) &&
+            w.n_in > 0 && (w.n_in % (int) q36_dense_q8::kBlockElems) == 0) {
+            const auto tq0 = Clock::now();
+            uint8_t* d = nullptr;
+            size_t q8_bytes = 0;
+            CK(dense_q8_quant.quantize_host_to_device(src_ptr, w.type, w.n_in, w.n_out, &d, &q8_bytes));
+            dense_q8_ms += ms_since(tq0);
+            w.type = 8;
+            w.d = d;
+            bytes += q8_bytes;
+            ++dense_q8_count;
+            dense_q8_src_bytes += nb;
+            dense_q8_dst_bytes += q8_bytes;
+            // Guard: return before the STRATA_Q8_PACKED block below so load-time quantized dense weights
+            // neither read FP16/BF16 host bytes as Q8_0 nor double-allocate m.packed (~3.98 GiB net VRAM saved).
+            return w;
+        }
         std::vector<uint16_t> f16_tmp;
         if (w.type == 30 && bf16_to_f16) {
             const size_t n_el = (size_t) t->elements();
@@ -1372,8 +1397,10 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         bytes += nb;
         w.d = d;
         // STRATA_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
-        // bitwise the same outputs
-        if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
+        // bitwise the same outputs. Only pack native GGUF Q8_0 tensors (t->type == 8), never load-time quantized dense
+        // weights, to avoid double-allocating m.packed.
+        if (w.type == 8 && t->type == 8 && K::native_q8_0_packed_enabled() &&
+            K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
             K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
@@ -1500,7 +1527,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
     }
     m.out_norm = f32("output_norm.weight");
     if (!skip_io_weights) {
-        m.head = mat("output.weight");
+        m.head = mat("output.weight", /*allow_dense_q8=*/false);
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
@@ -1511,6 +1538,15 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, bo
         CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
         m.embd = d;
         bytes += nb;
+    }
+    if (dense_q8_count > 0) {
+        const auto tq_rel = Clock::now();
+        CK(dense_q8_quant.release());
+        dense_q8_ms += ms_since(tq_rel);
+        std::fprintf(stderr,
+                     "strata-q36: dense FP16/BF16->Q8_0 (STRATA_Q36_DENSE_Q8): %d tensors (%.2f -> %.2f GiB, saved %.2f GiB) in %.1f ms\n",
+                     dense_q8_count, (double) dense_q8_src_bytes / (1 << 30), (double) dense_q8_dst_bytes / (1 << 30),
+                     (double) (dense_q8_src_bytes - dense_q8_dst_bytes) / (1 << 30), dense_q8_ms);
     }
     if (bf16_to_f16_ok > 0 || bf16_to_f16_fb > 0)
         std::fprintf(stderr, "strata-q36: BF16->FP16 dense weights: %d converted, %d kept as BF16\n", bf16_to_f16_ok,
@@ -5259,7 +5295,19 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
-        else if (serve_mode && a.rfind("--", 0) == 0) {
+        else if (a == "--dense-q8") {
+#if !defined(_WIN32)
+            setenv("STRATA_Q36_DENSE_Q8", "1", 1);
+#else
+            _putenv_s("STRATA_Q36_DENSE_Q8", "1");
+#endif
+        } else if (a == "--no-dense-q8") {
+#if !defined(_WIN32)
+            setenv("STRATA_Q36_DENSE_Q8", "0", 1);
+#else
+            _putenv_s("STRATA_Q36_DENSE_Q8", "0");
+#endif
+        } else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
             const bool val = i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0;
