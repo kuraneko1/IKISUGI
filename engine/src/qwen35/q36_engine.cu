@@ -1681,6 +1681,34 @@ struct Engine {
 #if defined(STRATA_Q36_CPU_POOL)
     std::unique_ptr<strata::kernels::cpu::ExpertPool> pool;
     std::vector<strata::kernels::cpu::ExpertJobMulti> jobs;
+    strata::kernels::cpu::ThreadAffinity host_prev_aff{};
+    std::thread::id host_pinned_tid{};
+    bool host_pinned = false;
+    int host_pinned_core = -1;
+    void ensure_host_pinned() {
+        if (!pool) return;
+        const auto tid = std::this_thread::get_id();
+        if (host_pinned && host_pinned_tid == tid) return;
+        const char* env_pin = std::getenv("STRATA_HOST_PIN");
+        if (env_pin && *env_pin && std::atoi(env_pin) == 0) return;
+        const int hc = strata::kernels::cpu::planned_host_core();
+        if (hc >= 0) {
+            const auto prev = strata::kernels::cpu::pin_current_thread(hc);
+            if (prev.valid) {
+                if (!host_pinned) host_prev_aff = prev;
+                host_pinned = true;
+                host_pinned_tid = tid;
+                host_pinned_core = hc;
+            }
+        }
+    }
+    void restore_host_affinity() {
+        if (host_pinned && host_pinned_tid == std::this_thread::get_id()) {
+            strata::kernels::cpu::restore_thread_affinity(host_prev_aff);
+            host_pinned = false;
+            host_pinned_core = -1;
+        }
+    }
 #endif
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr, *h_ewts = nullptr, *h_moe_out = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
@@ -3308,10 +3336,15 @@ struct Engine {
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
+        ensure_host_pinned();
         {
+            static const int spin_limit = []() {
+                const char* v = std::getenv("STRATA_HOST_SPIN_PAUSES");
+                return (v && *v) ? std::atoi(v) : 4096;
+            }();
             int spins = 0;
             while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
-                if (++spins < 16) {
+                if (spin_limit < 0 || ++spins <= spin_limit) {
 #if defined(__x86_64__) || defined(_M_X64)
                     _mm_pause();
 #endif
@@ -4477,6 +4510,10 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     E.pool = threads == 1 ? std::make_unique<C::ExpertPool>(1, true, false)
                           : std::make_unique<C::ExpertPool>(threads > 1 ? threads - 1 : 0);
     CK(cudaDeviceSynchronize());
+    E.ensure_host_pinned();
+    if (E.host_pinned) {
+        std::fprintf(stderr, "strata-q36: host thread pinned to CPU %d\n", E.host_pinned_core);
+    }
     std::fprintf(stderr, "strata-q36: layer-split experts: %d layers on device %d (%.2f GiB), %d on device %d (%.2f GiB, "
                  "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads; %.1f s\n", n_main, dev,
                  (double) used_main / (1 << 30), n_peer, peer, (double) used_peer / (1 << 30), n_host,
@@ -5617,6 +5654,9 @@ struct HaruBridgeSession {
     int max_batch = 512;
     HaruSnapshotCache snapshot_cache;
     ~HaruBridgeSession() {
+#if defined(STRATA_Q36_CPU_POOL)
+        engine.restore_host_affinity();
+#endif
         engine.reset_graphs();
         engine.free_peer_stream_pf();
         if (d_cvt) cudaFree(d_cvt);
