@@ -46,6 +46,7 @@ struct HaruConfig {
     int latent_dim = 64;
     int pad_token_id = 248076;
     int eop_token_id = 248071;
+    int host_topk = 8;  // 1..8, default 8 (disabled); overridden by STRATA_HOST_TOPK / --host-topk
 
     LmConfig lm;
     CodecConfig codec;
@@ -53,6 +54,12 @@ struct HaruConfig {
 
     int hidden_size() const { return lm.hidden_size; }
 };
+
+/// Clamp host_topk into valid [1, 8] range (returns 8 for non-positive inputs).
+int clamp_host_topk(int v);
+
+/// Read STRATA_HOST_TOPK environment variable, returning `fallback` if unset/empty.
+int resolve_host_topk_env(int fallback = 8);
 
 /// Parse Haru's `config.json` into `out`. Returns false with `err` on failure.
 bool load_haru_config(const std::string& json_path, HaruConfig& out, std::string& err);

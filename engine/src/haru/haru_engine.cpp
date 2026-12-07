@@ -98,6 +98,7 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
 
     const fs::path root(opts.model_dir);
     if (!load_haru_config((root / "config.json").string(), cfg_, err)) return false;
+    if (opts.host_topk >= 1 && opts.host_topk <= 8) cfg_.host_topk = opts.host_topk;
 
     const fs::path quant_dir = fs::is_directory(root / opts.quant) ? (root / opts.quant) : root;
     std::string audio_st_path, gguf_path;
@@ -172,6 +173,15 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
     set_env_str("STRATA_HARU_RESERVE_GIB", std::to_string(opts.reserve_gib));
     if (opts.peer_device >= 0) set_env_str("STRATA_HARU_PEER_RESERVE_GIB", std::to_string(opts.reserve_gib));
     if (opts.threads > 0) set_env_str("STRATA_HARU_THREADS", std::to_string(opts.threads));
+    if (opts.host_topk >= 1 && opts.host_topk <= 8) {
+        set_env_str("STRATA_HOST_TOPK", std::to_string(cfg_.host_topk));
+    } else if (cfg_.host_topk >= 1 && cfg_.host_topk < 8) {
+        set_env_str("STRATA_HOST_TOPK", std::to_string(cfg_.host_topk));
+    }
+    if (cfg_.host_topk < 8) {
+        std::fprintf(stderr, "[strata-haru] Adaptive Host Top-K enabled: K=%d (prefill & last 4 layers forced K=8)\n",
+                     cfg_.host_topk);
+    }
 
     lm_ = strata::qwen35::haru_session_open(gguf_path.c_str(), opts.threads, opts.context, opts.batch, 0, err);
     if (!lm_) return false;

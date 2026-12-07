@@ -29,6 +29,7 @@ struct EngineOptions {
     int context = 32768;
     int batch = 512;
     bool lm_head_int8 = false;
+    int host_topk = 0;              // 0 = config/STRATA_HOST_TOPK (default 8 = disabled), 1..8 = explicit override
     double reserve_gib = 0.5;
 };
 

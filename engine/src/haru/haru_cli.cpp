@@ -31,6 +31,7 @@ static void print_usage(const char* prog) {
                  "  --threads <N>        CPU pool threads (0 = auto)\n"
                  "  --context <N>        Context length (default: 32768)\n"
                  "  --lm-head-int8       Quantize lm_head to per-row INT8 (saves ~0.7 GiB VRAM)\n"
+                 "  --host-topk <1..8>   Active experts on Host-only layers (default: 8 = off; env STRATA_HOST_TOPK)\n"
                  "  --speak-first        Model opens the conversation\n"
                  "  --seed <N>           RNG seed (default: 42)\n",
                  prog);
@@ -69,6 +70,14 @@ int main(int argc, char** argv) {
         else if (a == "--threads") opts.threads = std::atoi(need("--threads").c_str());
         else if (a == "--context") opts.context = std::atoi(need("--context").c_str());
         else if (a == "--lm-head-int8") opts.lm_head_int8 = true;
+        else if (a == "--host-topk") {
+            const int k = std::atoi(need("--host-topk").c_str());
+            if (k < 1 || k > 8) {
+                std::fprintf(stderr, "--host-topk must be in [1, 8] (got %d)\n", k);
+                return 1;
+            }
+            opts.host_topk = k;
+        }
         else if (a == "--speak-first") speak_first = true;
         else if (a == "--seed") seed = std::strtoull(need("--seed").c_str(), nullptr, 10);
         else if (a == "-h" || a == "--help") {
