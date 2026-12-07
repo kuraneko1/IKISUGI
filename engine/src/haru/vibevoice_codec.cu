@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::haru {
@@ -57,6 +58,57 @@ bool upload_st_f16(const SafeTensorsFile& st, const std::string& name, __half** 
     std::vector<uint16_t> h;
     if (!st.read_f16(name, h, err)) return false;
     return upload_vec_f16(h, d_ptr, vram_acc, err);
+}
+
+bool resolve_non_lm_int8(int flag) {
+    if (flag >= 0) return flag != 0;
+    const char* env = std::getenv("STRATA_HARU_NON_LM_INT8");
+    if (!env || !env[0]) return true;  // default ON
+    return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 &&
+           std::strcmp(env, "FALSE") != 0 && std::strcmp(env, "off") != 0 &&
+           std::strcmp(env, "OFF") != 0;
+}
+
+bool upload_st_i8_per_row(const SafeTensorsFile& st, const std::string& name, int rows, int cols,
+                          int8_t** d_i8, __half** d_scale, size_t& vram_acc, std::string& err) {
+    std::vector<float> h;
+    if (!st.read_f32(name, h, err)) return false;
+    const size_t expected = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    if (h.size() != expected) {
+        err = "shape mismatch for " + name + ": got " + std::to_string(h.size()) + " elems, expected " +
+              std::to_string(expected);
+        return false;
+    }
+    std::vector<int8_t> w_i8(expected);
+    std::vector<uint16_t> scale_f16(static_cast<size_t>(rows));
+    for (int r = 0; r < rows; ++r) {
+        const float* src = h.data() + static_cast<size_t>(r) * cols;
+        float amax = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+            const float v = std::fabs(src[c]);
+            if (v > amax) amax = v;
+        }
+        const float s_raw = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const uint16_t s_h = f32_to_f16(s_raw);
+        scale_f16[static_cast<size_t>(r)] = s_h;
+        const float s_q = f16_to_f32(s_h);
+        const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+        int8_t* dst = w_i8.data() + static_cast<size_t>(r) * cols;
+        for (int c = 0; c < cols; ++c) {
+            float q = std::nearbyint(src[c] * inv_s);
+            if (q > 127.0f) q = 127.0f;
+            if (q < -127.0f) q = -127.0f;
+            dst[c] = static_cast<int8_t>(q);
+        }
+    }
+    const size_t i8_bytes = expected * sizeof(int8_t);
+    const size_t sc_bytes = static_cast<size_t>(rows) * sizeof(__half);
+    VC_CK_CUDA(cudaMalloc(d_i8, i8_bytes), err);
+    VC_CK_CUDA(cudaMemcpy(*d_i8, w_i8.data(), i8_bytes, cudaMemcpyHostToDevice), err);
+    VC_CK_CUDA(cudaMalloc(d_scale, sc_bytes), err);
+    VC_CK_CUDA(cudaMemcpy(*d_scale, scale_f16.data(), sc_bytes, cudaMemcpyHostToDevice), err);
+    vram_acc += i8_bytes + sc_bytes;
+    return true;
 }
 
 bool upload_st_f32(const SafeTensorsFile& st, const std::string& name, float** d_ptr, size_t& vram_acc,
@@ -224,6 +276,119 @@ __global__ void k_bias_gamma_res_f16(__half* x_io, const __half* h, const __half
     x_io[idx] = __float2half_rn(__half2float(x_io[idx]) + hv * __half2float(gamma[c]));
 }
 
+// Fast per-row INT8 GEMV/GEMM (Y[M, N] = X[M, K] @ W_i8[N, K]^T * w_scale[N]) using __dp4a.
+// Dynamically quantizes X per 128-element group in shared memory; 4 warps/block (1 warp per output row),
+// 128-bit LDG.E.128 weight loads reused across BM rows of X. Requires K % 128 == 0.
+template <int BM>
+__global__ void k_vc_i8_gemm_f16(const int8_t* __restrict__ w_i8, const __half* __restrict__ w_scale,
+                                 const __half* __restrict__ x_f16, __half* __restrict__ out_f16,
+                                 int M, int N, int K) {
+    extern __shared__ uint8_t smem_raw[];
+    const int num_groups = K >> 7;  // K / 128
+    float* s_xs = reinterpret_cast<float*>(smem_raw);
+    const size_t xs_bytes = (static_cast<size_t>(BM * num_groups) * sizeof(float) + 15u) & ~size_t(15u);
+    int8_t* s_xq = reinterpret_cast<int8_t*>(smem_raw + xs_bytes);
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m0 = blockIdx.y * BM;
+
+    #pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        const int m = m0 + b;
+        if (m >= M) continue;
+        const __half* x_row = x_f16 + static_cast<size_t>(m) * K;
+        float* xs_b = s_xs + b * num_groups;
+        int* xq_b = reinterpret_cast<int*>(s_xq + static_cast<size_t>(b) * K);
+        for (int g = warp; g < num_groups; g += 4) {
+            const int base = (g << 7) + (lane << 2);
+            const __half2 h01 = *reinterpret_cast<const __half2*>(x_row + base);
+            const __half2 h23 = *reinterpret_cast<const __half2*>(x_row + base + 2);
+            const float f0 = __half2float(h01.x);
+            const float f1 = __half2float(h01.y);
+            const float f2 = __half2float(h23.x);
+            const float f3 = __half2float(h23.y);
+            float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            }
+            const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            if (lane == 0) xs_b[g] = scale;
+            const int q0 = max(-127, min(127, __float2int_rn(f0 * inv_s)));
+            const int q1 = max(-127, min(127, __float2int_rn(f1 * inv_s)));
+            const int q2 = max(-127, min(127, __float2int_rn(f2 * inv_s)));
+            const int q3 = max(-127, min(127, __float2int_rn(f3 * inv_s)));
+            const int packed = (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+            xq_b[(g << 5) + lane] = packed;
+        }
+    }
+    __syncthreads();
+
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= N) return;
+
+    const int vec_n = K >> 4;  // 16 int8 per int4
+    const int4* __restrict__ wv = reinterpret_cast<const int4*>(w_i8 + static_cast<size_t>(row) * K);
+    float acc[BM];
+    #pragma unroll
+    for (int b = 0; b < BM; ++b) acc[b] = 0.0f;
+
+    for (int v = lane; v < vec_n; v += 32) {
+        const int4 wq = wv[v];
+        const int g = v >> 3;
+        #pragma unroll
+        for (int b = 0; b < BM; ++b) {
+            if (m0 + b < M) {
+                const int4 xq = reinterpret_cast<const int4*>(s_xq + static_cast<size_t>(b) * K)[v];
+                int idot = 0;
+                idot = __dp4a(wq.x, xq.x, idot);
+                idot = __dp4a(wq.y, xq.y, idot);
+                idot = __dp4a(wq.z, xq.z, idot);
+                idot = __dp4a(wq.w, xq.w, idot);
+                acc[b] = fmaf(static_cast<float>(idot), s_xs[b * num_groups + g], acc[b]);
+            }
+        }
+    }
+
+    const float ws = __half2float(w_scale[row]);
+    #pragma unroll
+    for (int b = 0; b < BM; ++b) {
+        if (m0 + b < M) {
+            float s = acc[b];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_down_sync(0xFFFFFFFFu, s, off);
+            }
+            if (lane == 0) {
+                out_f16[static_cast<size_t>(m0 + b) * N + row] = __float2half_rn(s * ws);
+            }
+        }
+    }
+}
+
+bool gemm_i8_nt(cudaStream_t stream, int M, int N, int K,
+                const __half* A, const int8_t* B_i8, const __half* B_scale, __half* C, std::string& err) {
+    if ((K & 127) != 0) {
+        err = "gemm_i8_nt requires K % 128 == 0, got K=" + std::to_string(K);
+        return false;
+    }
+    const int num_groups = K >> 7;
+    const size_t xs4 = (static_cast<size_t>(4 * num_groups) * sizeof(float) + 15u) & ~size_t(15u);
+    const size_t smem4 = xs4 + static_cast<size_t>(4) * K;
+    if (M > 1 && smem4 <= 49152u) {
+        const dim3 grid((N + 3) / 4, (M + 3) / 4);
+        k_vc_i8_gemm_f16<4><<<grid, 128, smem4, stream>>>(B_i8, B_scale, A, C, M, N, K);
+    } else {
+        const size_t xs1 = (static_cast<size_t>(num_groups) * sizeof(float) + 15u) & ~size_t(15u);
+        const size_t smem1 = xs1 + static_cast<size_t>(K);
+        const dim3 grid((N + 3) / 4, M);
+        k_vc_i8_gemm_f16<1><<<grid, 128, smem1, stream>>>(B_i8, B_scale, A, C, M, N, K);
+    }
+    return true;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -239,13 +404,15 @@ void VibeVoiceCodec::release() {
 
     auto free_h = [](__half*& p) { if (p) { cudaFree(p); p = nullptr; } };
     auto free_f = [](float*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    auto free_i8 = [](int8_t*& p) { if (p) { cudaFree(p); p = nullptr; } };
 
     auto free_c1 = [&](Conv1dLayer& L) { free_h(L.w_mat); free_h(L.bias); free_h(L.state); };
     auto free_ct = [&](ConvT1dLayer& L) { free_h(L.w_mat); free_h(L.bias); free_h(L.state); };
     auto free_blk = [&](BlockLayer& B) {
         free_f(B.norm_w); free_h(B.dw_w); free_h(B.dw_b); free_h(B.gamma);
-        free_f(B.ffn_norm_w); free_h(B.fc1_w); free_h(B.fc1_b);
-        free_h(B.fc2_w); free_h(B.fc2_b); free_h(B.ffn_gamma); free_h(B.state);
+        free_f(B.ffn_norm_w); free_h(B.fc1_w); free_i8(B.fc1_i8); free_h(B.fc1_scale); free_h(B.fc1_b);
+        free_h(B.fc2_w); free_i8(B.fc2_i8); free_h(B.fc2_scale); free_h(B.fc2_b); free_h(B.ffn_gamma); free_h(B.state);
+        B.ffn_int8 = false;
     };
 
     free_c1(enc_stem_);
@@ -268,11 +435,13 @@ void VibeVoiceCodec::release() {
     ws_max_frames_ = 0;
     ws_buf_elems_ = 0;
     vram_bytes_ = 0;
+    int8_ffn_ = false;
 }
 
-bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std::string& err) {
+bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std::string& err, int quantize_int8) {
     release();
     cfg_ = cfg;
+    int8_ffn_ = resolve_non_lm_int8(quantize_int8);
     frame_samples_ = 1;
     for (int r : cfg.ratios) frame_samples_ *= r;
 
@@ -339,8 +508,9 @@ bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std
         return true;
     };
 
-    auto load_block = [&](const std::string& p, int dim, BlockLayer& B) -> bool {
+    auto load_block = [&](const std::string& p, int dim, bool use_int8, BlockLayer& B) -> bool {
         B.dim = dim;
+        B.ffn_int8 = use_int8 && ((dim & 127) == 0);
         if (!upload_st_f32(st, p + ".norm.weight", &B.norm_w, vram_bytes_, err)) return false;
         std::vector<uint16_t> dw_raw;
         if (!st.read_f16(p + ".conv.weight", dw_raw, err)) return false;
@@ -353,9 +523,19 @@ bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std
         if (!upload_st_f16(st, p + ".conv.bias", &B.dw_b, vram_bytes_, err)) return false;
         if (!upload_st_f16(st, p + ".gamma", &B.gamma, vram_bytes_, err)) return false;
         if (!upload_st_f32(st, p + ".ffn_norm.weight", &B.ffn_norm_w, vram_bytes_, err)) return false;
-        if (!upload_st_f16(st, p + ".fc1.weight", &B.fc1_w, vram_bytes_, err)) return false;
+        if (B.ffn_int8) {
+            if (!upload_st_i8_per_row(st, p + ".fc1.weight", 4 * dim, dim, &B.fc1_i8, &B.fc1_scale, vram_bytes_, err))
+                return false;
+        } else {
+            if (!upload_st_f16(st, p + ".fc1.weight", &B.fc1_w, vram_bytes_, err)) return false;
+        }
         if (!upload_st_f16(st, p + ".fc1.bias", &B.fc1_b, vram_bytes_, err)) return false;
-        if (!upload_st_f16(st, p + ".fc2.weight", &B.fc2_w, vram_bytes_, err)) return false;
+        if (B.ffn_int8) {
+            if (!upload_st_i8_per_row(st, p + ".fc2.weight", dim, 4 * dim, &B.fc2_i8, &B.fc2_scale, vram_bytes_, err))
+                return false;
+        } else {
+            if (!upload_st_f16(st, p + ".fc2.weight", &B.fc2_w, vram_bytes_, err)) return false;
+        }
         if (!upload_st_f16(st, p + ".fc2.bias", &B.fc2_b, vram_bytes_, err)) return false;
         if (!upload_st_f16(st, p + ".ffn_gamma", &B.ffn_gamma, vram_bytes_, err)) return false;
         const size_t sb = (size_t)6 * dim * sizeof(__half);
@@ -379,9 +559,11 @@ bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std
     enc_stages_.resize(cfg.encoder_depths.size());
     for (size_t i = 0; i < cfg.encoder_depths.size(); ++i) {
         enc_stages_[i].resize(static_cast<size_t>(cfg.encoder_depths[i]));
+        // Stage 5-6 (C=1024, 2048): optional per-row INT8 FFN; Stage 0-4 stay FP16
+        const bool use_i8 = int8_ffn_ && (i >= 5);
         for (int j = 0; j < cfg.encoder_depths[i]; ++j) {
             const std::string p = "codec.encoder.stages." + std::to_string(i) + "." + std::to_string(j);
-            if (!load_block(p, c0 << i, enc_stages_[i][j])) return false;
+            if (!load_block(p, c0 << i, use_i8, enc_stages_[i][j])) return false;
         }
     }
     if (!load_conv1d("codec.encoder.head", c0 << n_rat, cfg.latent_dim, 7, 1, enc_head_)) return false;
@@ -398,9 +580,12 @@ bool VibeVoiceCodec::load(const SafeTensorsFile& st, const CodecConfig& cfg, std
     dec_stages_.resize(cfg.decoder_depths.size());
     for (size_t i = 0; i < cfg.decoder_depths.size(); ++i) {
         dec_stages_[i].resize(static_cast<size_t>(cfg.decoder_depths[i]));
+        const int scale_idx = n_rat - static_cast<int>(i);
+        // Mirror of Stage 5-6 (decoder stages 0-1, C=2048, 1024): optional per-row INT8 FFN; Stage 0-4 stay FP16
+        const bool use_i8 = int8_ffn_ && (scale_idx >= 5);
         for (int j = 0; j < cfg.decoder_depths[i]; ++j) {
             const std::string p = "codec.decoder.stages." + std::to_string(i) + "." + std::to_string(j);
-            if (!load_block(p, c0 << (n_rat - static_cast<int>(i)), dec_stages_[i][j])) return false;
+            if (!load_block(p, c0 << scale_idx, use_i8, dec_stages_[i][j])) return false;
         }
     }
     if (!load_conv1d("codec.decoder.head", c0, 1, 7, 1, dec_head_)) return false;
@@ -532,10 +717,18 @@ bool VibeVoiceCodec::run_block(cublasHandle_t cublas, cudaStream_t stream, Block
 
     // 2) FFN branch: x += ffn_gamma * fc2(gelu(fc1(rmsnorm(x))))
     k_rmsnorm_tc_f16<<<T, threads, 0, stream>>>(d_x, B.ffn_norm_w, d_norm_, T, C, cfg_.norm_eps);
-    if (!gemm_f16_nt(cublas, stream, T, C4, C, d_norm_, B.fc1_w, d_ffn_, 1.0f, 0.0f, err)) return false;
+    if (B.ffn_int8) {
+        if (!gemm_i8_nt(stream, T, C4, C, d_norm_, B.fc1_i8, B.fc1_scale, d_ffn_, err)) return false;
+    } else {
+        if (!gemm_f16_nt(cublas, stream, T, C4, C, d_norm_, B.fc1_w, d_ffn_, 1.0f, 0.0f, err)) return false;
+    }
     const int tot_4c = T * C4;
     k_bias_gelu_f16<<<(tot_4c + 255) / 256, 256, 0, stream>>>(d_ffn_, B.fc1_b, T, C4);
-    if (!gemm_f16_nt(cublas, stream, T, C, C4, d_ffn_, B.fc2_w, d_norm_, 1.0f, 0.0f, err)) return false;
+    if (B.ffn_int8) {
+        if (!gemm_i8_nt(stream, T, C, C4, d_ffn_, B.fc2_i8, B.fc2_scale, d_norm_, err)) return false;
+    } else {
+        if (!gemm_f16_nt(cublas, stream, T, C, C4, d_ffn_, B.fc2_w, d_norm_, 1.0f, 0.0f, err)) return false;
+    }
     k_bias_gamma_res_f16<<<(tot_tc + 255) / 256, 256, 0, stream>>>(d_x, d_norm_, B.fc2_b, B.ffn_gamma, T, C);
     return true;
 }

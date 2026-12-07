@@ -52,7 +52,8 @@ public:
     MeanFlowHead(const MeanFlowHead&) = delete;
     MeanFlowHead& operator=(const MeanFlowHead&) = delete;
 
-    bool load(const SafeTensorsFile& st, const HeadConfig& cfg, std::string& err);
+    /// Load MeanFlowHead weights. `quantize_int8`: -1 = env STRATA_HARU_NON_LM_INT8 (default ON), 0 = FP16, 1 = per-row INT8 FFN.
+    bool load(const SafeTensorsFile& st, const HeadConfig& cfg, std::string& err, int quantize_int8 = -1);
     void release();
 
     /// Run MeanFlow sampling: `d_hidden [B, H]` (FP16) + `d_noise [B, D]` (FP16) -> `d_out [B, D]` (FP32).
@@ -63,6 +64,7 @@ public:
     bool sample_t1(cublasHandle_t cublas, cudaStream_t stream, const __half* d_hidden, const __half* d_noise,
                    float* d_out, float guidance_scale, int steps, std::string& err);
 
+    bool int8_ffn_enabled() const { return int8_ffn_; }
     size_t vram_bytes() const { return vram_bytes_; }
 
 private:
@@ -71,11 +73,17 @@ private:
         std::vector<float> fc2_w;  // [H, H]
     };
     struct LayerWeights {
-        __half* norm_w = nullptr;  // [H]
-        __half* ada_w = nullptr;   // [3H, H]
-        __half* gate_w = nullptr;  // [FFN, H]
-        __half* up_w = nullptr;    // [FFN, H]
-        __half* down_w = nullptr;  // [H, FFN]
+        __half* norm_w = nullptr;      // [H]
+        __half* ada_w = nullptr;       // [3H, H] (always FP16)
+        __half* gate_w = nullptr;      // [FFN, H] (FP16 mode)
+        __half* up_w = nullptr;        // [FFN, H] (FP16 mode)
+        __half* down_w = nullptr;      // [H, FFN] (FP16 mode)
+        int8_t* gate_i8 = nullptr;     // [FFN, H] (per-row INT8 mode)
+        __half* gate_scale = nullptr;  // [FFN] FP16 row scale
+        int8_t* up_i8 = nullptr;       // [FFN, H] (per-row INT8 mode)
+        __half* up_scale = nullptr;    // [FFN] FP16 row scale
+        int8_t* down_i8 = nullptr;     // [H, FFN] (per-row INT8 mode)
+        __half* down_scale = nullptr;  // [H] FP16 row scale
     };
 
     bool ensure_scalar_cache(float t, float h, float guidance_scale, cudaStream_t stream, std::string& err);
@@ -87,6 +95,7 @@ private:
     int H_ = 0;
     int D_ = 0;
     int FFN_ = 0;
+    bool int8_ffn_ = false;
 
     __half* d_latent_proj_w_ = nullptr;  // [H, D]
     __half* d_cond_proj_w_ = nullptr;    // [H, H]
