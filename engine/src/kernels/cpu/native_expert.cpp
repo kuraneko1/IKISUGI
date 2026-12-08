@@ -1005,7 +1005,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // NVFP4: the per-expert global scales from the blob's tail (1 and 1 otherwise). s_down goes on the down output:
     // folded into up it left the hidden near 1e-5, whose Q8_0 block scale is an FP16 subnormal (expert error 2-12%)
     float sg = 1.f, su = 1.f;
-    if (f.tail_off) {
+    if (f.has_direct_scales) {
+        sg = f.direct_scales[0];
+        su = f.direct_scales[1];
+    } else if (f.tail_off) {
         float tail[4];
         std::memcpy(tail, blob + f.tail_off, sizeof tail);
         sg = tail[0];
@@ -1253,7 +1256,8 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     }
     const int n = (int) f.n_ff;
     float sd = 1.f;                                   // NVFP4: the expert's s_down (see native_gu_rows)
-    if (f.tail_off) std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);
+    if (f.has_direct_scales) sd = f.direct_scales[2];
+    else if (f.tail_off) std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);
     static const bool nvfp4_512 = cpu_avx512_ok() && std::getenv("STRATA_NO_NVFP4_512") == nullptr;
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && f.nvfp4_ktile) {

@@ -1830,6 +1830,7 @@ struct Engine {
         int32_t* slot_of_d = nullptr;
 #if defined(STRATA_Q36_CPU_POOL)
         strata::kernels::cpu::NativeFmt fmt;
+        std::vector<strata::kernels::cpu::NativeFmt> direct_fmts;   // populated in direct-mmap mode (L.hblobs == nullptr)
 #endif
     };
     std::vector<Hy> hy;
@@ -3690,7 +3691,8 @@ struct Engine {
             const float* ewts_src = h_host_pkt ? reinterpret_cast<const float*>(h_host_pkt + host_pkt_ewts_off) : h_ewts;
             C::native_quant_act(H.fmt, h_src, acts);
             hy_cpu += ::strata::qwen35::adaptive::run_host_experts_t1<C::ExpertJobMulti>(
-                pool, H.fmt, L.hblobs, L.stride, acts, ids_src, ewts_src, Kp, N, cpu_out, h_moe_out);
+                pool, H.fmt, L.hblobs, L.stride, acts, ids_src, ewts_src, Kp, N, cpu_out, h_moe_out,
+                L.src_g, L.src_gsz, H.direct_fmts.empty() ? nullptr : H.direct_fmts.data());
             hy_cpu_ms += ms_since(t0);
             CK(cudaMemcpyAsync(moe_out, h_moe_out, (size_t) N * sizeof(float), cudaMemcpyHostToDevice, st));
             return;
@@ -3728,7 +3730,14 @@ struct Engine {
             C::ExpertJobMulti jbuf[16];
             for (int mi = 0; mi < n_miss; ++mi) {
                 const int e = miss_entries[mi];
-                jbuf[mi].blob = L.hblobs + (size_t) ids_src[e] * L.stride;
+                const int id = ids_src[e];
+                if (L.hblobs) {
+                    jbuf[mi].blob = L.hblobs + (size_t) id * L.stride;
+                    jbuf[mi].fmt = nullptr;
+                } else {
+                    jbuf[mi].blob = L.src_g + (size_t) id * L.src_gsz;
+                    jbuf[mi].fmt = &H.direct_fmts[(size_t) id];
+                }
                 jbuf[mi].nact[0] = acts;
                 jbuf[mi].out[0] = cpu_out + (size_t) e * N;
                 jbuf[mi].nt = 1;
@@ -3806,11 +3815,13 @@ struct Engine {
             const int c = cnt[x];
             if (c == 0) continue;
             const int base = off[x];
-            const uint8_t* blob = L.hblobs + (size_t) x * L.stride;
+            const uint8_t* blob = L.hblobs ? (L.hblobs + (size_t) x * L.stride) : (L.src_g + (size_t) x * L.src_gsz);
+            const C::NativeFmt* jfmt = L.hblobs ? nullptr : &H.direct_fmts[(size_t) x];
             for (int i = 0; i < c; i += C::MAXT) {
                 const int take = std::min(C::MAXT, c - i);
                 C::ExpertJobMulti j;
                 j.blob = blob;
+                j.fmt = jfmt;
                 j.nt = take;
                 for (int k = 0; k < take; ++k) {
                     const int e = cpu_sort_buf[(size_t) (base + i + k)];
@@ -3874,13 +3885,19 @@ struct Engine {
                     const Layer& L = layer_at((int) op.layer);
                     if (L.L.bytes <= swap_stage_stride) {
                         uint8_t* dst_pin = h_swap_stage + bi * swap_stage_stride;
-                        std::memcpy(dst_pin, L.hblobs + (size_t) op.hot_expert * L.stride, L.L.bytes);
+                        if (L.hblobs) std::memcpy(dst_pin, L.hblobs + (size_t) op.hot_expert * L.stride, L.L.bytes);
+                        else expert_blob(L, op.hot_expert, dst_pin);
                         CK(cudaMemcpyAsync(L.blobs + (size_t) op.slot * L.stride, dst_pin, L.L.bytes,
                                            cudaMemcpyHostToDevice, st));
-                    } else {
+                    } else if (L.hblobs) {
                         CK(cudaMemcpyAsync(L.blobs + (size_t) op.slot * L.stride,
                                            L.hblobs + (size_t) op.hot_expert * L.stride, L.L.bytes,
                                            cudaMemcpyHostToDevice, st));
+                    } else {
+                        std::vector<uint8_t> tmp(L.stride, 0);
+                        expert_blob(L, op.hot_expert, tmp.data());
+                        CK(cudaMemcpy(L.blobs + (size_t) op.slot * L.stride, tmp.data(), L.L.bytes,
+                                      cudaMemcpyHostToDevice));
                     }
                     dirty[op.layer] = 1;
                     ++hy_swaps;
@@ -3890,8 +3907,15 @@ struct Engine {
         } else {
             for (const auto& op : swaps) {
                 const Layer& L = layer_at((int) op.layer);
-                CK(cudaMemcpyAsync(L.blobs + (size_t) op.slot * L.stride, L.hblobs + (size_t) op.hot_expert * L.stride,
-                                   L.L.bytes, cudaMemcpyHostToDevice, st));
+                if (L.hblobs) {
+                    CK(cudaMemcpyAsync(L.blobs + (size_t) op.slot * L.stride, L.hblobs + (size_t) op.hot_expert * L.stride,
+                                       L.L.bytes, cudaMemcpyHostToDevice, st));
+                } else {
+                    std::vector<uint8_t> tmp(L.stride, 0);
+                    expert_blob(L, op.hot_expert, tmp.data());
+                    CK(cudaMemcpy(L.blobs + (size_t) op.slot * L.stride, tmp.data(), L.L.bytes,
+                                  cudaMemcpyHostToDevice));
+                }
                 dirty[op.layer] = 1;
                 ++hy_swaps;
             }
@@ -4855,11 +4879,50 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     E.use_split_graph = allow_split_graph;
     E.use_pf = false;      // no streamed prompt path: a host layer's rows all go to the pool
     E.hybrid_t = E.tmax;
-    if (!E.host_blobs_buf.allocate(host)) {
-        err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
-        return false;
+    auto linux_mem_avail_bytes = []() -> size_t {
+#if defined(__linux__)
+        FILE* fp = std::fopen("/proc/meminfo", "r");
+        if (!fp) return 0;
+        char line[256];
+        size_t avail_kb = 0;
+        while (std::fgets(line, sizeof(line), fp)) {
+            unsigned long long v = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) {
+                avail_kb = static_cast<size_t>(v);
+                break;
+            }
+        }
+        std::fclose(fp);
+        return avail_kb * 1024ull;
+#else
+        return 0;
+#endif
+    };
+    bool use_direct_mmap = false;
+    if (const char* hm = std::getenv("STRATA_HOST_MMAP"); hm && *hm) {
+        use_direct_mmap = std::atoi(hm) != 0;
+    } else {
+        const size_t avail = linux_mem_avail_bytes();
+        // Auto-engage zero-copy direct-mmap GGUF when anonymous host experts would leave < 8 GiB RAM headroom
+        // (e.g., 24 GB VRAM + 64 GB RAM where 40-41 host layers = 50-52 GiB).
+        if (avail > 0 && host + (8ull << 30) > avail) {
+            use_direct_mmap = true;
+            std::fprintf(stderr,
+                         "strata-q36: auto-enabling direct-mmap host experts (need %.2f GiB, MemAvailable %.2f GiB)\n",
+                         (double) host / (1 << 30), (double) avail / (1 << 30));
+        }
     }
-    uint8_t* arena = E.host_blobs_buf.data();
+    uint8_t* arena = nullptr;
+    if (!use_direct_mmap) {
+        if (!E.host_blobs_buf.allocate(host)) {
+            std::fprintf(stderr,
+                         "strata-q36: anonymous host arena (%zu MiB) failed; falling back to direct-mmap GGUF\n",
+                         host >> 20);
+            use_direct_mmap = true;
+        } else {
+            arena = E.host_blobs_buf.data();
+        }
+    }
     E.host_blobs_pinned = false;
     const size_t pkt_ids_off_est = ((N * sizeof(float) + 15) & ~(size_t) 15);
     const size_t pkt_ewts_off_est = pkt_ids_off_est + ((Kp * sizeof(int32_t) + 15) & ~(size_t) 15);
@@ -4878,19 +4941,23 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
     for (size_t li = 0; li < all.size(); ++li) {
         if (where[li] >= 0) continue;
         Layer& L = *all[li];
-        L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kMmqTail;
-        for (int64_t e0 = 0; e0 < ne; e0 += kChunkExp) {
-            const int64_t cnt = std::min<int64_t>(kChunkExp, ne - e0);
-            pack_range(L, e0, cnt, L.hblobs + (size_t) e0 * L.stride);
-            release_mmap(L.src_g + (size_t) e0 * L.src_gsz, (size_t) cnt * L.src_gsz);
-            release_mmap(L.src_u + (size_t) e0 * L.src_gsz, (size_t) cnt * L.src_gsz);
-            release_mmap(L.src_d + (size_t) e0 * L.src_dsz, (size_t) cnt * L.src_dsz);
+        if (!use_direct_mmap) {
+            L.hblobs = arena + off;
+            off += L.stride * (size_t) ne + kMmqTail;
+            for (int64_t e0 = 0; e0 < ne; e0 += kChunkExp) {
+                const int64_t cnt = std::min<int64_t>(kChunkExp, ne - e0);
+                pack_range(L, e0, cnt, L.hblobs + (size_t) e0 * L.stride);
+                release_mmap(L.src_g + (size_t) e0 * L.src_gsz, (size_t) cnt * L.src_gsz);
+                release_mmap(L.src_u + (size_t) e0 * L.src_gsz, (size_t) cnt * L.src_gsz);
+                release_mmap(L.src_d + (size_t) e0 * L.src_dsz, (size_t) cnt * L.src_dsz);
+            }
+            std::memset(L.hblobs + (size_t) ne * L.stride, 0, kMmqTail);
+            release_mmap(L.src_g, (size_t) ne * L.src_gsz);
+            release_mmap(L.src_u, (size_t) ne * L.src_gsz);
+            release_mmap(L.src_d, (size_t) ne * L.src_dsz);
+        } else {
+            L.hblobs = nullptr;
         }
-        std::memset(L.hblobs + (size_t) ne * L.stride, 0, kMmqTail);
-        release_mmap(L.src_g, (size_t) ne * L.src_gsz);
-        release_mmap(L.src_u, (size_t) ne * L.src_gsz);
-        release_mmap(L.src_d, (size_t) ne * L.src_dsz);
         L.n_slots = 0;
         L.blobs = nullptr;
         L.dev = -1;
@@ -4917,10 +4984,18 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
                 } else {
                     for (int s = 0; s < want_slots; ++s) init_exp[(size_t) s] = s;
                 }
+                std::vector<uint8_t> tmp_blob;
+                if (!L.hblobs) tmp_blob.assign(L.stride, 0);
                 for (int s = 0; s < want_slots; ++s) {
                     const int e = init_exp[(size_t) s];
-                    CK(cudaMemcpy(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) e * L.stride, L.stride,
-                                  cudaMemcpyHostToDevice));
+                    if (L.hblobs) {
+                        CK(cudaMemcpy(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) e * L.stride, L.stride,
+                                      cudaMemcpyHostToDevice));
+                    } else {
+                        expert_blob(L, e, tmp_blob.data());
+                        CK(cudaMemcpy(L.blobs + (size_t) s * L.stride, tmp_blob.data(), L.stride,
+                                      cudaMemcpyHostToDevice));
+                    }
                     H.slot_of[(size_t) e] = s;
                     H.exp_in_slot.push_back(e);
                 }
@@ -4942,6 +5017,26 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
             H.fmt.tail_off != L.L.tail_off) {
             err = "the CPU and GPU expert layouts differ";
             return false;
+        }
+        if (use_direct_mmap) {
+            H.direct_fmts.resize((size_t) ne, H.fmt);
+            for (int64_t e = 0; e < ne; ++e) {
+                auto& df = H.direct_fmts[(size_t) e];
+                const uintptr_t g_addr = reinterpret_cast<uintptr_t>(L.src_g + (size_t) e * L.src_gsz);
+                const uintptr_t u_addr = reinterpret_cast<uintptr_t>(L.src_u + (size_t) e * L.src_gsz);
+                const uintptr_t d_addr = reinterpret_cast<uintptr_t>(L.src_d + (size_t) e * L.src_dsz);
+                df.up_off = static_cast<size_t>(u_addr - g_addr);
+                df.down_off = static_cast<size_t>(d_addr - g_addr);
+                df.tail_off = 0;
+                if (L.L.tail_off != 0) {
+                    df.has_direct_scales = true;
+                    df.direct_scales[0] = L.s_g ? L.s_g[e] : 1.0f;
+                    df.direct_scales[1] = L.s_u ? L.s_u[e] : 1.0f;
+                    df.direct_scales[2] = L.s_d ? L.s_d[e] : 1.0f;
+                }
+            }
+        } else {
+            H.direct_fmts.clear();
         }
     }
     CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
@@ -4987,14 +5082,14 @@ bool place_experts_split(Model& m, Engine& E, int threads, int dev, int peer, si
                           : std::make_unique<C::ExpertPool>(threads > 1 ? threads - 1 : 0);
     if (!E.pool->host_works()) E.host_target_core = -1;
     CK(cudaDeviceSynchronize());
-    E.host_blobs_buf.advise_willneed();
+    if (!use_direct_mmap) E.host_blobs_buf.advise_willneed();
     if (E.host_target_core >= 0) {
         std::fprintf(stderr, "strata-q36: host MoE scope-pinned target CPU %d\n", E.host_target_core);
     }
     std::fprintf(stderr, "strata-q36: layer-split experts: %d layers on device %d (%.2f GiB), %d on device %d (%.2f GiB, "
                  "its expert kernels run there), %d in %s host memory (%.2f GiB) on %d CPU threads", n_main, dev,
                  (double) used_main / (1 << 30), n_peer, peer, (double) used_peer / (1 << 30), n_host,
-                 E.host_blobs_buf.kind_str(), (double) host / (1 << 30),
+                 use_direct_mmap ? "direct-mmap" : E.host_blobs_buf.kind_str(), (double) host / (1 << 30),
                  E.pool->workers() + (E.pool->host_works() ? 1 : 0));
     if (hot_slots_alloc > 0) {
         std::fprintf(stderr, ", +%d hot slots across %d host layers (%.2f GiB)", hot_slots_alloc, hot_layers_alloc,
@@ -6260,7 +6355,15 @@ HaruBridgeSession* haru_session_open(const char* gguf_path, int threads, int con
     };
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
-    const size_t main_budget = budget(fr, res_gib);
+    size_t main_budget = budget(fr, res_gib);
+    const double max_vram_gib = env_gib("STRATA_HARU_MAX_VRAM_GIB", 0.0);
+    if (max_vram_gib > 0.0) {
+        const size_t used_now = tot > fr ? (tot - fr) : (size_t) 0;
+        const size_t cap_bytes = (size_t) (max_vram_gib * (double) (1ull << 30));
+        const size_t keep_bytes = (size_t) (std::max(0.0, res_gib) * (double) (1ull << 30));
+        const size_t cap_budget = cap_bytes > used_now + keep_bytes ? (cap_bytes - used_now - keep_bytes) : (size_t) 0;
+        if (cap_budget < main_budget) main_budget = cap_budget;
+    }
     size_t peer_budget = 0;
     if (peer >= 0) {
         size_t pfr = 0, ptot = 0;

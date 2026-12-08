@@ -58,6 +58,9 @@ struct NativeFmt {
     bool nvfp4_ktile = false;
     bool q5k_ktile = false;
     bool q8_0_ktile = false;
+    /// Direct-mmap GGUF mode (zero anonymous host copy): explicit per-expert NVFP4 {s_gate, s_up, s_down} scales.
+    bool has_direct_scales = false;
+    float direct_scales[3] = {1.f, 1.f, 1.f};
 };
 constexpr int kBf16Type = 30;
 constexpr int kNvfp4Type = 40;

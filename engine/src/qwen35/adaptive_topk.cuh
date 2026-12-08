@@ -192,14 +192,22 @@ inline bool try_route_host_t1(const float* logits, const float* bias, int32_t* i
 template <typename JobT, typename PoolPtrT, typename FmtT, typename ActPtrT>
 inline int run_host_experts_t1(PoolPtrT& pool, const FmtT& fmt, const uint8_t* hblobs, size_t stride,
                                ActPtrT acts, const int32_t* ids_src, const float* ewts_src,
-                               int Kp, int N, float* cpu_out, float* h_moe_out) {
+                               int Kp, int N, float* cpu_out, float* h_moe_out,
+                               const uint8_t* direct_src_g = nullptr, size_t direct_src_gsz = 0,
+                               const FmtT* direct_fmts = nullptr) {
     JobT jbuf[kMaxTopK];
     float active_w[kMaxTopK];
     int n_active = 0;
     for (int k = 0; k < Kp; ++k) {
         const int32_t id = ids_src[k];
         if (id < 0) continue;
-        jbuf[n_active].blob = hblobs + static_cast<size_t>(id) * stride;
+        if (hblobs) {
+            jbuf[n_active].blob = hblobs + static_cast<size_t>(id) * stride;
+            jbuf[n_active].fmt = nullptr;
+        } else {
+            jbuf[n_active].blob = direct_src_g + static_cast<size_t>(id) * direct_src_gsz;
+            jbuf[n_active].fmt = &direct_fmts[id];
+        }
         jbuf[n_active].nact[0] = acts;
         jbuf[n_active].out[0] = cpu_out + static_cast<size_t>(n_active) * N;
         jbuf[n_active].nt = 1;
