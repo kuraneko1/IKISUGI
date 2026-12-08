@@ -89,9 +89,9 @@ struct SampleConfig {
 inline int sample_text_token(float* logits, int vocab_size, const SampleConfig& cfg, std::mt19937_64& rng) {
     if (cfg.temperature <= 0.0f) {
         int best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_v) {
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < vocab_size; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] > best_v) {
                 best_v = logits[i];
                 best = i;
             }

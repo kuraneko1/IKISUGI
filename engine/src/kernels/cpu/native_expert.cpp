@@ -832,7 +832,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // (x512_bench), the same output.  Where the multi-token rule (#152) already sends one token to the multi-token kernel
     // (STRATA_IQ_MT_MIN=1) that stays; STRATA_NO_IQ512X1=1 turns this off; the first use checks the bits against this ggml.
     static const bool x512_one = avx512 && iq512_gather_on() && std::getenv("STRATA_NO_IQ512X1") == nullptr;
-    if (x512_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && f.tail_off == 0 && (f.gu_type == 18 || f.gu_type == 21) &&
+    const bool no_scale = (f.tail_off == 0 && !f.has_direct_scales);
+    if (x512_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && no_scale && (f.gu_type == 18 || f.gu_type == 21) &&
         x512_one_ok(f.gu_type)) {
         const int n1 = (int) f.n_embd;
         float g[64], u[64];
@@ -851,7 +852,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // at any number of tokens, checked once against this ggml.  STRATA_NO_IQ4XS512=1 keeps ggml's dot; STRATA_IQ4XS512_MIN=N: from N tokens on.
     static const bool iq4xs512 = avx512 && std::getenv("STRATA_NO_IQ4XS512") == nullptr;
     static const int iq4xs512_min = [] { const char* e = std::getenv("STRATA_IQ4XS512_MIN"); return e ? std::atoi(e) : 1; }();
-    if (iq4xs512 && f.gu_type == 23 && nt >= iq4xs512_min && f.tail_off == 0 && iq512_reference_ok(23)) {
+    if (iq4xs512 && f.gu_type == 23 && nt >= iq4xs512_min && no_scale && iq512_reference_ok(23)) {
         iq512_reference_gu_rows(23, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -860,7 +861,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // once against this ggml).  Each token's rows are then what ggml's one-token dot gives it, whatever the group, instead of the 16-lane sums of the
     // default rows: different rounding (N), measured 1.27-1.34x the default rows at 2-3 tokens on Zen 4 and a loss at one token (so one token keeps ggml's dot).
     static const int fused_max = [] { const char* e = std::getenv("STRATA_IQ512_FUSED_MAX"); return e ? std::atoi(e) : 0; }();
-    if (fused_max >= 2 && avx512 && nt >= 2 && nt <= fused_max && f.tail_off == 0 && f.gu_type > 0 && f.gu_type < 32) {
+    if (fused_max >= 2 && avx512 && nt >= 2 && nt <= fused_max && no_scale && f.gu_type > 0 && f.gu_type < 32) {
         static const unsigned fused_types = [] {
             unsigned m = 0;
             const char* e = std::getenv("STRATA_IQ512_FUSED_TYPES");
@@ -937,6 +938,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     }  // if (!f.situ)
+    const bool no_scale = (f.tail_off == 0 && !f.has_direct_scales);
     const int n = (int) f.n_embd;
     // Bit-exact AVX2 multi-token Q5_K gate+up+SiTU (default ON for nt >= 2 unless STRATA_KQ256=0).
     static const bool kq_q5k = [] {
@@ -944,7 +946,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return cpu_avx2_ok() && (v == nullptr || std::atoi(v) != 0);
     }();
     if (f.gu_type == 13 && f.q5k_ktile) {
-        const bool use_kq_situ = kq_q5k && f.situ && f.tail_off == 0 && nt >= 1 &&
+        const bool use_kq_situ = kq_q5k && f.situ && no_scale && nt >= 1 &&
                                  n / 256 <= 64 && (n % 256) == 0 &&
                                  (Arithmetic == NativeArithmetic::Default || flavour_avx2());
         if (use_kq_situ) {
@@ -961,7 +963,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             ff_off = ff_vec.data();
         }
         float sg = 1.f, su = 1.f;
-        if (f.tail_off) {
+        if (f.has_direct_scales) {
+            sg = f.direct_scales[0];
+            su = f.direct_scales[1];
+        } else if (f.tail_off) {
             float tail[4];
             std::memcpy(tail, blob + f.tail_off, sizeof tail);
             sg = tail[0];
@@ -997,7 +1002,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         }
         return;
     }
-    if (kq_q5k && f.situ && f.gu_type == 13 && f.tail_off == 0 && nt >= 1 &&
+    if (kq_q5k && f.situ && f.gu_type == 13 && no_scale && nt >= 1 &&
         (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
         kq256_gu_rows_situ(f.gu_type, blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, f.situ_beta, f.situ_linear_beta);
         return;
@@ -1177,8 +1182,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         const int k_64 = n / 64;
         const bool use_kq512 = kq512_q80_ok && nt >= kq512_min &&
                                (Arithmetic == NativeArithmetic::Default || flavour_avx2());
+        const bool no_scale_d = (f.tail_off == 0 && !f.has_direct_scales);
         const bool use_kq256 = !use_kq512 && cpu_avx2_ok() && nt >= 1 && kq_q80_def &&
-                               f.tail_off == 0 && (n % 64) == 0 && k_64 <= 256 &&
+                               no_scale_d && (n % 64) == 0 && k_64 <= 256 &&
                                (Arithmetic == NativeArithmetic::Default || flavour_avx2());
         if (use_kq256) {
             kq256_ktile_rows(blob + f.down_off, n, hq, nt, out, r0, r1);
@@ -1193,8 +1199,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             out_off = out_vec.data();
         }
         float sd = 1.f;
-        if (!use_kq512 && f.tail_off)
-            std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);
+        if (!use_kq512) {
+            if (f.has_direct_scales) sd = f.direct_scales[2];
+            else if (f.tail_off) std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);
+        }
         const Tr dot = !use_kq512 ? traits(8) : Tr{};
         for (int c0 = r0; c0 < r1;) {
             const int c1 = std::min(r1, (c0 & ~127) + 128);
@@ -1232,7 +1240,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // of a block pair are decoded once for all the tokens.  STRATA_NO_Q50_512=1 keeps ggml's dot; STRATA_Q50_512_MIN=N: from N tokens on (default 2).
     static const bool q50_512 = cpu_vnni_ok() && std::getenv("STRATA_NO_Q50_512") == nullptr;
     static const int q50_min = [] { const char* e = std::getenv("STRATA_Q50_512_MIN"); return e ? std::atoi(e) : 2; }();
-    if (q50_512 && f.d_type == 6 && nt >= q50_min && f.tail_off == 0 && q50_512_ok()) {
+    if (q50_512 && f.d_type == 6 && nt >= q50_min && f.tail_off == 0 && !f.has_direct_scales && q50_512_ok()) {
         q50_512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

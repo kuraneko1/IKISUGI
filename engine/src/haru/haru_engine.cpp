@@ -98,6 +98,9 @@ HaruEngine::~HaruEngine() { close(); }
 void HaruEngine::close() {
     session_active_ = false;
     prompt_hidden_cache_.clear();
+    if (lm_ || stream_ || aux_stream_ || cublas_) {
+        cudaSetDevice(topo_.main_device);
+    }
     if (aux_stream_) cudaStreamSynchronize(aux_stream_);
     if (stream_) cudaStreamSynchronize(stream_);
 
@@ -309,6 +312,8 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
         return false;
     }
     session_active_ = false;
+    pos_ = 0;
+    frame_index_ = 0;
     const auto t_start = std::chrono::steady_clock::now();
     HARU_ENGINE_CK(cudaSetDevice(topo_.main_device), err);
 
@@ -373,6 +378,7 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
             if (rc < 0 && !snap_err.empty()) {
                 std::fprintf(stderr, "[strata-haru] prompt snapshot restore warning: %s\n", snap_err.c_str());
             }
+            prompt_hidden_cache_.erase(it);
             break;
         }
     }

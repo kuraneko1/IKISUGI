@@ -212,13 +212,32 @@ bool SafeTensorsFile::open(const std::string& path, std::string& err) {
             for (const auto& d : sh->arr) info.shape.push_back(d.as_i64());
         }
         if (auto* off = val.get("data_offsets"); off && off->type == detail::JsonVal::Array && off->arr.size() == 2) {
-            info.data_begin = static_cast<size_t>(off->arr[0].as_i64());
-            info.data_end = static_cast<size_t>(off->arr[1].as_i64());
+            const int64_t b_i64 = off->arr[0].as_i64();
+            const int64_t e_i64 = off->arr[1].as_i64();
+            if (b_i64 < 0 || e_i64 < b_i64) {
+                close();
+                err = "negative or inverted tensor offset for " + name;
+                return false;
+            }
+            info.data_begin = static_cast<size_t>(b_i64);
+            info.data_end = static_cast<size_t>(e_i64);
         }
-        if (data_offset_ + info.data_end > file_size_ || info.data_end < info.data_begin) {
+        if (info.data_end > file_size_ - data_offset_ || info.data_end < info.data_begin) {
             close();
             err = "out-of-range tensor offset for " + name;
             return false;
+        }
+        const size_t elem_sz = (info.dtype == StDtype::F32 || info.dtype == StDtype::I32) ? 4u :
+                               (info.dtype == StDtype::F16 || info.dtype == StDtype::BF16) ? 2u :
+                               (info.dtype == StDtype::I64) ? 8u :
+                               (info.dtype == StDtype::I8) ? 1u : 0u;
+        if (elem_sz > 0) {
+            const size_t n_el = info.numel();
+            if (n_el > (info.data_end - info.data_begin) / elem_sz) {
+                close();
+                err = "truncated tensor data for " + name;
+                return false;
+            }
         }
         tensors_.emplace(name, std::move(info));
     }

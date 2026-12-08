@@ -318,7 +318,12 @@ bool run_ws_server(HaruEngine& engine, const BpeTokenizer& tokenizer, const Serv
                 if (r <= 0) break;
                 body_part.append(chunk, static_cast<size_t>(r));
             }
-            const size_t n_floats = body_part.size() / sizeof(float);
+            if (body_part.size() < content_len) {
+                send_http(cfd, 400, "Bad Request", "text/plain", "incomplete reference body");
+                ::close(cfd);
+                continue;
+            }
+            const size_t n_floats = std::min(body_part.size(), content_len) / sizeof(float);
             uploaded_ref.resize(n_floats);
             if (n_floats > 0) std::memcpy(uploaded_ref.data(), body_part.data(), n_floats * sizeof(float));
             std::fprintf(stderr, "[strata-haru] Uploaded reference audio: %.2f s (%zu samples)\n",

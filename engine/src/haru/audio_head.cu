@@ -677,6 +677,10 @@ bool MeanFlowHead::ensure_scalar_cache(float t, float h, float guidance_scale, c
 
 bool MeanFlowHead::ensure_workspace(int B, std::string& err) {
     if (B <= ws_cap_) return true;
+    if (graph_exec_) {
+        cudaGraphExecDestroy(graph_exec_);
+        graph_exec_ = nullptr;
+    }
     auto realloc_h = [&](__half*& p, size_t elems) -> bool {
         if (p) cudaFree(p);
         HARU_CK_CUDA(cudaMalloc(&p, elems * sizeof(__half)), err);
@@ -934,13 +938,27 @@ bool TextIOHead::load_from_gguf(const std::string& gguf_path, int vocab_size, in
         err = "token_embd.weight not found in GGUF";
         return false;
     }
+    const size_t expected_elems = static_cast<size_t>(V_) * static_cast<size_t>(H_);
+    if (embed_f16_.size() < expected_elems) {
+        err = "token_embd.weight size mismatch: got " + std::to_string(embed_f16_.size()) +
+              " elems, expected at least " + std::to_string(expected_elems);
+        return false;
+    }
     if (!got_out) {
         // Fallback to tied embeddings
         out_f16 = embed_f16_;
         for (size_t k = 0; k < fp32_ids_.size(); ++k) {
+            if (fp32_ids_[k] < 0 || fp32_ids_[k] >= V_) {
+                err = "fp32 stream token id out of range: " + std::to_string(fp32_ids_[k]);
+                return false;
+            }
             const size_t off = static_cast<size_t>(fp32_ids_[k]) * H_;
             for (int i = 0; i < H_; ++i) fp32_rows[k * H_ + i] = f16_to_f32(embed_f16_[off + i]);
         }
+    } else if (out_f16.size() < expected_elems) {
+        err = "output.weight size mismatch: got " + std::to_string(out_f16.size()) +
+              " elems, expected at least " + std::to_string(expected_elems);
+        return false;
     }
 
     // Slot 0 reserved for async T=1 embed_token; slots [1..1+kPrefillPinBatch) used for pinned race-free embed_tokens.
