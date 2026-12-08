@@ -55,6 +55,41 @@ bool find_single_file(const fs::path& dir, const std::string& suffix, std::strin
 }
 
 constexpr double kMaxReferenceSeconds = 180.0;
+constexpr size_t kMaxPromptSnapshots = 4;
+
+std::string make_prompt_cache_key(const std::vector<int>& prompt_token_ids, const float* ref_audio, int ref_samples,
+                                  bool speak_first) {
+    auto mix64 = [](uint64_t x) {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x243f6a8885a308d3ULL;
+    auto feed_bytes = [&](const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h1 ^= p[i];
+            h1 *= 1099511628211ULL;
+            h2 = mix64(h2 ^ (static_cast<uint64_t>(p[i]) + (i * 0x9e3779b97f4a7c15ULL)));
+        }
+    };
+    const uint64_t n_tok = static_cast<uint64_t>(prompt_token_ids.size());
+    const uint64_t n_ref = static_cast<uint64_t>(std::max(0, ref_samples));
+    const uint8_t sf = speak_first ? 1 : 0;
+    feed_bytes(&n_tok, sizeof(n_tok));
+    if (!prompt_token_ids.empty()) feed_bytes(prompt_token_ids.data(), prompt_token_ids.size() * sizeof(int));
+    feed_bytes(&n_ref, sizeof(n_ref));
+    if (ref_audio && ref_samples > 0) feed_bytes(ref_audio, static_cast<size_t>(ref_samples) * sizeof(float));
+    feed_bytes(&sf, sizeof(sf));
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "p%llu_r%llu_s%u_%016llx%016llx",
+                  static_cast<unsigned long long>(n_tok), static_cast<unsigned long long>(n_ref),
+                  static_cast<unsigned int>(sf), static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(buf);
+}
 
 }  // namespace
 
@@ -62,6 +97,7 @@ HaruEngine::~HaruEngine() { close(); }
 
 void HaruEngine::close() {
     session_active_ = false;
+    prompt_hidden_cache_.clear();
     if (aux_stream_) cudaStreamSynchronize(aux_stream_);
     if (stream_) cudaStreamSynchronize(stream_);
 
@@ -305,15 +341,48 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
         }
     }
 
+    const int D = cfg_.latent_dim;
+    const int H = cfg_.hidden_size();
+    const int F = cfg_.frame_samples;
+    const std::string cache_key = make_prompt_cache_key(prompt_token_ids, ref_audio, ref_samples, speak_first);
+
+    for (auto it = prompt_hidden_cache_.begin(); it != prompt_hidden_cache_.end(); ++it) {
+        if (it->key == cache_key && it->hidden_f16.size() == static_cast<size_t>(H)) {
+            std::string snap_err;
+            const int rc = strata::qwen35::haru_session_snapshot_restore(lm_, cache_key.c_str(), snap_err);
+            if (rc == 0) {
+                if (it != prompt_hidden_cache_.begin()) {
+                    PromptHiddenCacheEntry tmp = std::move(*it);
+                    prompt_hidden_cache_.erase(it);
+                    prompt_hidden_cache_.push_front(std::move(tmp));
+                }
+                const PromptHiddenCacheEntry& hit = prompt_hidden_cache_.front();
+                HARU_ENGINE_CK(cudaMemcpyAsync(d_hidden_f16_, hit.hidden_f16.data(), (size_t)H * sizeof(__half),
+                                               cudaMemcpyHostToDevice, stream_),
+                               err);
+                HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
+                pos_ = hit.pos;
+                frame_index_ = 0;
+                const double restore_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+                std::fprintf(stderr, "[strata-haru] prompt snapshot HIT (pos=%d, %.1f ms)\n", pos_, restore_ms);
+                if (!emit_from_hidden(d_hidden_f16_, out_frame0, 0.0, restore_ms, err)) return false;
+                session_active_ = true;
+                return true;
+            }
+            if (rc < 0 && !snap_err.empty()) {
+                std::fprintf(stderr, "[strata-haru] prompt snapshot restore warning: %s\n", snap_err.c_str());
+            }
+            break;
+        }
+    }
+
     // Encode voice reference (if provided) in 8s chunks
     std::vector<float> ref_means;
     if (ref_audio && ref_samples > 0) {
         if (!codec_.encode_clip_host(cublas_, stream_, ref_audio, ref_samples, ref_means, 60, err)) return false;
         if (!codec_.reset_encoder_state(stream_, err)) return false;
     }
-    const int D = cfg_.latent_dim;
-    const int H = cfg_.hidden_size();
-    const int F = cfg_.frame_samples;
     const int n_ref = static_cast<int>(ref_means.size()) / D;
 
     // Official VibeVoiceCodec.sample(): one clip-level scale * (latent_std / 0.8) * noise
@@ -493,6 +562,32 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
 
     pos_ = n_total;
     frame_index_ = 0;
+
+    // Cache prompt KV/GDN snapshot + final hidden state so guidance_scale/sampling tweaks skip re-prefill.
+    {
+        PromptHiddenCacheEntry entry;
+        entry.key = cache_key;
+        entry.pos = n_total;
+        entry.hidden_f16.resize(static_cast<size_t>(H));
+        if (cudaMemcpyAsync(entry.hidden_f16.data(), d_hidden_f16_, (size_t)H * sizeof(__half),
+                            cudaMemcpyDeviceToHost, stream_) == cudaSuccess &&
+            cudaStreamSynchronize(stream_) == cudaSuccess) {
+            std::string snap_err;
+            if (strata::qwen35::haru_session_snapshot_save(lm_, cache_key.c_str(), n_total, snap_err)) {
+                for (auto it = prompt_hidden_cache_.begin(); it != prompt_hidden_cache_.end(); ++it) {
+                    if (it->key == cache_key) {
+                        prompt_hidden_cache_.erase(it);
+                        break;
+                    }
+                }
+                while (prompt_hidden_cache_.size() >= kMaxPromptSnapshots) prompt_hidden_cache_.pop_back();
+                prompt_hidden_cache_.push_front(std::move(entry));
+            } else if (!snap_err.empty()) {
+                std::fprintf(stderr, "[strata-haru] prompt snapshot save warning: %s\n", snap_err.c_str());
+            }
+        }
+    }
+
     const double prefill_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     if (!emit_from_hidden(d_hidden_f16_, out_frame0, 0.0, prefill_ms, err)) return false;

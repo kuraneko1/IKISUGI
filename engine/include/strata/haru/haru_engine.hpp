@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <random>
 #include <string>
@@ -131,6 +132,13 @@ private:
     float* h_model_lat_pin_ = nullptr;      // [D]
     float* h_model_aud_pin_ = nullptr;      // [F]
     __half* h_prefill_lat_pin_ = nullptr;   // [opts_.batch * D]
+
+    struct PromptHiddenCacheEntry {
+        std::string key;
+        int pos = 0;
+        std::vector<uint16_t> hidden_f16;
+    };
+    std::deque<PromptHiddenCacheEntry> prompt_hidden_cache_;
 };
 
 }  // namespace strata::haru
