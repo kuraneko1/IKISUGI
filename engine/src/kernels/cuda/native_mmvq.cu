@@ -2953,6 +2953,7 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 }
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+bool native_q8_0_packed_has(const void* gguf_weights) { return gguf_weights && q8_packed_registry().count(gguf_weights) != 0; }
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)

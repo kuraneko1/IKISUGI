@@ -433,8 +433,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     f.act_bytes = row_size_of(vdt_g, n_embd);
     f.h_bytes = row_size_of(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
-        err = "native experts: activation larger than the pool's buffers";
+    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes || n_ff > 4096) {
+        err = "native experts: activation or n_ff larger than the pool's buffers";
         return false;
     }
     return true;
@@ -488,9 +488,10 @@ void q80_quant_avx2_impl(const float* __restrict x, void* __restrict vy, int64_t
         max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
         const float max_s = _mm_cvtss_f32(max4);
 
-        const float d = max_s / 127.0f;
+        const bool valid = std::isfinite(max_s) && (max_s > (127.0f / 3.402823466e+38f));
+        const float d = valid ? (max_s / 127.0f) : 0.0f;
         y[i].d = (uint16_t) _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT));
-        const float id = (max_s != 0.0f) ? (127.0f / max_s) : 0.0f;
+        const float id = valid ? (127.0f / max_s) : 0.0f;
         const __m256 mul = _mm256_set1_ps(id);
 
         __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
@@ -501,6 +502,7 @@ void q80_quant_avx2_impl(const float* __restrict x, void* __restrict vy, int64_t
         i0 = _mm256_packs_epi32(i0, i1);
         i2 = _mm256_packs_epi32(i2, i3);
         i0 = _mm256_packs_epi16(i0, i2);
+        i0 = _mm256_max_epi8(i0, _mm256_set1_epi8(-127));
         i0 = _mm256_permutevar8x32_epi32(i0, perm);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(y[i].qs), i0);
     }

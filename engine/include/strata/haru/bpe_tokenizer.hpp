@@ -57,7 +57,7 @@ public:
         if (token == pad_id_ || token == eop_id_ || token == eos_id_) {
             if (in_gap_) return {};
             in_gap_ = true;
-            return flush_valid_utf8();
+            return flush_valid_utf8() + " ";
         }
         in_gap_ = false;
         pending_bytes_ += tok_.decode_token_bytes(token);
@@ -66,26 +66,53 @@ public:
 
 private:
     std::string flush_valid_utf8() {
+        std::string out;
         size_t i = 0;
         const size_t n = pending_bytes_.size();
         while (i < n) {
             const uint8_t c = static_cast<uint8_t>(pending_bytes_[i]);
-            size_t need = 1;
+            size_t need = 0;
             if ((c & 0x80u) == 0) need = 1;
-            else if ((c & 0xE0u) == 0xC0u) need = 2;
-            else if ((c & 0xF0u) == 0xE0u) need = 3;
-            else if ((c & 0xF8u) == 0xF0u) need = 4;
+            else if (c >= 0xC2u && c <= 0xDFu) need = 2;
+            else if (c >= 0xE0u && c <= 0xEFu) need = 3;
+            else if (c >= 0xF0u && c <= 0xF4u) need = 4;
             else {
-                // Invalid lead byte: skip
+                // Invalid UTF-8 lead or stray continuation byte: drop cleanly without poisoning output
                 ++i;
                 continue;
             }
-            if (i + need > n) break;  // incomplete multi-byte char: hold for next frame
+            if (i + need > n) {
+                // Verify available continuation bytes before holding back; drop malformed prefix immediately
+                bool prefix_ok = true;
+                for (size_t k = 1; i + k < n; ++k) {
+                    const uint8_t cb = static_cast<uint8_t>(pending_bytes_[i + k]);
+                    if ((cb & 0xC0u) != 0x80u) {
+                        prefix_ok = false;
+                        break;
+                    }
+                }
+                if (!prefix_ok) {
+                    ++i;
+                    continue;
+                }
+                break;  // valid incomplete multi-byte char: hold for next frame
+            }
+            bool valid_seq = true;
+            for (size_t k = 1; k < need; ++k) {
+                const uint8_t cb = static_cast<uint8_t>(pending_bytes_[i + k]);
+                if ((cb & 0xC0u) != 0x80u) {
+                    valid_seq = false;
+                    break;
+                }
+            }
+            if (!valid_seq) {
+                ++i;
+                continue;
+            }
+            out.append(pending_bytes_, i, need);
             i += need;
         }
-        if (i == 0) return {};
-        std::string out = pending_bytes_.substr(0, i);
-        pending_bytes_.erase(0, i);
+        if (i > 0) pending_bytes_.erase(0, i);
         return out;
     }
 

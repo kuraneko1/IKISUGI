@@ -45,15 +45,17 @@ __global__ void k_quantize_16_to_q8_0(const uint16_t* __restrict__ src,
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
         }
 
-        const float d = amax / 127.0f;
-        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const float d_raw = fminf(amax / 127.0f, 65504.0f);
+        const __half d_h = __float2half_rn(d_raw);
+        const float d_q = __half2float(d_h);
+        const float inv_d = (d_q > 0.0f) ? (1.0f / d_q) : 0.0f;
         int q = __float2int_rn(v * inv_d);
         if (q > 127) q = 127;
-        if (q < -128) q = -128;
+        if (q < -127) q = -127;
 
         uint8_t* out = dst + blk * kBlockBytes;
         if (lane == 0) {
-            const uint16_t d_bits = __half_as_ushort(__float2half_rn(d));
+            const uint16_t d_bits = __half_as_ushort(d_h);
             out[0] = (uint8_t) (d_bits & 0xFFu);
             out[1] = (uint8_t) (d_bits >> 8);
         }

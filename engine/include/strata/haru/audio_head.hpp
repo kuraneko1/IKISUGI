@@ -120,6 +120,7 @@ private:
     __half* d_up_ = nullptr;        // [B, FFN]
     __half* d_ffn_out_ = nullptr;   // [B, H]
     __half* d_vel_ = nullptr;       // [B, D]
+    __half* d_z_cur_ = nullptr;     // [B, D] multi-step Euler state
 
     // B=1 CUDA Graph state
     __half* d_g_hidden_ = nullptr;  // [H]
@@ -170,7 +171,8 @@ private:
     int H_ = 0;
     bool int8_mode_ = false;
     std::vector<uint16_t> embed_f16_;  // [V, H] on host RAM
-    __half* h_embed_pin_ = nullptr;    // [H] pinned host staging
+    __half* h_embed_pin_ = nullptr;    // [embed_pin_cap_ * H] pinned host staging
+    int embed_pin_cap_ = 0;            // capacity in tokens (slot 0 reserved for async T=1 embed_token)
 
     // GPU lm_head (FP16 mode)
     __half* d_lm_head_f16_ = nullptr;  // [V, H]

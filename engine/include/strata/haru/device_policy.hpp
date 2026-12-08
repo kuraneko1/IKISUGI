@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -13,6 +15,28 @@ constexpr size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
 constexpr size_t kUmaZeroCopyMinBytes = 96ULL * kGiB;       // e.g. DGX Spark GB10 128 GiB UMA
 constexpr size_t kSingleGraphHighVramBytes = 80ULL * kGiB;  // e.g. RTX PRO 6000 96 GiB / H100 80 GiB
 constexpr int kHaruTotalLmLayers = 48;
+
+/// Query Linux `/proc/meminfo` `MemAvailable` in bytes (returns 0 on non-Linux or parse failure).
+/// On UMA systems (e.g. DGX Spark GB10), `cudaMemGetInfo` under-reports free memory by subtracting reclaimable OS page cache.
+inline size_t query_linux_mem_available_bytes() {
+#if defined(__linux__)
+    FILE* fp = std::fopen("/proc/meminfo", "r");
+    if (!fp) return 0;
+    char line[256];
+    size_t avail_kib = 0;
+    while (std::fgets(line, sizeof(line), fp)) {
+        unsigned long long v = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) {
+            avail_kib = static_cast<size_t>(v);
+            break;
+        }
+    }
+    std::fclose(fp);
+    return avail_kib * 1024ULL;
+#else
+    return 0;
+#endif
+}
 
 enum class DenseQuantPolicy {
     Q8_0,       // sm_70 (Volta), sm_80/sm_86 (Ampere)
@@ -157,6 +181,10 @@ inline bool probe_topology(int preferred_main, int preferred_peer, TopologyPlan&
         info.integrated = (prop.integrated != 0);
         info.unified_addressing = (prop.unifiedAddressing != 0);
         info.managed_memory = (prop.managedMemory != 0);
+        if (info.integrated) {
+            const size_t host_avail = query_linux_mem_available_bytes();
+            if (host_avail > info.free_vram) info.free_vram = host_avail;
+        }
         out.gpus.push_back(std::move(info));
     }
     if (out.gpus.empty()) {

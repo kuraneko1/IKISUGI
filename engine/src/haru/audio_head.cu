@@ -282,6 +282,11 @@ __global__ void k_flow_step_f32(const __half* noise, const __half* vel, float* o
     out[idx] = __half2float(noise[idx]) + h_step * __half2float(vel[idx]);
 }
 
+__global__ void k_f32_to_f16_vec(const float* src, __half* dst, int total) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) dst[idx] = __float2half_rn(src[idx]);
+}
+
 __global__ void k_f16_to_f32(const __half* src, float* dst, int total) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -531,10 +536,12 @@ bool AudioProjector::forward(cublasHandle_t cublas, cudaStream_t stream, const _
     }
     if (!gemm_f16_nt(cublas, stream, B, H_, D_, d_in, d_fc1_w_, d_scratch_, 1.0f, 0.0f, err)) return false;
     k_bias_rmsnorm_f16<<<B, 256, 0, stream>>>(d_scratch_, d_fc1_b_, d_norm_w_, B, H_, 1e-6f);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     if (!gemm_f16_nt(cublas, stream, B, H_, H_, d_scratch_, d_fc2_w_, d_out, 1.0f, add_to_out ? 1.0f : 0.0f, err))
         return false;
     const int total = B * H_;
     k_add_bias_f16<<<(total + 255) / 256, 256, 0, stream>>>(d_out, d_fc2_b_, B, H_);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 
@@ -578,6 +585,7 @@ void MeanFlowHead::release() {
     free_h(d_up_);
     free_h(d_ffn_out_);
     free_h(d_vel_);
+    free_h(d_z_cur_);
     free_h(d_g_hidden_);
     free_h(d_g_noise_);
     free_f(d_g_out_);
@@ -683,7 +691,7 @@ bool MeanFlowHead::ensure_workspace(int B, std::string& err) {
         !realloc_f(d_x_, (size_t)B * H_) || !realloc_h(d_ada_, (size_t)B * 3 * H_) ||
         !realloc_h(d_h_, (size_t)B * H_) || !realloc_h(d_gate_, (size_t)B * FFN_) ||
         !realloc_h(d_up_, (size_t)B * FFN_) || !realloc_h(d_ffn_out_, (size_t)B * H_) ||
-        !realloc_h(d_vel_, (size_t)B * D_))
+        !realloc_h(d_vel_, (size_t)B * D_) || !realloc_h(d_z_cur_, (size_t)B * D_))
         return false;
     ws_cap_ = B;
     return true;
@@ -695,13 +703,16 @@ bool MeanFlowHead::run_step_body(cublasHandle_t cublas, cudaStream_t stream, con
     if (!gemm_f16_nt(cublas, stream, B, H_, H_, d_hidden, d_cond_proj_w_, d_cond_, 1.0f, 0.0f, err)) return false;
     // c = silu(cond + scalar_sum)
     k_cond_silu_f16<<<(B * H_ + 255) / 256, 256, 0, stream>>>(d_cond_, d_scalar_sum_, d_c_, B, H_);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     // x_f32 = latent_proj(noise)
     if (!gemm_f16_nt(cublas, stream, B, H_, D_, d_noise, d_latent_proj_w_, d_h_, 1.0f, 0.0f, err)) return false;
     k_f16_to_f32<<<(B * H_ + 255) / 256, 256, 0, stream>>>(d_h_, d_x_, B * H_);
+    HARU_CK_CUDA(cudaGetLastError(), err);
 
     for (const auto& L : layers_) {
         if (!gemm_f16_nt(cublas, stream, B, 3 * H_, H_, d_c_, L.ada_w, d_ada_, 1.0f, 0.0f, err)) return false;
         k_adaln_layer_f16<<<B, 256, 0, stream>>>(d_x_, L.norm_w, d_ada_, d_h_, B, H_, cfg_.norm_eps);
+        HARU_CK_CUDA(cudaGetLastError(), err);
         if (int8_ffn_) {
             if (!gemm_i8_nt(stream, B, FFN_, H_, d_h_, L.gate_i8, L.gate_scale, d_gate_, err)) return false;
             if (!gemm_i8_nt(stream, B, FFN_, H_, d_h_, L.up_i8, L.up_scale, d_up_, err)) return false;
@@ -711,18 +722,22 @@ bool MeanFlowHead::run_step_body(cublasHandle_t cublas, cudaStream_t stream, con
         }
         const int tot_ffn = B * FFN_;
         k_swiglu_inplace_f16<<<(tot_ffn + 255) / 256, 256, 0, stream>>>(d_gate_, d_up_, tot_ffn);
+        HARU_CK_CUDA(cudaGetLastError(), err);
         if (int8_ffn_) {
             if (!gemm_i8_nt(stream, B, H_, FFN_, d_gate_, L.down_i8, L.down_scale, d_ffn_out_, err)) return false;
         } else {
             if (!gemm_f16_nt(cublas, stream, B, H_, FFN_, d_gate_, L.down_w, d_ffn_out_, 1.0f, 0.0f, err)) return false;
         }
         k_gated_residual_f32<<<(B * H_ + 255) / 256, 256, 0, stream>>>(d_x_, d_ada_, d_ffn_out_, B, H_);
+        HARU_CK_CUDA(cudaGetLastError(), err);
     }
 
     if (!gemm_f16_nt(cublas, stream, B, 2 * H_, H_, d_c_, d_final_ada_w_, d_ada_, 1.0f, 0.0f, err)) return false;
     k_adaln_final_f16<<<B, 256, 0, stream>>>(d_x_, d_ada_, d_h_, B, H_, cfg_.norm_eps);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     if (!gemm_f16_nt(cublas, stream, B, D_, H_, d_h_, d_final_proj_w_, d_vel_, 1.0f, 0.0f, err)) return false;
     k_flow_step_f32<<<(B * D_ + 255) / 256, 256, 0, stream>>>(d_noise, d_vel_, d_out, B * D_, h_step);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 
@@ -732,8 +747,23 @@ bool MeanFlowHead::sample(cublasHandle_t cublas, cudaStream_t stream, const __ha
     if (guidance_scale <= 0.0f) guidance_scale = cfg_.guidance_scale;
     if (!ensure_workspace(B, err)) return false;
     const float h_step = 1.0f / static_cast<float>(steps);
-    if (!ensure_scalar_cache(0.0f, h_step, guidance_scale, stream, err)) return false;
-    return run_step_body(cublas, stream, d_hidden, d_noise, d_out, B, h_step, err);
+    if (steps == 1) {
+        if (!ensure_scalar_cache(0.0f, h_step, guidance_scale, stream, err)) return false;
+        return run_step_body(cublas, stream, d_hidden, d_noise, d_out, B, h_step, err);
+    }
+    const int tot = B * D_;
+    HARU_CK_CUDA(cudaMemcpyAsync(d_z_cur_, d_noise, (size_t)tot * sizeof(__half), cudaMemcpyDeviceToDevice, stream),
+                 err);
+    for (int step = 0; step < steps; ++step) {
+        const float t = static_cast<float>(step) * h_step;
+        if (!ensure_scalar_cache(t, h_step, guidance_scale, stream, err)) return false;
+        if (!run_step_body(cublas, stream, d_hidden, d_z_cur_, d_out, B, h_step, err)) return false;
+        if (step + 1 < steps) {
+            k_f32_to_f16_vec<<<(tot + 255) / 256, 256, 0, stream>>>(d_out, d_z_cur_, tot);
+            HARU_CK_CUDA(cudaGetLastError(), err);
+        }
+    }
+    return true;
 }
 
 bool MeanFlowHead::sample_t1(cublasHandle_t cublas, cudaStream_t stream, const __half* d_hidden, const __half* d_noise,
@@ -796,6 +826,7 @@ void TextIOHead::release() {
     if (d_fp32_rows_) cudaFree(d_fp32_rows_);
     if (d_logits_f16_) cudaFree(d_logits_f16_);
     h_embed_pin_ = nullptr;
+    embed_pin_cap_ = 0;
     d_lm_head_f16_ = d_logits_f16_ = nullptr;
     d_lm_head_i8_ = nullptr;
     d_lm_head_scale_ = d_fp32_rows_ = nullptr;
@@ -912,7 +943,11 @@ bool TextIOHead::load_from_gguf(const std::string& gguf_path, int vocab_size, in
         }
     }
 
-    HARU_CK_CUDA(cudaHostAlloc(&h_embed_pin_, (size_t)H_ * sizeof(__half), cudaHostAllocDefault), err);
+    // Slot 0 reserved for async T=1 embed_token; slots [1..1+kPrefillPinBatch) used for pinned race-free embed_tokens.
+    constexpr int kPrefillPinBatch = 512;
+    embed_pin_cap_ = 1 + kPrefillPinBatch;
+    HARU_CK_CUDA(cudaHostAlloc(&h_embed_pin_, (size_t)embed_pin_cap_ * (size_t)H_ * sizeof(__half), cudaHostAllocDefault),
+                 err);
 
     if (!fp32_ids_.empty()) {
         const size_t bytes = fp32_rows.size() * sizeof(float);
@@ -975,19 +1010,25 @@ bool TextIOHead::embed_token(int token_id, __half* d_out_f16, cudaStream_t strea
 bool TextIOHead::embed_tokens(const int* token_ids, int count, __half* d_out_f16, cudaStream_t stream,
                               std::string& err) {
     if (count <= 0) return true;
-    std::vector<uint16_t> gathered((size_t)count * (size_t)H_);
-    for (int i = 0; i < count; ++i) {
-        const int tid = token_ids[i];
-        if (tid < 0 || tid >= V_) {
-            err = "token_id out of range: " + std::to_string(tid);
-            return false;
+    const int stage_cap = std::max(1, embed_pin_cap_ - 1);
+    __half* stage_base = h_embed_pin_ + (embed_pin_cap_ > 1 ? H_ : 0);
+    for (int off = 0; off < count; off += stage_cap) {
+        const int chunk = std::min(stage_cap, count - off);
+        for (int i = 0; i < chunk; ++i) {
+            const int tid = token_ids[off + i];
+            if (tid < 0 || tid >= V_) {
+                err = "token_id out of range: " + std::to_string(tid);
+                return false;
+            }
+            std::memcpy(stage_base + (size_t)i * H_, embed_f16_.data() + (size_t)tid * H_,
+                        (size_t)H_ * sizeof(uint16_t));
         }
-        std::memcpy(gathered.data() + (size_t)i * H_, embed_f16_.data() + (size_t)tid * H_,
-                    (size_t)H_ * sizeof(uint16_t));
+        HARU_CK_CUDA(cudaMemcpyAsync(d_out_f16 + (size_t)off * H_, stage_base,
+                                     (size_t)chunk * (size_t)H_ * sizeof(__half), cudaMemcpyHostToDevice, stream),
+                     err);
+        // Ensure DMA from pinned staging finishes before stage_base can be reused on next sub-chunk or caller loop.
+        HARU_CK_CUDA(cudaStreamSynchronize(stream), err);
     }
-    HARU_CK_CUDA(
-        cudaMemcpyAsync(d_out_f16, gathered.data(), gathered.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
-        err);
     return true;
 }
 
@@ -997,11 +1038,13 @@ bool TextIOHead::compute_logits(cublasHandle_t cublas, cudaStream_t stream, cons
         if (!gemm_f16_nt(cublas, stream, 1, V_, H_, d_hidden_f16, d_lm_head_f16_, d_logits_f16_, 1.0f, 0.0f, err))
             return false;
         k_f16_to_f32<<<(V_ + 255) / 256, 256, 0, stream>>>(d_logits_f16_, d_logits_f32, V_);
+        HARU_CK_CUDA(cudaGetLastError(), err);
         return true;
     }
     const int grid = (V_ + 3) / 4;
     const size_t smem = static_cast<size_t>(H_) * sizeof(float);
     k_lm_head_i8_gemv<<<grid, 128, smem, stream>>>(d_lm_head_i8_, d_lm_head_scale_, d_hidden_f16, d_logits_f32, V_, H_);
+    HARU_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 
@@ -1010,7 +1053,7 @@ bool TextIOHead::compute_fp32_stream_logits(cudaStream_t stream, const __half* d
     if (fp32_ids_.empty()) return true;
     k_fp32_stream_dots<<<(int)fp32_ids_.size(), 256, 0, stream>>>(d_hidden_f16, d_fp32_rows_, d_out_f32,
                                                                   (int)fp32_ids_.size(), H_);
-    (void)err;
+    HARU_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 

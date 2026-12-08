@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -196,6 +197,9 @@ bool send_frame_to_client(int fd, const FrameResult& fr, StreamDetokenizer& deto
 }  // namespace
 
 bool run_ws_server(HaruEngine& engine, const BpeTokenizer& tokenizer, const ServerConfig& scfg, std::string& err) {
+#if defined(SIGPIPE)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) {
         err = "socket() failed";
@@ -371,14 +375,24 @@ bool run_ws_server(HaruEngine& engine, const BpeTokenizer& tokenizer, const Serv
                             float guidance = jv.get("guidance_scale") ? static_cast<float>(jv.get("guidance_scale")->as_double(1.5)) : 1.5f;
                             SampleConfig sc;
                             if (auto* v = jv.get("temperature")) sc.temperature = static_cast<float>(v->as_double(0.7));
+                            if (auto* v = jv.get("top_k")) sc.top_k = static_cast<int>(v->as_double(25));
+                            if (auto* v = jv.get("top_p")) sc.top_p = static_cast<float>(v->as_double(1.0));
                             if (auto* v = jv.get("eop_bias")) sc.eop_bias = static_cast<float>(v->as_double(0.0));
+                            bool has_seed = false;
+                            uint64_t seed = 0;
+                            if (auto* v = jv.get("seed")) {
+                                if (v->type == detail::JsonVal::Number) {
+                                    has_seed = true;
+                                    seed = static_cast<uint64_t>(std::max(0.0, v->as_double(0.0)));
+                                }
+                            }
                             std::vector<int> prompt_ids = tokenizer.encode_system_prompt(sys_p);
                             detok.reset();
                             FrameResult f0;
                             std::string serr;
                             if (!engine.start(prompt_ids, uploaded_ref.empty() ? nullptr : uploaded_ref.data(),
-                                              static_cast<int>(uploaded_ref.size()), speak_first, 42, guidance, sc, f0,
-                                              serr)) {
+                                              static_cast<int>(uploaded_ref.size()), speak_first, seed, guidance, sc,
+                                              f0, serr, has_seed)) {
                                 std::string em = "{\"type\":\"error\",\"error\":\"" + json_escape(serr) + "\"}";
                                 ws_send_frame(cfd, 0x1, em.data(), em.size());
                                 break;

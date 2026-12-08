@@ -127,7 +127,7 @@ inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
     return _mm_cvtss_f32(res);
 }
 
-constexpr int kMaxBlocks = 64;   // rows of up to 4096 values (n_embd 2560)
+constexpr int kMaxBlocks = 256;   // rows of up to 16384 values
 // tokens per pass: the pool's MAXT, so a window is one pass. Spilled accumulators cost less than another pass over
 // the weights: one expert's gate+up, 8 tokens, 0.415 ms in passes of 4 + 4, 0.352 in one of 8 (5 6 7 alike)
 constexpr int kMaxW = 8;
@@ -143,6 +143,7 @@ struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once 
     alignas(32) int8_t q_hi[kMaxBlocks * 32];
     alignas(32) float dy_vec[kMaxBlocks * 8];
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
+        if (nt < 0 || nt > kMaxW || nb < 0 || nb > kMaxBlocks) std::abort();
         for (int t = 0; t < nt; ++t) {
             y[t] = (const block_q8_0*) act[t];
             for (int ib = 0; ib < 2 * nb; ++ib) dy[(size_t) t * 2 * nb + ib] = h2f(y[t][ib].d);

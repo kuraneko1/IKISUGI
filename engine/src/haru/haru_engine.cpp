@@ -17,6 +17,15 @@ namespace strata::haru {
 
 namespace {
 
+#define HARU_ENGINE_CK(expr, err_str)                                                        \
+    do {                                                                                     \
+        cudaError_t _e = (expr);                                                             \
+        if (_e != cudaSuccess) {                                                             \
+            (err_str) = std::string(#expr) + " failed: " + cudaGetErrorString(_e);           \
+            return false;                                                                    \
+        }                                                                                    \
+    } while (0)
+
 void set_env_str(const char* k, const std::string& v) {
 #if defined(_WIN32)
     _putenv_s(k, v.c_str());
@@ -45,11 +54,17 @@ bool find_single_file(const fs::path& dir, const std::string& suffix, std::strin
     return true;
 }
 
+constexpr double kMaxReferenceSeconds = 180.0;
+
 }  // namespace
 
 HaruEngine::~HaruEngine() { close(); }
 
 void HaruEngine::close() {
+    session_active_ = false;
+    if (aux_stream_) cudaStreamSynchronize(aux_stream_);
+    if (stream_) cudaStreamSynchronize(stream_);
+
     if (lm_) {
         strata::qwen35::haru_session_close(lm_);
         lm_ = nullptr;
@@ -62,6 +77,9 @@ void HaruEngine::close() {
 
     auto free_f = [](float*& p) { if (p) { cudaFree(p); p = nullptr; } };
     auto free_h = [](__half*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    auto free_pin_f = [](float*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+    auto free_pin_h = [](__half*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+
     free_f(d_user_aud_);
     free_f(d_model_aud_);
     free_f(d_user_lat_f32_);
@@ -74,7 +92,17 @@ void HaruEngine::close() {
     free_f(d_mf_out_f32_);
     free_f(d_logits_f32_);
     free_f(d_stream_logits_);
-    if (h_logits_pin_) { cudaFreeHost(h_logits_pin_); h_logits_pin_ = nullptr; }
+
+    free_pin_f(h_logits_pin_);
+    free_pin_f(h_stream_logits_pin_);
+    free_pin_f(h_user_aud_pin_);
+    free_pin_f(h_user_lat_pin_);
+    free_pin_h(h_step_lat_pin_);
+    free_pin_h(h_noise_pin_);
+    free_pin_f(h_norm_lat_pin_);
+    free_pin_f(h_model_lat_pin_);
+    free_pin_f(h_model_aud_pin_);
+    free_pin_h(h_prefill_lat_pin_);
 
     if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
     if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
@@ -87,14 +115,25 @@ void HaruEngine::close() {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
     }
+    stream_ids_.clear();
 }
 
 bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
     close();
+    struct InitRollback {
+        HaruEngine* self;
+        bool ok = false;
+        ~InitRollback() {
+            if (!ok) self->close();
+        }
+    } rollback{this, false};
+
     opts_ = opts;
+    opts_.context = std::max(64, opts.context > 0 ? opts.context : 32768);
+    opts_.batch = std::max(8, std::min(opts.batch > 0 ? opts.batch : 512, 4096));
 
     if (!probe_topology(opts.device, opts.peer_device, topo_, err)) return false;
-    cudaSetDevice(topo_.main_device);
+    HARU_ENGINE_CK(cudaSetDevice(topo_.main_device), err);
 
     const fs::path root(opts.model_dir);
     if (!load_haru_config((root / "config.json").string(), cfg_, err)) return false;
@@ -118,25 +157,34 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
         return false;
     }
 
-    // 1. Load non-LM modules onto main_device FIRST so LM expert auto-placement sees exact remaining free VRAM.
-    SafeTensorsFile codec_st, audio_st;
-    if (!codec_st.open(codec_st_path, err)) return false;
-    if (!audio_st.open(audio_st_path, err)) return false;
+    // 1. Load non-LM modules onto main_device FIRST (scoped so SafeTensors mmaps unmap before 44 GiB LM host load).
+    {
+        SafeTensorsFile codec_st, audio_st;
+        if (!codec_st.open(codec_st_path, err)) return false;
+        if (!audio_st.open(audio_st_path, err)) return false;
 
-    if (!codec_.load(codec_st, cfg_.codec, err)) return false;
-    if (!user_proj_.load(audio_st, "user_audio_proj", cfg_.latent_dim, cfg_.hidden_size(), err)) return false;
-    if (!model_proj_.load(audio_st, "model_audio_proj", cfg_.latent_dim, cfg_.hidden_size(), err)) return false;
-    if (!mf_head_.load(audio_st, cfg_.head, err)) return false;
-
-    const std::vector<int> stream_ids = {cfg_.pad_token_id, cfg_.eop_token_id, cfg_.lm.eos_token_id};
-    if (!text_io_.load_from_gguf(gguf_path, cfg_.lm.vocab_size, cfg_.hidden_size(), stream_ids, opts.lm_head_int8, err))
-        return false;
+        if (!codec_.load(codec_st, cfg_.codec, err)) return false;
+        if (!user_proj_.load(audio_st, "user_audio_proj", cfg_.latent_dim, cfg_.hidden_size(), err)) return false;
+        if (!model_proj_.load(audio_st, "model_audio_proj", cfg_.latent_dim, cfg_.hidden_size(), err)) return false;
+        if (!mf_head_.load(audio_st, cfg_.head, err)) return false;
+    }
 
     const int H = cfg_.hidden_size();
     const int D = cfg_.latent_dim;
     const int F = cfg_.frame_samples;
     const int V = cfg_.lm.vocab_size;
 
+    // Match official DuplexSession._stream_ids = [pad_id, eop_id], validated against [0, V).
+    stream_ids_.clear();
+    for (int sid : {cfg_.pad_token_id, cfg_.eop_token_id}) {
+        if (sid >= 0 && sid < V &&
+            std::find(stream_ids_.begin(), stream_ids_.end(), sid) == stream_ids_.end()) {
+            stream_ids_.push_back(sid);
+        }
+    }
+    if (!text_io_.load_from_gguf(gguf_path, V, H, stream_ids_, opts.lm_head_int8, err)) return false;
+
+    const size_t n_stream = std::max<size_t>(1, stream_ids_.size());
     if (cudaMalloc(&d_user_aud_, (size_t)F * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_model_aud_, (size_t)F * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_user_lat_f32_, (size_t)D * sizeof(float)) != cudaSuccess ||
@@ -148,20 +196,37 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
         cudaMalloc(&d_noise_f16_, (size_t)D * sizeof(__half)) != cudaSuccess ||
         cudaMalloc(&d_mf_out_f32_, (size_t)D * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_logits_f32_, (size_t)V * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_stream_logits_, stream_ids.size() * sizeof(float)) != cudaSuccess ||
-        cudaHostAlloc(&h_logits_pin_, (size_t)V * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        cudaMalloc(&d_stream_logits_, n_stream * sizeof(float)) != cudaSuccess ||
+        cudaHostAlloc(&h_logits_pin_, (size_t)V * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_stream_logits_pin_, std::max<size_t>(4, n_stream) * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_user_aud_pin_, (size_t)F * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_user_lat_pin_, (size_t)D * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_step_lat_pin_, (size_t)2 * D * sizeof(__half), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_noise_pin_, (size_t)D * sizeof(__half), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_norm_lat_pin_, (size_t)D * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_model_lat_pin_, (size_t)D * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_model_aud_pin_, (size_t)F * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_prefill_lat_pin_, (size_t)opts_.batch * (size_t)D * sizeof(__half), cudaHostAllocDefault) != cudaSuccess) {
         err = "cudaMalloc/cudaHostAlloc failed for HaruEngine streaming buffers";
         return false;
     }
     last_model_latent_.assign(static_cast<size_t>(D), 0.0f);
 
+    int main_idx = 0;
+    for (size_t gi = 0; gi < topo_.gpus.size(); ++gi) {
+        if (topo_.gpus[gi].device_id == topo_.main_device) {
+            main_idx = static_cast<int>(gi);
+            break;
+        }
+    }
     const size_t non_lm_vram = codec_.vram_bytes() + user_proj_.vram_bytes() + model_proj_.vram_bytes() +
                                mf_head_.vram_bytes() + text_io_.vram_bytes();
     std::fprintf(stderr,
-                 "[strata-haru] Non-LM modules loaded on GPU %d (%s, sm_%d): %.2f GiB VRAM (Codec %.2f + MeanFlow %.2f + "
-                 "Proj %.2f + TextIO %.2f), CPU embed %.2f GiB\n",
-                 topo_.main_device, topo_.gpus[topo_.main_device].name.c_str(),
-                 topo_.gpus[topo_.main_device].sm_version(), (double)non_lm_vram / (1 << 30),
+                 "[strata-haru] Non-LM modules loaded on GPU %d (%s, sm_%d, policy=%s): %.2f GiB VRAM "
+                 "(Codec %.2f + MeanFlow %.2f + Proj %.2f + TextIO %.2f), CPU embed %.2f GiB\n",
+                 topo_.main_device, topo_.gpus[(size_t)main_idx].name.c_str(),
+                 topo_.gpus[(size_t)main_idx].sm_version(), format_arch_policy(topo_.policy).c_str(),
+                 (double)non_lm_vram / (1 << 30),
                  (double)codec_.vram_bytes() / (1 << 30), (double)mf_head_.vram_bytes() / (1 << 30),
                  (double)(user_proj_.vram_bytes() + model_proj_.vram_bytes()) / (1 << 30),
                  (double)text_io_.vram_bytes() / (1 << 30), (double)text_io_.host_bytes() / (1 << 30));
@@ -170,21 +235,26 @@ bool HaruEngine::init(const EngineOptions& opts, std::string& err) {
     set_env_str("STRATA_HARU_STANDALONE", "1");
     set_env_str("STRATA_HARU_DEVICE", std::to_string(topo_.main_device));
     set_env_str("STRATA_HARU_PEER_DEVICE", std::to_string(topo_.peer_device));
-    set_env_str("STRATA_HARU_RESERVE_GIB", std::to_string(opts.reserve_gib));
-    if (opts.peer_device >= 0) set_env_str("STRATA_HARU_PEER_RESERVE_GIB", std::to_string(opts.reserve_gib));
-    if (opts.threads > 0) set_env_str("STRATA_HARU_THREADS", std::to_string(opts.threads));
-    if (opts.host_topk >= 1 && opts.host_topk <= 8) {
-        set_env_str("STRATA_HOST_TOPK", std::to_string(cfg_.host_topk));
-    } else if (cfg_.host_topk >= 1 && cfg_.host_topk < 8) {
-        set_env_str("STRATA_HOST_TOPK", std::to_string(cfg_.host_topk));
+    set_env_str("STRATA_HARU_RESERVE_GIB", std::to_string(opts_.reserve_gib));
+    if (topo_.peer_device >= 0) {
+        set_env_str("STRATA_HARU_PEER_RESERVE_GIB", std::to_string(opts_.reserve_gib));
     }
+    if (topo_.policy.recommended_gpu_layers > 0 && std::getenv("STRATA_HARU_GPU_LAYERS") == nullptr) {
+        set_env_str("STRATA_HARU_GPU_LAYERS", std::to_string(topo_.policy.recommended_gpu_layers));
+    }
+    if (topo_.use_uma_zero_copy) {
+        set_env_str("STRATA_HARU_UMA_ZERO_COPY", "1");
+    }
+    if (opts_.threads > 0) set_env_str("STRATA_HARU_THREADS", std::to_string(opts_.threads));
+    set_env_str("STRATA_HOST_TOPK", std::to_string(cfg_.host_topk));
     if (cfg_.host_topk < 8) {
         std::fprintf(stderr, "[strata-haru] Adaptive Host Top-K enabled: K=%d (prefill & last 4 layers forced K=8)\n",
                      cfg_.host_topk);
     }
 
-    lm_ = strata::qwen35::haru_session_open(gguf_path.c_str(), opts.threads, opts.context, opts.batch, 0, err);
+    lm_ = strata::qwen35::haru_session_open(gguf_path.c_str(), opts_.threads, opts_.context, opts_.batch, 0, err);
     if (!lm_) return false;
+    rollback.ok = true;
     return true;
 }
 
@@ -197,20 +267,43 @@ void HaruEngine::sample_latent_cpu(const float* mean, float* out_sampled) {
 
 bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* ref_audio, int ref_samples,
                        bool speak_first, uint64_t seed, float guidance_scale, const SampleConfig& sample_cfg,
-                       FrameResult& out_frame0, std::string& err) {
+                       FrameResult& out_frame0, std::string& err, bool has_seed) {
+    if (!lm_) {
+        err = "HaruEngine is not initialized";
+        return false;
+    }
+    session_active_ = false;
     const auto t_start = std::chrono::steady_clock::now();
-    cudaSetDevice(topo_.main_device);
+    HARU_ENGINE_CK(cudaSetDevice(topo_.main_device), err);
 
     sample_cfg_ = sample_cfg;
     guidance_scale_ = (guidance_scale > 0.0f) ? guidance_scale : cfg_.head.guidance_scale;
-    rng_.seed(seed ? seed : 42ULL);
+    if (has_seed) {
+        rng_.seed(seed);
+    } else {
+        std::random_device rd;
+        const uint64_t rseed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        rng_.seed(rseed);
+    }
     force_text_ = speak_first ? 1 : 0;
 
-    std::unordered_set<int> exempt = {cfg_.pad_token_id, cfg_.eop_token_id, cfg_.lm.eos_token_id};
+    std::unordered_set<int> exempt;
+    for (int id : {cfg_.pad_token_id, cfg_.eop_token_id, cfg_.lm.eos_token_id}) {
+        if (id >= 0 && id < cfg_.lm.vocab_size) exempt.insert(id);
+    }
     dry_ = std::make_unique<DryState>(sample_cfg_.dry, exempt);
 
     strata::qwen35::haru_session_reset(lm_);
     if (!codec_.reset_states(stream_, err)) return false;
+
+    // Trim reference audio to trailing 180.0 s (reference[-limit:]), matching official DuplexSession.
+    if (ref_audio && ref_samples > 0) {
+        const int max_ref_samples = static_cast<int>(kMaxReferenceSeconds * static_cast<double>(cfg_.sample_rate));
+        if (max_ref_samples > 0 && ref_samples > max_ref_samples) {
+            ref_audio += (ref_samples - max_ref_samples);
+            ref_samples = max_ref_samples;
+        }
+    }
 
     // Encode voice reference (if provided) in 8s chunks
     std::vector<float> ref_means;
@@ -250,6 +343,13 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
         n_grid = 1;
     }
 
+    const int n_total = static_cast<int>(tokens.size());
+    if (n_total <= 0 || n_total >= opts_.context) {
+        err = "prompt + reference tokens (" + std::to_string(n_total) + ") exceed context (" +
+              std::to_string(opts_.context) + ")";
+        return false;
+    }
+
     // Match official haru/prompt.py: grid positions carry room_tone on model stream & silence_latent on user stream.
     std::vector<float> silence_lat, room_tone_lat;
     if (n_grid > 0) {
@@ -280,7 +380,6 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
         }
     }
 
-    const int n_total = static_cast<int>(tokens.size());
     const float l_scale = codec_.latent_scale();
     const float l_bias = codec_.latent_bias();
 
@@ -301,6 +400,7 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
 
     bool ok = true;
     const int grid_start = n_total - n_grid;
+    auto* pin_lat_u16 = reinterpret_cast<uint16_t*>(h_prefill_lat_pin_);
     for (int s = 0; s < n_total; s += max_chunk) {
         const int cnt = std::min(max_chunk, n_total - s);
         if (!text_io_.embed_tokens(tokens.data() + s, cnt, d_chunk_emb, stream_, err)) {
@@ -308,51 +408,59 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
             break;
         }
 
-        // Add model audio projection for reference positions [n_card, n_card + n_ref)
+        // Add model audio projection for reference positions [n_card, n_card + n_ref) via pinned staging
         const int ref_lo = std::max(s, n_card);
         const int ref_hi = std::min(s + cnt, n_card + n_ref);
         if (ref_hi > ref_lo) {
             const int rc = ref_hi - ref_lo;
-            std::vector<uint16_t> scaled_f16((size_t)rc * D);
             for (int r = 0; r < rc; ++r) {
                 const float* src = ref_latents.data() + (size_t)(ref_lo - n_card + r) * D;
                 for (int d = 0; d < D; ++d) {
-                    scaled_f16[(size_t)r * D + d] = f32_to_f16((src[d] + l_bias) * l_scale);
+                    pin_lat_u16[(size_t)r * D + d] = f32_to_f16((src[d] + l_bias) * l_scale);
                 }
             }
-            cudaMemcpyAsync(d_chunk_lat, scaled_f16.data(), scaled_f16.size() * sizeof(__half), cudaMemcpyHostToDevice,
-                            stream_);
-            if (!model_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(ref_lo - s) * H, rc,
+            if (cudaMemcpyAsync(d_chunk_lat, h_prefill_lat_pin_, (size_t)rc * D * sizeof(__half),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess ||
+                !model_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(ref_lo - s) * H, rc,
                                      /*add_to_out=*/true, err)) {
+                if (err.empty()) err = "prefill reference audio projection failed";
                 ok = false;
                 break;
             }
         }
 
-        // Add room_tone (model) + silence_latent (user) on grid positions [grid_start, n_total)
+        // Add room_tone (model) + silence_latent (user) on grid positions [grid_start, n_total) via pinned staging
         if (n_grid > 0) {
             const int g_lo = std::max(s, grid_start);
             const int g_hi = std::min(s + cnt, n_total);
             if (g_hi > g_lo) {
                 const int gc = g_hi - g_lo;
-                std::vector<uint16_t> m_f16((size_t)gc * D), u_f16((size_t)gc * D);
                 for (int r = 0; r < gc; ++r) {
                     for (int d = 0; d < D; ++d) {
-                        m_f16[(size_t)r * D + d] = f32_to_f16((room_tone_lat[d] + l_bias) * l_scale);
-                        u_f16[(size_t)r * D + d] = f32_to_f16((silence_lat[d] + l_bias) * l_scale);
+                        pin_lat_u16[(size_t)r * D + d] = f32_to_f16((room_tone_lat[d] + l_bias) * l_scale);
                     }
                 }
-                cudaMemcpyAsync(d_chunk_lat, m_f16.data(), m_f16.size() * sizeof(__half), cudaMemcpyHostToDevice,
-                                stream_);
-                if (!model_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
+                if (cudaMemcpyAsync(d_chunk_lat, h_prefill_lat_pin_, (size_t)gc * D * sizeof(__half),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                    cudaStreamSynchronize(stream_) != cudaSuccess ||
+                    !model_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
                                          /*add_to_out=*/true, err)) {
+                    if (err.empty()) err = "prefill grid model projection failed";
                     ok = false;
                     break;
                 }
-                cudaMemcpyAsync(d_chunk_lat, u_f16.data(), u_f16.size() * sizeof(__half), cudaMemcpyHostToDevice,
-                                stream_);
-                if (!user_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
+                for (int r = 0; r < gc; ++r) {
+                    for (int d = 0; d < D; ++d) {
+                        pin_lat_u16[(size_t)r * D + d] = f32_to_f16((silence_lat[d] + l_bias) * l_scale);
+                    }
+                }
+                if (cudaMemcpyAsync(d_chunk_lat, h_prefill_lat_pin_, (size_t)gc * D * sizeof(__half),
+                                    cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                    cudaStreamSynchronize(stream_) != cudaSuccess ||
+                    !user_proj_.forward(cublas_, stream_, d_chunk_lat, d_chunk_emb + (size_t)(g_lo - s) * H, gc,
                                         /*add_to_out=*/true, err)) {
+                    if (err.empty()) err = "prefill grid user projection failed";
                     ok = false;
                     break;
                 }
@@ -365,51 +473,84 @@ bool HaruEngine::start(const std::vector<int>& prompt_token_ids, const float* re
             break;
         }
         if (s + cnt == n_total) {
-            cudaMemcpyAsync(d_hidden_f16_, d_chunk_out + (size_t)(cnt - 1) * H, (size_t)H * sizeof(__half),
-                            cudaMemcpyDeviceToDevice, stream_);
+            if (cudaMemcpyAsync(d_hidden_f16_, d_chunk_out + (size_t)(cnt - 1) * H, (size_t)H * sizeof(__half),
+                                cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                err = "cudaMemcpyAsync d_hidden_f16_ failed";
+                ok = false;
+                break;
+            }
         }
     }
-    cudaStreamSynchronize(stream_);
+    cudaError_t sync_e = cudaStreamSynchronize(stream_);
     cudaFree(d_chunk_emb);
     cudaFree(d_chunk_out);
     cudaFree(d_chunk_lat);
     if (!ok) return false;
+    if (sync_e != cudaSuccess) {
+        err = std::string("prefill cudaStreamSynchronize failed: ") + cudaGetErrorString(sync_e);
+        return false;
+    }
 
     pos_ = n_total;
     frame_index_ = 0;
-    const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-    return emit_from_hidden(d_hidden_f16_, out_frame0, 0.0, prefill_ms, err);
+    const double prefill_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    if (!emit_from_hidden(d_hidden_f16_, out_frame0, 0.0, prefill_ms, err)) return false;
+    session_active_ = true;
+    return true;
 }
 
 bool HaruEngine::step(const float* user_audio_3200, FrameResult& out_frame, std::string& err) {
+    if (!lm_ || !session_active_) {
+        err = "session not started: call start() before step()";
+        return false;
+    }
+    if (!user_audio_3200) {
+        err = "null user_audio_3200";
+        return false;
+    }
+    if (pos_ >= opts_.context) {
+        err = "context window (" + std::to_string(opts_.context) + ") exhausted";
+        return false;
+    }
     const auto t0 = std::chrono::steady_clock::now();
-    cudaSetDevice(topo_.main_device);
+    HARU_ENGINE_CK(cudaSetDevice(topo_.main_device), err);
 
     const int D = cfg_.latent_dim;
     const int F = cfg_.frame_samples;
     const float l_scale = codec_.latent_scale();
     const float l_bias = codec_.latent_bias();
 
-    // 1. Encode 1 user audio frame (3200 samples) -> 64-dim latent mean (CUDA Graph)
-    cudaMemcpyAsync(d_user_aud_, user_audio_3200, (size_t)F * sizeof(float), cudaMemcpyHostToDevice, stream_);
+    // 1. Encode 1 user audio frame (3200 samples) -> 64-dim latent mean via pinned H2D/D2H + CUDA Graph
+    std::memcpy(h_user_aud_pin_, user_audio_3200, (size_t)F * sizeof(float));
+    HARU_ENGINE_CK(cudaMemcpyAsync(d_user_aud_, h_user_aud_pin_, (size_t)F * sizeof(float), cudaMemcpyHostToDevice, stream_),
+                   err);
     if (!codec_.encode_frame_t1(cublas_, stream_, d_user_aud_, d_user_lat_f32_, err)) return false;
 
-    std::vector<float> user_mean(D), user_lat(D);
-    cudaMemcpyAsync(user_mean.data(), d_user_lat_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
-    sample_latent_cpu(user_mean.data(), user_lat.data());
+    HARU_ENGINE_CK(
+        cudaMemcpyAsync(h_user_lat_pin_, d_user_lat_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+        err);
+    HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
+    float user_lat[256];
+    std::vector<float> user_lat_heap;
+    float* user_lat_ptr = (D <= 256) ? user_lat : (user_lat_heap.resize((size_t)D), user_lat_heap.data());
+    sample_latent_cpu(h_user_lat_pin_, user_lat_ptr);
 
     const auto t1 = std::chrono::steady_clock::now();
 
     // 2. Sum the 3 streams: embed(last_token) + model_audio_proj(last_model_latent) + user_audio_proj(user_lat)
-    std::vector<uint16_t> u_f16(D), m_f16(D);
+    auto* pin_step_u16 = reinterpret_cast<uint16_t*>(h_step_lat_pin_);
     for (int d = 0; d < D; ++d) {
-        u_f16[d] = f32_to_f16((user_lat[d] + l_bias) * l_scale);
-        m_f16[d] = f32_to_f16((last_model_latent_[d] + l_bias) * l_scale);
+        pin_step_u16[d] = f32_to_f16((last_model_latent_[d] + l_bias) * l_scale);
+        pin_step_u16[D + d] = f32_to_f16((user_lat_ptr[d] + l_bias) * l_scale);
     }
     if (!text_io_.embed_token(last_token_, d_emb_f16_, stream_, err)) return false;
-    cudaMemcpyAsync(d_model_lat_f16_, m_f16.data(), (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(d_user_lat_f16_, u_f16.data(), (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_);
+    HARU_ENGINE_CK(
+        cudaMemcpyAsync(d_model_lat_f16_, h_step_lat_pin_, (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_),
+        err);
+    HARU_ENGINE_CK(cudaMemcpyAsync(d_user_lat_f16_, h_step_lat_pin_ + D, (size_t)D * sizeof(__half),
+                                   cudaMemcpyHostToDevice, stream_),
+                   err);
     if (!model_proj_.forward(cublas_, stream_, d_model_lat_f16_, d_emb_f16_, 1, /*add_to_out=*/true, err)) return false;
     if (!user_proj_.forward(cublas_, stream_, d_user_lat_f16_, d_emb_f16_, 1, /*add_to_out=*/true, err)) return false;
 
@@ -417,7 +558,7 @@ bool HaruEngine::step(const float* user_audio_3200, FrameResult& out_frame, std:
     if (!strata::qwen35::haru_session_forward_cuda(lm_, d_emb_f16_, topo_.main_device, /*fp16=*/1, 1, pos_,
                                                    d_hidden_f16_, topo_.main_device, stream_, err))
         return false;
-    cudaStreamSynchronize(stream_);
+    HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
     ++pos_;
 
     const auto t2 = std::chrono::steady_clock::now();
@@ -433,52 +574,86 @@ bool HaruEngine::emit_from_hidden(const __half* d_hidden_f16, FrameResult& out, 
     const int V = cfg_.lm.vocab_size;
     const int F = cfg_.frame_samples;
 
-    // 1. Sample Gaussian noise [D] for MeanFlowHead
+    // 1. Sample Gaussian noise [D] into pinned buffer for MeanFlowHead
     std::normal_distribution<float> norm01(0.0f, 1.0f);
-    std::vector<uint16_t> noise_f16(D);
-    for (int i = 0; i < D; ++i) noise_f16[i] = f32_to_f16(norm01(rng_));
-    cudaMemcpyAsync(d_noise_f16_, noise_f16.data(), (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_);
+    auto* pin_noise_u16 = reinterpret_cast<uint16_t*>(h_noise_pin_);
+    for (int i = 0; i < D; ++i) pin_noise_u16[i] = f32_to_f16(norm01(rng_));
 
-    // 2. Run MeanFlowHead (graphed on stream_) + lm_head/stream_logits (concurrent on aux_stream_ in INT8 mode)
-    float stream_logits[3] = {0.0f, 0.0f, 0.0f};
-    std::vector<float> norm_lat(D);
+    // 2. Run MeanFlowHead (graphed on stream_) + lm_head/stream_logits (truly overlapped on aux_stream_ via pinned D2H)
+    auto sync_both_on_err = [&]() {
+        if (aux_stream_) cudaStreamSynchronize(aux_stream_);
+        if (stream_) cudaStreamSynchronize(stream_);
+    };
+
     if (opts_.lm_head_int8) {
-        cudaEventRecord(ev_fork_, stream_);
-        cudaStreamWaitEvent(aux_stream_, ev_fork_, 0);
-        if (!text_io_.compute_logits(cublas_, aux_stream_, d_hidden_f16, d_logits_f32_, err)) return false;
-        if (!text_io_.compute_fp32_stream_logits(aux_stream_, d_hidden_f16, d_stream_logits_, err)) return false;
-        cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, aux_stream_);
-        cudaMemcpyAsync(stream_logits, d_stream_logits_, sizeof(stream_logits), cudaMemcpyDeviceToHost, aux_stream_);
-        cudaEventRecord(ev_join_, aux_stream_);
+        // Fork before d_noise_f16_ H2D so aux_stream_ starts lm_head immediately on d_hidden_f16.
+        HARU_ENGINE_CK(cudaEventRecord(ev_fork_, stream_), err);
+        HARU_ENGINE_CK(cudaStreamWaitEvent(aux_stream_, ev_fork_, 0), err);
 
-        if (!mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
-                                cfg_.head.num_steps, err))
+        if (!text_io_.compute_logits(cublas_, aux_stream_, d_hidden_f16, d_logits_f32_, err) ||
+            !text_io_.compute_fp32_stream_logits(aux_stream_, d_hidden_f16, d_stream_logits_, err)) {
+            sync_both_on_err();
             return false;
-        cudaMemcpyAsync(norm_lat.data(), d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamWaitEvent(stream_, ev_join_, 0);
-        cudaStreamSynchronize(stream_);
+        }
+        if (cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost,
+                            aux_stream_) != cudaSuccess ||
+            (!stream_ids_.empty() &&
+             cudaMemcpyAsync(h_stream_logits_pin_, d_stream_logits_, stream_ids_.size() * sizeof(float),
+                             cudaMemcpyDeviceToHost, aux_stream_) != cudaSuccess) ||
+            cudaEventRecord(ev_join_, aux_stream_) != cudaSuccess) {
+            sync_both_on_err();
+            err = "aux_stream_ async D2H/event failed";
+            return false;
+        }
+
+        if (cudaMemcpyAsync(d_noise_f16_, h_noise_pin_, (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_) !=
+                cudaSuccess ||
+            !mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
+                                cfg_.head.num_steps, err) ||
+            cudaMemcpyAsync(h_norm_lat_pin_, d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost,
+                            stream_) != cudaSuccess ||
+            cudaStreamWaitEvent(stream_, ev_join_, 0) != cudaSuccess) {
+            sync_both_on_err();
+            if (err.empty()) err = "stream_ MeanFlowHead/join failed";
+            return false;
+        }
+        HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
     } else {
+        HARU_ENGINE_CK(
+            cudaMemcpyAsync(d_noise_f16_, h_noise_pin_, (size_t)D * sizeof(__half), cudaMemcpyHostToDevice, stream_),
+            err);
         if (!mf_head_.sample_t1(cublas_, stream_, d_hidden_f16, d_noise_f16_, d_mf_out_f32_, guidance_scale_,
                                 cfg_.head.num_steps, err))
             return false;
         if (!text_io_.compute_logits(cublas_, stream_, d_hidden_f16, d_logits_f32_, err)) return false;
         if (!text_io_.compute_fp32_stream_logits(stream_, d_hidden_f16, d_stream_logits_, err)) return false;
-        cudaMemcpyAsync(norm_lat.data(), d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(stream_logits, d_stream_logits_, sizeof(stream_logits), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
+        HARU_ENGINE_CK(
+            cudaMemcpyAsync(h_norm_lat_pin_, d_mf_out_f32_, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+            err);
+        HARU_ENGINE_CK(
+            cudaMemcpyAsync(h_logits_pin_, d_logits_f32_, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+            err);
+        if (!stream_ids_.empty()) {
+            HARU_ENGINE_CK(cudaMemcpyAsync(h_stream_logits_pin_, d_stream_logits_, stream_ids_.size() * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream_),
+                           err);
+        }
+        HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
     }
 
-    // Patch exact FP32 PAD/EOP/EOS logits + DRY + eop_bias + force_text
-    h_logits_pin_[cfg_.pad_token_id] = stream_logits[0];
-    h_logits_pin_[cfg_.eop_token_id] = stream_logits[1];
-    h_logits_pin_[cfg_.lm.eos_token_id] = stream_logits[2];
+    // Apply DRY BEFORE patching exact FP32 stream logits (PAD/EOP), matching official DuplexSession._emit() order
     if (sample_cfg_.use_dry && dry_) dry_->apply(h_logits_pin_, V);
-    if (sample_cfg_.eop_bias != 0.0f) h_logits_pin_[cfg_.eop_token_id] += sample_cfg_.eop_bias;
+    for (size_t i = 0; i < stream_ids_.size(); ++i) {
+        const int sid = stream_ids_[i];
+        if (sid >= 0 && sid < V) h_logits_pin_[sid] = h_stream_logits_pin_[i];
+    }
+    if (sample_cfg_.eop_bias != 0.0f && cfg_.eop_token_id >= 0 && cfg_.eop_token_id < V) {
+        h_logits_pin_[cfg_.eop_token_id] += sample_cfg_.eop_bias;
+    }
     if (force_text_ > 0) {
-        h_logits_pin_[cfg_.pad_token_id] = -std::numeric_limits<float>::infinity();
-        h_logits_pin_[cfg_.eop_token_id] = -std::numeric_limits<float>::infinity();
-        h_logits_pin_[cfg_.lm.eos_token_id] = -std::numeric_limits<float>::infinity();
+        for (int bid : {cfg_.pad_token_id, cfg_.eop_token_id, cfg_.lm.eos_token_id}) {
+            if (bid >= 0 && bid < V) h_logits_pin_[bid] = -std::numeric_limits<float>::infinity();
+        }
         --force_text_;
     }
 
@@ -489,18 +664,27 @@ bool HaruEngine::emit_from_hidden(const __half* d_hidden_f16, FrameResult& out, 
     // Unscale latent: raw = norm / latent_scale - latent_bias
     const float inv_scale = 1.0f / codec_.latent_scale();
     const float l_bias = codec_.latent_bias();
-    for (int i = 0; i < D; ++i) last_model_latent_[i] = norm_lat[i] * inv_scale - l_bias;
+    for (int i = 0; i < D; ++i) {
+        const float raw = h_norm_lat_pin_[i] * inv_scale - l_bias;
+        last_model_latent_[i] = raw;
+        h_model_lat_pin_[i] = raw;
+    }
 
     const auto td0 = std::chrono::steady_clock::now();
 
-    // 3. Decode 1 audio frame (3200 samples @ 24 kHz, CUDA Graph)
-    cudaMemcpyAsync(d_model_lat_f32_, last_model_latent_.data(), (size_t)D * sizeof(float), cudaMemcpyHostToDevice,
-                    stream_);
+    // 3. Decode 1 audio frame (3200 samples @ 24 kHz, CUDA Graph + pinned H2D/D2H)
+    HARU_ENGINE_CK(
+        cudaMemcpyAsync(d_model_lat_f32_, h_model_lat_pin_, (size_t)D * sizeof(float), cudaMemcpyHostToDevice, stream_),
+        err);
     if (!codec_.decode_frame_t1(cublas_, stream_, d_model_lat_f32_, d_model_aud_, err)) return false;
+    HARU_ENGINE_CK(
+        cudaMemcpyAsync(h_model_aud_pin_, d_model_aud_, (size_t)F * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+        err);
+    HARU_ENGINE_CK(cudaStreamSynchronize(stream_), err);
     out.audio.resize(static_cast<size_t>(F));
-    cudaMemcpyAsync(out.audio.data(), d_model_aud_, (size_t)F * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
-    for (float& s : out.audio) s = std::max(-1.0f, std::min(1.0f, s));
+    for (int i = 0; i < F; ++i) {
+        out.audio[(size_t)i] = std::max(-1.0f, std::min(1.0f, h_model_aud_pin_[i]));
+    }
 
     const auto td1 = std::chrono::steady_clock::now();
     out.token = token;

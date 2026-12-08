@@ -58,13 +58,15 @@ public:
     /// Start a new conversation with pre-tokenized system prompt IDs and optional 24 kHz mono reference clip.
     bool start(const std::vector<int>& prompt_token_ids, const float* ref_audio, int ref_samples, bool speak_first,
                uint64_t seed, float guidance_scale, const SampleConfig& sample_cfg, FrameResult& out_frame0,
-               std::string& err);
+               std::string& err, bool has_seed = true);
 
     /// Step one 133 ms frame (3200 float32 samples @ 24 kHz in -> 3200 float32 samples + text token out).
     bool step(const float* user_audio_3200, FrameResult& out_frame, std::string& err);
 
     const HaruConfig& config() const { return cfg_; }
     const TopologyPlan& topology() const { return topo_; }
+    bool session_active() const { return session_active_; }
+    bool context_exhausted() const { return pos_ >= opts_.context; }
 
 private:
     bool emit_from_hidden(const __half* d_hidden_f16, FrameResult& out, double enc_ms, double lm_ms,
@@ -92,6 +94,8 @@ private:
     strata::qwen35::HaruBridgeSession* lm_ = nullptr;
 
     // Session state
+    bool session_active_ = false;
+    std::vector<int> stream_ids_;
     SampleConfig sample_cfg_;
     float guidance_scale_ = 1.5f;
     std::mt19937_64 rng_;
@@ -114,8 +118,19 @@ private:
     __half* d_noise_f16_ = nullptr;      // [D]
     float* d_mf_out_f32_ = nullptr;      // [D]
     float* d_logits_f32_ = nullptr;      // [V]
-    float* d_stream_logits_ = nullptr;   // [3]
-    float* h_logits_pin_ = nullptr;      // [V] pinned host logits for fast async D2H
+    float* d_stream_logits_ = nullptr;   // [stream_ids_.size()]
+
+    // Persistent pinned host staging buffers (zero pageable async DMA, true aux_stream_ || stream_ overlap)
+    float* h_logits_pin_ = nullptr;         // [V]
+    float* h_stream_logits_pin_ = nullptr;  // [4]
+    float* h_user_aud_pin_ = nullptr;       // [F]
+    float* h_user_lat_pin_ = nullptr;       // [D]
+    __half* h_step_lat_pin_ = nullptr;      // [2 * D] (model_lat, user_lat)
+    __half* h_noise_pin_ = nullptr;         // [D]
+    float* h_norm_lat_pin_ = nullptr;       // [D]
+    float* h_model_lat_pin_ = nullptr;      // [D]
+    float* h_model_aud_pin_ = nullptr;      // [F]
+    __half* h_prefill_lat_pin_ = nullptr;   // [opts_.batch * D]
 };
 
 }  // namespace strata::haru

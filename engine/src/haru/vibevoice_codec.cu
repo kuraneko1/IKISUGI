@@ -759,6 +759,7 @@ bool VibeVoiceCodec::run_encoder_body(cublasHandle_t cublas, cudaStream_t stream
     if (!run_conv1d(cublas, stream, enc_head_, cur, T, nxt, T_final, err)) return false;
     const int out_elems = T_final * cfg_.latent_dim;
     k_f16_to_f32_vc<<<(out_elems + 255) / 256, 256, 0, stream>>>(nxt, d_latent_out, out_elems);
+    VC_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 
@@ -787,6 +788,7 @@ bool VibeVoiceCodec::run_decoder_body(cublasHandle_t cublas, cudaStream_t stream
     int T_final = 0;
     if (!run_conv1d(cublas, stream, dec_head_, cur, T, nxt, T_final, err)) return false;
     k_f16_to_f32_vc<<<(T_final + 255) / 256, 256, 0, stream>>>(nxt, d_audio_out, T_final);
+    VC_CK_CUDA(cudaGetLastError(), err);
     return true;
 }
 
@@ -835,17 +837,23 @@ bool VibeVoiceCodec::encode_clip_host(cublasHandle_t cublas, cudaStream_t stream
         }
         if (cudaMemcpyAsync(out_latents.data() + (size_t)f * cfg_.latent_dim, d_out,
                             (size_t)nf * cfg_.latent_dim * sizeof(float), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess) {
-            err = "cudaMemcpyAsync D2H failed in encode_clip_host";
+                cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = "cudaMemcpyAsync/Sync D2H failed in encode_clip_host";
             ok = false;
             break;
         }
     }
-    if (ok) VC_CK_CUDA(cudaStreamSynchronize(stream), err);
+    cudaError_t sync_e = cudaStreamSynchronize(stream);
     cudaFree(d_in);
     cudaFree(d_out);
+    if (!ok) return false;
+    if (sync_e != cudaSuccess) {
+        err = std::string("cudaStreamSynchronize failed in encode_clip_host: ") + cudaGetErrorString(sync_e);
+        return false;
+    }
     (void)pad_samples;
-    return ok;
+    return true;
 }
 
 bool VibeVoiceCodec::encode_frame_t1(cublasHandle_t cublas, cudaStream_t stream, const float* d_audio_3200,

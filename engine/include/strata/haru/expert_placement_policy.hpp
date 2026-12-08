@@ -1218,10 +1218,9 @@ private:
             return true;
         }
 
-        // Cache miss: fill free slot if available.
+        // Cache miss: fill free slot if available (always enter probationary first unless capacity == 1).
         if (static_cast<int>(st.slots.size()) < st.capacity) {
-            const bool to_prot = (st.probationary_cap == 0) ||
-                                 (st.probationary_count >= st.probationary_cap && st.protected_count < st.protected_cap);
+            const bool to_prot = (st.probationary_cap == 0);
             const int idx = static_cast<int>(st.slots.size());
             st.slots.push_back(SlotEntry{expert, to_prot, global_clock_, 1});
             st.slot_of_expert[static_cast<size_t>(expert)] = idx;
