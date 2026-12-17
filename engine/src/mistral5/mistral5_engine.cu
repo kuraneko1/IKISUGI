@@ -2266,8 +2266,8 @@ struct Mistral5Engine::Impl {
             if (n_stages == 2 && (int)bi == split_block) {
                 if (!handoff_R_0_to_1(T, err)) return false;
                 if (use_graph) {
-                    int32_t cur_p = pos;
-                    M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_p, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                    pos_dev = d_pos;
+                    M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 }
             }
             const auto& spec = cfg.blocks[bi];
