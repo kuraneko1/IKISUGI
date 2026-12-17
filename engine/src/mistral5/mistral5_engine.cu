@@ -383,6 +383,132 @@ struct Mistral5Engine::Impl {
     int prefix_mtp_pos = 0;
     std::vector<float> prefix_gdp_blob;
     std::vector<float> prefix_mtp_h;
+
+    // 2-GPU Layer-Split (Pipeline-Parallel) context: Stage 0 = blocks [0..split_block-1] + Vision,
+    // Stage 1 = blocks [split_block..43] + LMHead + MTP. Only d_R [T, 3, 3072] crosses PCIe once!
+    struct StageCtx {
+        int gpu_id = 0;
+        cudaStream_t stream = nullptr;
+        cudaStream_t copy_stream = nullptr;
+        cublasHandle_t cublas = nullptr;
+        uint8_t* d_expert_cache = nullptr;
+        int vram_slots = 0;
+        int32_t* d_slot_of = nullptr;
+        uint32_t* d_hits = nullptr;
+        uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
+        cudaEvent_t ev_pp_copy[kPpStageBufs] = {nullptr, nullptr, nullptr};
+        cudaEvent_t ev_pp_used[kPpStageBufs] = {nullptr, nullptr, nullptr};
+        bool pp_slot_used[kPpStageBufs] = {false, false, false};
+        kernels::MoETile* d_moe_tiles[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
+        float* d_dsa_scores = nullptr;
+        float* d_moe_h = nullptr;
+        __half* d_moe_h_f16 = nullptr;
+        __half* d_exp_w_f16 = nullptr;
+        int32_t* d_pos = nullptr;
+        BatchPtrs ptrs{};
+        std::vector<void*> gpu_allocs;
+    };
+    StageCtx stages[2]{};
+    int n_stages = 1;
+    int split_block = 44;
+    int active_stage = 0;
+    bool p2p_ok = false;
+    cudaEvent_t ev_handoff_0 = nullptr;
+    float* h_handoff_R_pin = nullptr;
+    std::vector<int> moe_stage;   // [n_moe_total] -> 0 or 1
+    std::vector<int> gdp_stage;   // [n_gdp_layers] -> 0 or 1
+    std::vector<int> attn_stage;  // [n_attn_layers] -> 0 or 1
+
+    void save_stage_state(int s) {
+        auto& st = stages[s];
+        st.stream = stream; st.copy_stream = copy_stream; st.cublas = cublas;
+        st.d_expert_cache = d_expert_cache; st.d_slot_of = d_slot_of; st.d_hits = d_hits;
+        for (int b = 0; b < kPpStageBufs; ++b) {
+            st.d_pp_stage[b] = d_pp_stage[b];
+            st.ev_pp_copy[b] = ev_pp_copy[b];
+            st.ev_pp_used[b] = ev_pp_used[b];
+            st.pp_slot_used[b] = pp_slot_used[b];
+        }
+        for (int i = 0; i < kPpStageBufs + 1; ++i) st.d_moe_tiles[i] = d_moe_tiles[i];
+        st.d_dsa_scores = d_dsa_scores; st.d_moe_h = d_moe_h;
+        st.d_moe_h_f16 = d_moe_h_f16; st.d_exp_w_f16 = d_exp_w_f16; st.d_pos = d_pos;
+        st.ptrs = {
+            d_R, d_x, d_rx, d_sx, d_u, d_u2,
+            d_q, d_k, d_v, d_qc, d_kc, d_vc,
+            d_dec, d_beta, d_gate, d_gdp_o, d_gdp_on,
+            d_idx_qn, d_idx_qi, d_idx_k_tmp, d_idx_wi,
+            d_dsa_sel, d_ffn_h, d_router_logits,
+            d_top_idx, d_top_slot, d_top_w, d_latent, d_routed_lat, d_routed_lat_n, d_cpu_lat_sum,
+            d_x_f16, d_moe_x_f16, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w,
+            d_mtp_h, d_mtp_emb, d_mtp_cat, d_mtp_res
+        };
+    }
+
+    void bind_stage_state(int s) {
+        const auto& st = stages[s];
+        stream = st.stream; copy_stream = st.copy_stream; cublas = st.cublas;
+        d_expert_cache = st.d_expert_cache; d_slot_of = st.d_slot_of; d_hits = st.d_hits;
+        for (int b = 0; b < kPpStageBufs; ++b) {
+            d_pp_stage[b] = st.d_pp_stage[b];
+            ev_pp_copy[b] = st.ev_pp_copy[b];
+            ev_pp_used[b] = st.ev_pp_used[b];
+            pp_slot_used[b] = st.pp_slot_used[b];
+        }
+        for (int i = 0; i < kPpStageBufs + 1; ++i) d_moe_tiles[i] = st.d_moe_tiles[i];
+        d_dsa_scores = st.d_dsa_scores; d_moe_h = st.d_moe_h;
+        d_moe_h_f16 = st.d_moe_h_f16; d_exp_w_f16 = st.d_exp_w_f16; d_pos = st.d_pos;
+        const auto& p = st.ptrs;
+        d_R = p.d_R; d_x = p.d_x; d_rx = p.d_rx; d_sx = p.d_sx; d_u = p.d_u; d_u2 = p.d_u2;
+        d_q = p.d_q; d_k = p.d_k; d_v = p.d_v; d_qc = p.d_qc; d_kc = p.d_kc; d_vc = p.d_vc;
+        d_dec = p.d_dec; d_beta = p.d_beta; d_gate = p.d_gate; d_gdp_o = p.d_gdp_o; d_gdp_on = p.d_gdp_on;
+        d_idx_qn = p.d_idx_qn; d_idx_qi = p.d_idx_qi; d_idx_k_tmp = p.d_idx_k_tmp; d_idx_wi = p.d_idx_wi;
+        d_dsa_sel = p.d_dsa_sel; d_ffn_h = p.d_ffn_h; d_router_logits = p.d_router_logits;
+        d_top_idx = p.d_top_idx; d_top_slot = p.d_top_slot; d_top_w = p.d_top_w;
+        d_latent = p.d_latent; d_routed_lat = p.d_routed_lat; d_routed_lat_n = p.d_routed_lat_n;
+        d_cpu_lat_sum = p.d_cpu_lat_sum;
+        d_x_f16 = p.d_x_f16; d_moe_x_f16 = p.d_moe_x_f16; d_moe_y_f32 = p.d_moe_y_f32;
+        d_moe_tok_idx = p.d_moe_tok_idx; d_moe_tok_w = p.d_moe_tok_w;
+        if (s == n_stages - 1) {
+            d_mtp_h = p.d_mtp_h; d_mtp_emb = p.d_mtp_emb; d_mtp_cat = p.d_mtp_cat; d_mtp_res = p.d_mtp_res;
+        }
+    }
+
+    bool switch_stage(int s, std::string& err) {
+        if (n_stages <= 1) return true;
+        if (active_stage == s) return true;
+        save_stage_state(active_stage);
+        M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
+        bind_stage_state(s);
+        active_stage = s;
+        return true;
+    }
+
+    bool handoff_R_0_to_1(int T, std::string& err) {
+        if (n_stages <= 1) return true;
+        NvtxScope _nv_ho("GPU0_to_GPU1_Handoff_R");
+        const size_t bytes = (size_t)T * (size_t)cfg.wr_count * (size_t)cfg.dim * sizeof(float);
+        save_stage_state(0);
+        if (p2p_ok) {
+            M5_CUDA_CHECK(cudaMemcpyPeerAsync(stages[1].ptrs.d_R, stages[1].gpu_id,
+                                              stages[0].ptrs.d_R, stages[0].gpu_id,
+                                              bytes, stages[0].stream));
+            M5_CUDA_CHECK(cudaEventRecord(ev_handoff_0, stages[0].stream));
+            M5_CUDA_CHECK(cudaSetDevice(stages[1].gpu_id));
+            bind_stage_state(1);
+            active_stage = 1;
+            M5_CUDA_CHECK(cudaStreamWaitEvent(stages[1].stream, ev_handoff_0, 0));
+        } else {
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_handoff_R_pin, stages[0].ptrs.d_R, bytes,
+                                          cudaMemcpyDeviceToHost, stages[0].stream));
+            M5_CUDA_CHECK(cudaStreamSynchronize(stages[0].stream));
+            M5_CUDA_CHECK(cudaSetDevice(stages[1].gpu_id));
+            bind_stage_state(1);
+            active_stage = 1;
+            M5_CUDA_CHECK(cudaMemcpyAsync(stages[1].ptrs.d_R, h_handoff_R_pin, bytes,
+                                          cudaMemcpyHostToDevice, stages[1].stream));
+        }
+        return true;
+    }
     float* d_R = nullptr;                   // [T, WR, E]
     float* d_x = nullptr;                   // [T, E]
     float* d_rx = nullptr;                  // [T, E]
@@ -447,14 +573,23 @@ struct Mistral5Engine::Impl {
             cudaHostUnregister(h_ram_experts.data());
             ram_registered = false;
         }
-        for (int b = 0; b < kPpStageBufs; ++b) {
-            if (ev_pp_copy[b]) cudaEventDestroy(ev_pp_copy[b]);
-            if (ev_pp_used[b]) cudaEventDestroy(ev_pp_used[b]);
+        if (n_stages > 1) save_stage_state(active_stage);
+        if (ev_handoff_0) {
+            cudaSetDevice(stages[0].gpu_id);
+            cudaEventDestroy(ev_handoff_0);
         }
-        if (cublas) cublasDestroy(cublas);
-        if (copy_stream) cudaStreamDestroy(copy_stream);
-        if (stream) cudaStreamDestroy(stream);
-        for (void* p : gpu_allocs) cudaFree(p);
+        for (int s = 0; s < n_stages; ++s) {
+            cudaSetDevice(stages[s].gpu_id);
+            auto& st = stages[s];
+            for (int b = 0; b < kPpStageBufs; ++b) {
+                if (st.ev_pp_copy[b]) cudaEventDestroy(st.ev_pp_copy[b]);
+                if (st.ev_pp_used[b]) cudaEventDestroy(st.ev_pp_used[b]);
+            }
+            if (st.cublas) cublasDestroy(st.cublas);
+            if (st.copy_stream) cudaStreamDestroy(st.copy_stream);
+            if (st.stream) cudaStreamDestroy(st.stream);
+            for (void* p : st.gpu_allocs) cudaFree(p);
+        }
         for (void* p : pinned_allocs) cudaFreeHost(p);
     }
 
@@ -464,7 +599,7 @@ struct Mistral5Engine::Impl {
         void* raw = nullptr;
         M5_CUDA_CHECK(cudaMalloc(&raw, bytes));
         if (zero) M5_CUDA_CHECK(cudaMemset(raw, 0, bytes));
-        gpu_allocs.push_back(raw);
+        stages[active_stage].gpu_allocs.push_back(raw);
         ptr = static_cast<T*>(raw);
         return true;
     }
@@ -596,20 +731,49 @@ struct Mistral5Engine::Impl {
         opts = opt;
         auto t0 = std::chrono::steady_clock::now();
 
-        M5_CUDA_CHECK(cudaSetDevice(opts.gpu_id));
-        cudaDeviceProp prop{};
-        M5_CUDA_CHECK(cudaGetDeviceProperties(&prop, opts.gpu_id));
-        if (prop.major != 7 || prop.minor != 0) {
-            err = std::string("Refusing non-V100 GPU ") + std::to_string(opts.gpu_id) + ": " +
-                  prop.name + " (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
-                  "). Set CUDA_DEVICE_ORDER=PCI_BUS_ID and --gpu 0 for Tesla V100.";
-            return false;
+        const bool allow_any_gpu = (std::getenv("STRATA_ALLOW_ANY_GPU") != nullptr &&
+                                    std::getenv("STRATA_ALLOW_ANY_GPU")[0] == '1');
+        n_stages = (opts.gpu2_id >= 0 && opts.gpu2_id != opts.gpu_id) ? 2 : 1;
+        stages[0].gpu_id = opts.gpu_id;
+        stages[1].gpu_id = (n_stages == 2) ? opts.gpu2_id : opts.gpu_id;
+        active_stage = 0;
+
+        for (int s = 0; s < n_stages; ++s) {
+            M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
+            cudaDeviceProp prop{};
+            M5_CUDA_CHECK(cudaGetDeviceProperties(&prop, stages[s].gpu_id));
+            if (!allow_any_gpu && (prop.major != 7 || prop.minor != 0)) {
+                err = std::string("Refusing non-V100 GPU ") + std::to_string(stages[s].gpu_id) + ": " +
+                      prop.name + " (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
+                      "). Set CUDA_DEVICE_ORDER=PCI_BUS_ID for Tesla V100 (or STRATA_ALLOW_ANY_GPU=1).";
+                return false;
+            }
+            if (opts.verbose) {
+                std::fprintf(stderr, "[mistral5] Stage %d -> GPU %d: %s (sm_%d%d, %.2f GiB VRAM)\n",
+                             s, stages[s].gpu_id, prop.name, prop.major, prop.minor,
+                             (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
+            }
         }
-        if (opts.verbose) {
-            std::fprintf(stderr, "[mistral5] GPU %d: %s (sm_%d%d, %.2f GiB VRAM)\n",
-                         opts.gpu_id, prop.name, prop.major, prop.minor,
-                         (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
+        p2p_ok = false;
+        if (n_stages == 2) {
+            int can01 = 0;
+            cudaDeviceCanAccessPeer(&can01, stages[0].gpu_id, stages[1].gpu_id);
+            if (can01) {
+                M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
+                cudaError_t pe = cudaDeviceEnablePeerAccess(stages[1].gpu_id, 0);
+                if (pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled) {
+                    p2p_ok = true;
+                    cudaGetLastError();
+                } else {
+                    cudaGetLastError();
+                }
+            }
+            if (opts.verbose) {
+                std::fprintf(stderr, "[mistral5] 2-GPU Layer-Split: GPU %d -> GPU %d (P2P=%s)\n",
+                             stages[0].gpu_id, stages[1].gpu_id, p2p_ok ? "ON (cudaMemcpyPeerAsync)" : "OFF (pinned-host bounce)");
+            }
         }
+        M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
 
         use_gguf = (model_dir.size() >= 5 && model_dir.compare(model_dir.size() - 5, 5, ".gguf") == 0);
         SafetensorsStore st;
@@ -627,11 +791,62 @@ struct Mistral5Engine::Impl {
             if (!st.open_dir(model_dir, err)) return false;
         }
 
-        M5_CUDA_CHECK(cudaStreamCreate(&stream));
-        M5_CUDA_CHECK(cudaStreamCreate(&copy_stream));
-        M5_CUBLAS_CHECK(cublasCreate(&cublas));
-        M5_CUBLAS_CHECK(cublasSetStream(cublas, stream));
-        M5_CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_TENSOR_OP_MATH));
+        // Create streams & cuBLAS handle on each stage
+        for (int s = 0; s < n_stages; ++s) {
+            M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
+            M5_CUDA_CHECK(cudaStreamCreate(&stages[s].stream));
+            M5_CUDA_CHECK(cudaStreamCreate(&stages[s].copy_stream));
+            M5_CUBLAS_CHECK(cublasCreate(&stages[s].cublas));
+            M5_CUBLAS_CHECK(cublasSetStream(stages[s].cublas, stages[s].stream));
+            M5_CUBLAS_CHECK(cublasSetMathMode(stages[s].cublas, CUBLAS_TENSOR_OP_MATH));
+        }
+        M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
+        stream = stages[0].stream;
+        copy_stream = stages[0].copy_stream;
+        cublas = stages[0].cublas;
+
+        // Compute VRAM-balanced split_block for 2-GPU Layer-Split
+        if (n_stages == 1) {
+            split_block = (int)cfg.blocks.size();
+        } else if (opts.split_block > 0 && opts.split_block < (int)cfg.blocks.size()) {
+            split_block = opts.split_block;
+        } else {
+            // Balance total VRAM (dense + KV + Vision + LMHead + MTP + all experts) across GPU 0 and GPU 1
+            double best_diff = 1e30;
+            int best_sb = (int)cfg.blocks.size() / 2;
+            const double vis_gb = (opts.enable_vision && cfg.has_vision) ? 3.11 : 0.0;
+            const double lm_mtp_gb = 1.50 + ((opts.enable_mtp && cfg.has_mtp) ? 1.82 : 0.0);
+            for (int sb = 1; sb < (int)cfg.blocks.size(); ++sb) {
+                double g0 = vis_gb, g1 = lm_mtp_gb;
+                for (int bi = 0; bi < (int)cfg.blocks.size(); ++bi) {
+                    const auto& sp = cfg.blocks[(size_t)bi];
+                    double b_gb = 0.0;
+                    if (sp.mixer == 'M') b_gb += 0.116;
+                    else if (sp.mixer == '*') b_gb += 0.132;
+                    if (sp.ffn == 'E') b_gb += 1.653; // 0.059 dense + 1.594 experts
+                    else if (sp.ffn == '-') b_gb += 0.144;
+                    if (bi < sb) g0 += b_gb; else g1 += b_gb;
+                }
+                double diff = std::fabs(g0 - g1);
+                if (diff < best_diff) { best_diff = diff; best_sb = sb; }
+            }
+            split_block = best_sb;
+        }
+        gdp_stage.assign((size_t)cfg.n_gdp_layers, 0);
+        attn_stage.assign((size_t)cfg.n_attn_layers, 0);
+        for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+            int stg = (n_stages == 2 && (int)bi >= split_block) ? 1 : 0;
+            if (cfg.blocks[bi].gdp_idx >= 0) gdp_stage[(size_t)cfg.blocks[bi].gdp_idx] = stg;
+            if (cfg.blocks[bi].attn_idx >= 0) attn_stage[(size_t)cfg.blocks[bi].attn_idx] = stg;
+        }
+        if (n_stages == 2 && opts.verbose) {
+            int m0 = 0, m1 = 0;
+            for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+                if (cfg.blocks[bi].ffn == 'E') { if ((int)bi < split_block) ++m0; else ++m1; }
+            }
+            std::fprintf(stderr, "[mistral5] Layer-Split boundary: block %d / %zu (Stage 0: blocks 0..%d [%d MoE + Vision], Stage 1: blocks %d..%zu [%d MoE + MTP + LMHead])\n",
+                         split_block, cfg.blocks.size(), split_block - 1, m0, split_block, cfg.blocks.size() - 1, m1);
+        }
 
         cpu_pool = std::make_unique<Mxfp4CpuPool>(opts.cpu_threads);
         wave_copy_pool = std::make_unique<WaveCopyPool>(cpu_pool->num_threads());
@@ -683,14 +898,16 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        // 2. Upload top-level + per-block Dense weights to V100 GPU 0 in FP16/FP32.
+        // 2. Upload top-level + per-block Dense weights to Stage 0 / Stage 1 in FP16/FP32.
         std::vector<uint16_t> f16_scratch;
+        if (!switch_stage(n_stages - 1, err)) return false;
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
         if (!upload_f32_tensor(st, "norm.weight", d_out_norm, (size_t)E, err)) return false;
         if (!upload_f16_matrix(st, "output.weight", d_lm_head, (size_t)cfg.vocab_size * E, f16_scratch, err)) return false;
 
         blocks.resize(cfg.blocks.size());
         for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+            if (!switch_stage((n_stages == 2 && (int)bi >= split_block) ? 1 : 0, err)) return false;
             const auto& spec = cfg.blocks[bi];
             auto& bw = blocks[bi];
             std::string lp = "layers." + std::to_string(spec.safetensors_layer);
@@ -757,11 +974,12 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        // 2b. Load MTP dense weights (FP16) if enabled
+        // 2b. Load MTP dense weights (FP16) on Stage (n_stages - 1) if enabled
         auto has_tensor = [&](const std::string& k) -> bool {
             return use_gguf ? (gguf_reader.find(k) != nullptr) : (st.find(k) != nullptr);
         };
         if (opts.enable_mtp && cfg.has_mtp && has_tensor("mtp_linear.weight")) {
+            if (!switch_stage(n_stages - 1, err)) return false;
             mtp.loaded = true;
             mtp.moe_idx = cfg.n_moe_layers;
             mtp_max_verify = 1 + std::max(1, cfg.mtp_depth);
@@ -793,8 +1011,9 @@ struct Mistral5Engine::Impl {
             if (!upload_f16_matrix(st, mp + ".shared_experts.w2.weight", mtp.sh_w2, (size_t)E * FE, f16_scratch, err)) return false;
         }
 
-        // 2c. Load Pixtral Vision Encoder weights (FP16, ~3.08 GiB) if enabled
+        // 2c. Load Pixtral Vision Encoder weights (FP16, ~3.08 GiB) on Stage 0 if enabled
         if (opts.enable_vision && cfg.has_vision && has_tensor("vision_encoder.patch_conv.weight")) {
+            if (!switch_stage(0, err)) return false;
             vision.loaded = true;
             const int VD = cfg.vis_dim;
             const int VF = cfg.vis_ff;
@@ -824,11 +1043,12 @@ struct Mistral5Engine::Impl {
         f16_scratch.clear();
         f16_scratch.shrink_to_fit();
 
-        // 3. Allocate FP16 KV Cache (65536 ctx) + FP16 DSA Indexer K Cache + GDP states.
+        // 3. Allocate FP16 KV Cache (65536 ctx) + FP16 DSA Indexer K Cache + GDP states on their owning stage.
         kv_k.resize((size_t)cfg.n_attn_layers);
         kv_v.resize((size_t)cfg.n_attn_layers);
         idx_k.resize((size_t)cfg.n_attn_layers);
         for (int i = 0; i < cfg.n_attn_layers; ++i) {
+            if (!switch_stage(attn_stage[(size_t)i], err)) return false;
             if (!gpu_alloc(kv_k[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
             if (!gpu_alloc(kv_v[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
             if (!gpu_alloc(idx_k[i], (size_t)opts.max_ctx * ID, err, true)) return false;
@@ -840,6 +1060,7 @@ struct Mistral5Engine::Impl {
         gdp_v_hist.resize((size_t)cfg.n_gdp_layers);
         const int ht = std::max(1, CK - 1);
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
             size_t s_el = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
             if (!gpu_alloc(gdp_S[i], s_el, err, true)) return false;
             if (!gpu_alloc(gdp_q_hist[i], (size_t)ht * QK_DIM, err, true)) return false;
@@ -848,6 +1069,7 @@ struct Mistral5Engine::Impl {
             stats.vram_kv_state_bytes += (s_el + (size_t)ht * (QK_DIM + NH * QK_DIM + NH * V_DIM)) * sizeof(float);
         }
         if (mtp.loaded) {
+            if (!switch_stage(n_stages - 1, err)) return false;
             if (!gpu_alloc(mtp_kv_k, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
             if (!gpu_alloc(mtp_kv_v, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
             if (!gpu_alloc(mtp_idx_k, (size_t)opts.max_ctx * ID, err, true)) return false;
@@ -858,6 +1080,7 @@ struct Mistral5Engine::Impl {
             gdp_k_hist_snap.resize((size_t)cfg.n_gdp_layers);
             gdp_v_hist_snap.resize((size_t)cfg.n_gdp_layers);
             for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+                if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
                 size_t s_el = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
                 if (!gpu_alloc(gdp_S_snap[i], (size_t)mtp_max_verify * s_el, err, false)) return false;
                 if (!gpu_alloc(gdp_q_hist_snap[i], (size_t)mtp_max_verify * ht * QK_DIM, err, false)) return false;
@@ -867,56 +1090,15 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        // 4. Allocate activation + prefill workspaces.
+        // 4. Allocate activation + prefill workspaces on EACH stage (Stage 0 and Stage 1).
         const int T = max_batch_T;
-        if (!gpu_alloc(d_R, (size_t)T * WR * E, err)) return false;
-        if (!gpu_alloc(d_x, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_rx, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_sx, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_u, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_u2, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_q, (size_t)T * std::max(Q_DIM, QK_DIM), err)) return false;
-        if (!gpu_alloc(d_k, (size_t)T * (NH * QK_DIM), err)) return false;
-        if (!gpu_alloc(d_v, (size_t)T * (NH * V_DIM), err)) return false;
-        if (!gpu_alloc(d_qc, (size_t)T * QK_DIM, err)) return false;
-        if (!gpu_alloc(d_kc, (size_t)T * (NH * QK_DIM), err)) return false;
-        if (!gpu_alloc(d_vc, (size_t)T * (NH * V_DIM), err)) return false;
-        if (!gpu_alloc(d_dec, (size_t)T * cfg.gdp_v_heads, err)) return false;
-        if (!gpu_alloc(d_beta, (size_t)T * (NH * cfg.gdp_v_heads), err)) return false;
-        if (!gpu_alloc(d_gate, (size_t)T * V_DIM, err)) return false;
-        if (!gpu_alloc(d_gdp_o, (size_t)T * V_DIM, err)) return false;
-        if (!gpu_alloc(d_gdp_on, (size_t)T * V_DIM, err)) return false;
-        if (!gpu_alloc(d_idx_qn, (size_t)T * E, err)) return false;
-        if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
-        if (!gpu_alloc(d_idx_k_tmp, (size_t)T * ID, err)) return false;
-        if (!gpu_alloc(d_idx_wi, (size_t)T * IH, err)) return false;
-        if (!gpu_alloc(d_dsa_scores, (size_t)kDsaBatch * opts.max_ctx, err)) return false;
-        if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false;
-        if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
-        if (!gpu_alloc(d_router_logits, (size_t)T * NE, err)) return false;
-        if (!gpu_alloc(d_top_idx, (size_t)T * cfg.top_k, err)) return false;
-        if (!gpu_alloc(d_top_slot, (size_t)T * cfg.top_k, err)) return false;
-        if (!gpu_alloc(d_top_w, (size_t)T * cfg.top_k, err)) return false;
-        if (!gpu_alloc(d_latent, (size_t)T * LD, err)) return false;
-        // d_moe_h only needs max(16*K, T)*FE (16 MiB at T=1024 instead of 160 MiB!) because prefill TC runs 1 expert at a time
         const size_t moe_h_rows = std::max<size_t>((size_t)16 * cfg.top_k, (size_t)T);
-        if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
-        if (!gpu_alloc(d_routed_lat, (size_t)T * LD, err)) return false;
-        if (!gpu_alloc(d_routed_lat_n, (size_t)T * LD, err)) return false;
-        if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false;
-        if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;
-        if (!gpu_alloc(d_logits, (size_t)mtp_max_verify * cfg.vocab_size, err)) return false;
-        if (!gpu_alloc(d_pos, 1, err, true)) return false;
-        if (!gpu_alloc(d_argmax, (size_t)mtp_max_verify, err, true)) return false;
-        if (mtp.loaded) {
-            if (!gpu_alloc(d_mtp_h, (size_t)T * E, err)) return false;
-            if (!gpu_alloc(d_mtp_h_next, (size_t)E, err)) return false;
-            if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
-            if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
-            if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
-        }
+        w1_row_bytes = (size_t)(LD / 32) * 17;
+        w2_row_bytes = (size_t)(FE / 32) * 17;
+        w1_bytes = (size_t)FE * w1_row_bytes;
+        expert_bytes = w1_bytes + (size_t)LD * w2_row_bytes; // 3,342,336 B (3.1875 MiB)
 
-        // Pinned host buffers sized for kMaxSlabT (8192) (~98 MiB total) so adaptive slabs need zero host realloc!
+        // Pinned host buffers (shared across stages)
         if (!pin_alloc(h_emb_pin, (size_t)kMaxSlabT * E, err)) return false;
         if (!pin_alloc(h_top_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         if (!pin_alloc(h_top_slot_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
@@ -924,64 +1106,141 @@ struct Mistral5Engine::Impl {
         if (!pin_alloc(h_latent_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_cpu_lat_sum_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_argmax_pin, (size_t)mtp_max_verify, err)) return false;
+        if (!pin_alloc(h_moe_tok_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+        if (!pin_alloc(h_moe_tok_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+        for (int b = 0; b < kPpStageBufs; ++b) {
+            if (!pin_alloc(h_pp_stage_pin[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+        }
+        for (int s = 0; s < kPpStageBufs + 1; ++s) {
+            if (!pin_alloc(h_moe_tiles_pin[s], (size_t)kMaxMoETiles, err)) return false;
+        }
+        if (n_stages == 2 && !p2p_ok) {
+            if (!pin_alloc(h_handoff_R_pin, (size_t)kMaxSlabT * WR * E, err)) return false;
+        }
         h_cpu_job_outs.resize((size_t)T * cfg.top_k * LD);
         cpu_jobs.reserve((size_t)T * cfg.top_k);
 
-        // Inkling-2-Mini style 3-buffer PCIe staging ring + V100 Fused MXFP4 WMMA Grouped MoE buffers
-        w1_row_bytes = (size_t)(LD / 32) * 17;
-        w2_row_bytes = (size_t)(FE / 32) * 17;
-        w1_bytes = (size_t)FE * w1_row_bytes;
-        expert_bytes = w1_bytes + (size_t)LD * w2_row_bytes; // 3,342,336 B (3.1875 MiB)
-        for (int b = 0; b < kPpStageBufs; ++b) {
-            if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
-            if (!pin_alloc(h_pp_stage_pin[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
-            M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_copy[b], cudaEventDisableTiming));
-            M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_used[b], cudaEventDisableTiming));
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            if (!gpu_alloc(d_R, (size_t)T * WR * E, err)) return false;
+            if (!gpu_alloc(d_x, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_rx, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_sx, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_u, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_u2, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_q, (size_t)T * std::max(Q_DIM, QK_DIM), err)) return false;
+            if (!gpu_alloc(d_k, (size_t)T * (NH * QK_DIM), err)) return false;
+            if (!gpu_alloc(d_v, (size_t)T * (NH * V_DIM), err)) return false;
+            if (!gpu_alloc(d_qc, (size_t)T * QK_DIM, err)) return false;
+            if (!gpu_alloc(d_kc, (size_t)T * (NH * QK_DIM), err)) return false;
+            if (!gpu_alloc(d_vc, (size_t)T * (NH * V_DIM), err)) return false;
+            if (!gpu_alloc(d_dec, (size_t)T * cfg.gdp_v_heads, err)) return false;
+            if (!gpu_alloc(d_beta, (size_t)T * (NH * cfg.gdp_v_heads), err)) return false;
+            if (!gpu_alloc(d_gate, (size_t)T * V_DIM, err)) return false;
+            if (!gpu_alloc(d_gdp_o, (size_t)T * V_DIM, err)) return false;
+            if (!gpu_alloc(d_gdp_on, (size_t)T * V_DIM, err)) return false;
+            if (!gpu_alloc(d_idx_qn, (size_t)T * E, err)) return false;
+            if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
+            if (!gpu_alloc(d_idx_k_tmp, (size_t)T * ID, err)) return false;
+            if (!gpu_alloc(d_idx_wi, (size_t)T * IH, err)) return false;
+            if (!gpu_alloc(d_dsa_scores, (size_t)kDsaBatch * opts.max_ctx, err)) return false;
+            if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false;
+            if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
+            if (!gpu_alloc(d_router_logits, (size_t)T * NE, err)) return false;
+            if (!gpu_alloc(d_top_idx, (size_t)T * cfg.top_k, err)) return false;
+            if (!gpu_alloc(d_top_slot, (size_t)T * cfg.top_k, err)) return false;
+            if (!gpu_alloc(d_top_w, (size_t)T * cfg.top_k, err)) return false;
+            if (!gpu_alloc(d_latent, (size_t)T * LD, err)) return false;
+            if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
+            if (!gpu_alloc(d_routed_lat, (size_t)T * LD, err)) return false;
+            if (!gpu_alloc(d_routed_lat_n, (size_t)T * LD, err)) return false;
+            if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false;
+            if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;
+            if (!gpu_alloc(d_pos, 1, err, true)) return false;
+            for (int b = 0; b < kPpStageBufs; ++b) {
+                if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_copy[b], cudaEventDisableTiming));
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_used[b], cudaEventDisableTiming));
+                pp_slot_used[b] = false;
+            }
+            for (int ts = 0; ts < kPpStageBufs + 1; ++ts) {
+                if (!gpu_alloc(d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
+            }
+            if (!gpu_alloc(d_exp_w_f16, (size_t)FE * LD, err)) return false;
+            if (!gpu_alloc(d_moe_x_f16, (size_t)T * cfg.top_k * LD, err)) return false;
+            if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
+            if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
+            if (!gpu_alloc(d_moe_tok_idx, (size_t)T * cfg.top_k, err)) return false;
+            if (!gpu_alloc(d_moe_tok_w, (size_t)T * cfg.top_k, err)) return false;
+            if (s == 0 && n_stages == 2) {
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+            }
+            if (s == n_stages - 1) {
+                if (!gpu_alloc(d_logits, (size_t)mtp_max_verify * cfg.vocab_size, err)) return false;
+                if (!gpu_alloc(d_argmax, (size_t)mtp_max_verify, err, true)) return false;
+                if (mtp.loaded) {
+                    if (!gpu_alloc(d_mtp_h, (size_t)T * E, err)) return false;
+                    if (!gpu_alloc(d_mtp_h_next, (size_t)E, err)) return false;
+                    if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
+                    if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
+                    if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
+                }
+            }
+            save_stage_state(s);
         }
-        for (int s = 0; s < kPpStageBufs + 1; ++s) {
-            if (!gpu_alloc(d_moe_tiles[s], (size_t)kMaxMoETiles, err)) return false;
-            if (!pin_alloc(h_moe_tiles_pin[s], (size_t)kMaxMoETiles, err)) return false;
-        }
-        if (!gpu_alloc(d_exp_w_f16, (size_t)FE * LD, err)) return false;
-        if (!gpu_alloc(d_moe_x_f16, (size_t)T * cfg.top_k * LD, err)) return false;
-        if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
-        if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
-        if (!gpu_alloc(d_moe_tok_idx, (size_t)T * cfg.top_k, err)) return false;
-        if (!gpu_alloc(d_moe_tok_w, (size_t)T * cfg.top_k, err)) return false;
-        if (!pin_alloc(h_moe_tok_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
-        if (!pin_alloc(h_moe_tok_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+        if (!switch_stage(0, err)) return false;
+        base_ptrs = stages[0].ptrs;
 
-        // Snapshot base (1024-tok) device pointers for Phase-Split slab borrow/restore
-        base_ptrs = {
-            d_R, d_x, d_rx, d_sx, d_u, d_u2,
-            d_q, d_k, d_v, d_qc, d_kc, d_vc,
-            d_dec, d_beta, d_gate, d_gdp_o, d_gdp_on,
-            d_idx_qn, d_idx_qi, d_idx_k_tmp, d_idx_wi,
-            d_dsa_sel, d_ffn_h, d_router_logits,
-            d_top_idx, d_top_slot, d_top_w, d_latent, d_routed_lat, d_routed_lat_n, d_cpu_lat_sum,
-            d_x_f16, d_moe_x_f16, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w,
-            d_mtp_h, d_mtp_emb, d_mtp_cat, d_mtp_res
-        };
-
-        // 5. Strata 2-Tier MXFP4 Expert Cache: auto-size to remaining V100 32GB VRAM + Host RAM!
+        // 5. Strata 2-Tier MXFP4 Expert Cache: auto-size per GPU stage!
         n_moe_total = cfg.n_moe_layers + (mtp.loaded ? 1 : 0);
         const int total_experts = n_moe_total * NE;
-
-        size_t free_vram = 0, total_vram = 0;
-        M5_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-        size_t headroom = (size_t)(opts.vram_headroom_gb * (1024.0 * 1024.0 * 1024.0));
-        size_t target_cache = (opts.vram_cache_gb > 0.0)
-            ? (size_t)(opts.vram_cache_gb * (1024.0 * 1024.0 * 1024.0))
-            : (free_vram > headroom ? free_vram - headroom : 0);
-        if (target_cache > free_vram - (256ull << 20)) {
-            target_cache = free_vram > (256ull << 20) ? free_vram - (256ull << 20) : 0;
+        moe_stage.assign((size_t)n_moe_total, 0);
+        int stage_moe_layers[2] = {0, 0};
+        for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+            if (cfg.blocks[bi].ffn == 'E') {
+                int stg = (n_stages == 2 && (int)bi >= split_block) ? 1 : 0;
+                moe_stage[(size_t)cfg.blocks[bi].moe_idx] = stg;
+                ++stage_moe_layers[stg];
+            }
         }
-        vram_slots = (int)std::min<size_t>(target_cache / expert_bytes, (size_t)total_experts);
+        if (mtp.loaded) {
+            moe_stage[(size_t)mtp.moe_idx] = n_stages - 1;
+            ++stage_moe_layers[n_stages - 1];
+        }
+
+        vram_slots = 0;
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            size_t free_vram = 0, total_vram = 0;
+            M5_CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+            size_t headroom = (size_t)(opts.vram_headroom_gb * (1024.0 * 1024.0 * 1024.0));
+            // In 2-GPU mode, allow tighter headroom (512 MiB) if needed to reach 100% VRAM residency!
+            if (n_stages == 2 && headroom > (512ull << 20)) headroom = (512ull << 20);
+            size_t target_cache = (opts.vram_cache_gb > 0.0)
+                ? (size_t)(opts.vram_cache_gb * (1024.0 * 1024.0 * 1024.0))
+                : (free_vram > headroom ? free_vram - headroom : 0);
+            if (free_vram > (256ull << 20) && target_cache > free_vram - (256ull << 20)) {
+                target_cache = free_vram - (256ull << 20);
+            }
+            int stage_total_exp = stage_moe_layers[s] * NE;
+            int s_slots = (int)std::min<size_t>(target_cache / expert_bytes, (size_t)stage_total_exp);
+            stages[s].vram_slots = s_slots;
+            if (s_slots > 0) {
+                if (!gpu_alloc(d_expert_cache, (size_t)s_slots * expert_bytes, err)) return false;
+            }
+            if (!gpu_alloc(d_slot_of, (size_t)total_experts, err)) return false;
+            if (!gpu_alloc(d_hits, (size_t)total_experts, err, true)) return false;
+            save_stage_state(s);
+            vram_slots += s_slots;
+            if (n_stages == 2 && opts.verbose) {
+                std::fprintf(stderr, "[mistral5] Stage %d (GPU %d) Expert Cache: %.2f GiB (%d/%d = %.1f%%)\n",
+                             s, stages[s].gpu_id, (double)((size_t)s_slots * expert_bytes) / (1024.0 * 1024.0 * 1024.0),
+                             s_slots, stage_total_exp, 100.0 * s_slots / std::max(1, stage_total_exp));
+            }
+        }
+        if (!switch_stage(0, err)) return false;
         ram_slots = total_experts - vram_slots;
 
-        if (vram_slots > 0) {
-            if (!gpu_alloc(d_expert_cache, (size_t)vram_slots * expert_bytes, err)) return false;
-        }
         stats.vram_expert_cache_bytes = (size_t)vram_slots * expert_bytes;
         stats.vram_expert_slots = vram_slots;
         stats.total_experts = total_experts;
@@ -993,15 +1252,12 @@ struct Mistral5Engine::Impl {
             return false;
         }
         st.advise_dontneed();
-        // Reserve backup space at the tail of h_ram_experts for Phase-Split VRAM elasticity (up to 1200 tail VRAM slots = 3.74 GiB for 8K slabs)
-        phase_backup_cap = std::min(vram_slots / 3, 1200);
+        // Phase-Split tail backup only needed in single-GPU mode when experts overflow to Host RAM
+        phase_backup_cap = (n_stages == 1 && ram_slots > 0) ? std::min(vram_slots / 3, 1200) : 0;
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
         h_ram_experts.resize((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
         h_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
         h_ram_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
-
-        if (!gpu_alloc(d_slot_of, (size_t)total_experts, err)) return false;
-        if (!gpu_alloc(d_hits, (size_t)total_experts, err, true)) return false;
 
         if (opts.verbose) {
             std::fprintf(stderr,
@@ -1012,18 +1268,29 @@ struct Mistral5Engine::Impl {
                 (double)stats.vram_expert_cache_bytes / (1024.0 * 1024.0 * 1024.0),
                 vram_slots, total_experts, 100.0 * vram_slots / std::max(1, total_experts),
                 (double)stats.ram_expert_bytes / (1024.0 * 1024.0 * 1024.0), ram_slots);
-            std::fprintf(stderr, "[mistral5] Loading %d MXFP4 experts (V100 + Host RAM)...\n", total_experts);
+            std::fprintf(stderr, "[mistral5] Loading %d MXFP4 experts (%s)...\n",
+                         total_experts, n_stages == 2 ? "2x GPU Layer-Split + Host RAM" : "V100 + Host RAM");
         }
 
-        // Issue #16: 4-thread parallel MXFP4 packing + double-buffered pinned cudaMemcpyAsync into V100 VRAM & Host RAM!
-        int next_vram_slot = 0;
+        // Issue #16: 4-thread parallel MXFP4 packing + double-buffered pinned cudaMemcpyAsync into GPU(s) & Host RAM!
+        int next_vram_slot_s[2] = {0, 0};
+        int stage_layer_seen[2] = {0, 0};
         int next_ram_slot = 0;
-        const int base_per_layer = vram_slots / std::max(1, n_moe_total);
-        const int extra_layers = vram_slots % std::max(1, n_moe_total);
+        int base_per_layer_s[2] = {
+            stages[0].vram_slots / std::max(1, stage_moe_layers[0]),
+            (n_stages == 2) ? (stages[1].vram_slots / std::max(1, stage_moe_layers[1])) : 0
+        };
+        int extra_layers_s[2] = {
+            stages[0].vram_slots % std::max(1, stage_moe_layers[0]),
+            (n_stages == 2) ? (stages[1].vram_slots % std::max(1, stage_moe_layers[1])) : 0
+        };
         const int load_threads = std::max(1, cpu_pool->num_threads());
 
         auto load_moe_layer_experts = [&](int m, const std::string& lp) -> bool {
-            const int layer_vram = base_per_layer + (m < extra_layers ? 1 : 0);
+            const int stg = moe_stage[(size_t)m];
+            if (!switch_stage(stg, err)) return false;
+            const int lidx = stage_layer_seen[stg]++;
+            const int layer_vram = base_per_layer_s[stg] + (lidx < extra_layers_s[stg] ? 1 : 0);
             struct ExpPtrs {
                 const uint8_t* w1 = nullptr; const uint8_t* s1 = nullptr;
                 const uint8_t* w2 = nullptr; const uint8_t* s2 = nullptr;
@@ -1079,12 +1346,12 @@ struct Mistral5Engine::Impl {
                 }
                 for (auto& th : ths) th.join();
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for VRAM experts layer " + std::to_string(m); return false; }
-                int slot0 = next_vram_slot;
-                const int tail_start = vram_slots - phase_backup_cap;
+                int slot0 = next_vram_slot_s[stg];
+                const int tail_start = stages[stg].vram_slots - phase_backup_cap;
                 for (int i = 0; i < cnt; ++i) {
-                    int s = next_vram_slot++;
+                    int s = next_vram_slot_s[stg]++;
                     h_slot_of[(size_t)m][(size_t)(e0 + i)] = s;
-                    if (s >= tail_start) {
+                    if (phase_backup_cap > 0 && stg == 0 && s >= tail_start) {
                         int ti = s - tail_start;
                         phase_tail_owner[(size_t)ti] = {m, e0 + i};
                         std::memcpy(h_ram_experts.data() + (size_t)(ram_slots + ti) * expert_bytes,
@@ -1137,12 +1404,16 @@ struct Mistral5Engine::Impl {
         }
         st.advise_dontneed();
 
-        // Upload residency table d_slot_of [n_moe_total * NE].
+        // Upload residency table d_slot_of [n_moe_total * NE] to each stage.
         std::vector<int32_t> flat_slots((size_t)total_experts);
         for (int m = 0; m < n_moe_total; ++m) {
             std::memcpy(flat_slots.data() + (size_t)m * NE, h_slot_of[(size_t)m].data(), (size_t)NE * sizeof(int32_t));
         }
-        M5_CUDA_CHECK(cudaMemcpy(d_slot_of, flat_slots.data(), (size_t)total_experts * sizeof(int32_t), cudaMemcpyHostToDevice));
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaMemcpy(d_slot_of, flat_slots.data(), (size_t)total_experts * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+        if (!switch_stage(0, err)) return false;
 
         // Register a ~5.6 GiB prefix of h_ram_experts as pinned host memory (within ulimit -l = 8 GiB)
         // so those cold experts DMA directly on copy_stream without CPU memcpy!
@@ -1164,21 +1435,38 @@ struct Mistral5Engine::Impl {
                          phase_backup_cap);
         }
 
-        // Warmup cuBLAS Tensor Core GEMM once so first prefill doesn't pay lazy JIT latency.
+        // Warmup cuBLAS Tensor Core GEMM on each stage so first prefill doesn't pay lazy JIT latency.
         if (!blocks.empty() && blocks[0].gdp.wq) {
+            if (!switch_stage(0, err)) return false;
             cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream);
             linear_fp16(d_q, blocks[0].gdp.wq, d_x, 4, QK_DIM, E, err);
             cudaStreamSynchronize(stream);
+        }
+        if (n_stages > 1 && d_lm_head) {
+            if (!switch_stage(1, err)) return false;
+            cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream);
+            linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err);
+            cudaStreamSynchronize(stream);
+            if (!switch_stage(0, err)) return false;
         }
 
         auto t1 = std::chrono::steady_clock::now();
         if (opts.verbose) {
             double sec = std::chrono::duration<double>(t1 - t0).count();
-            std::fprintf(stderr, "[mistral5] Loaded in %.2fs. Ready on GPU %d (V100) [MTP=%s Vision=%s Graph=%s].\n",
-                         sec, opts.gpu_id,
-                         mtp.loaded ? "ON" : "OFF",
-                         vision.loaded ? "ON" : "OFF",
-                         opts.use_cuda_graph ? "ON" : "OFF");
+            if (n_stages > 1) {
+                std::fprintf(stderr, "[mistral5] Loaded in %.2fs. Ready on 2-GPU Layer-Split GPU %d+%d (split_block=%d P2P=%s) [MTP=%s Vision=%s Graph=%s].\n",
+                             sec, stages[0].gpu_id, stages[1].gpu_id, split_block,
+                             p2p_ok ? "ON" : "host-bounce",
+                             mtp.loaded ? "ON" : "OFF",
+                             vision.loaded ? "ON" : "OFF",
+                             opts.use_cuda_graph ? "ON" : "OFF");
+            } else {
+                std::fprintf(stderr, "[mistral5] Loaded in %.2fs. Ready on GPU %d (V100) [MTP=%s Vision=%s Graph=%s].\n",
+                             sec, opts.gpu_id,
+                             mtp.loaded ? "ON" : "OFF",
+                             vision.loaded ? "ON" : "OFF",
+                             opts.use_cuda_graph ? "ON" : "OFF");
+            }
         }
         return true;
     }
@@ -1186,6 +1474,8 @@ struct Mistral5Engine::Impl {
     void reset() {
         pos = 0;
         mtp_pos = 0;
+        prefix_valid = false;
+        std::string dummy_err;
         const int KV_DIM = cfg.n_kv_heads * cfg.head_dim;
         const int ID = cfg.dsa_head_dim;
         const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
@@ -1193,23 +1483,30 @@ struct Mistral5Engine::Impl {
         const int NH = cfg.gdp_num_householder;
         const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
         for (int i = 0; i < cfg.n_attn_layers; ++i) {
+            switch_stage(attn_stage[(size_t)i], dummy_err);
             cudaMemsetAsync(kv_k[i], 0, (size_t)opts.max_ctx * KV_DIM * sizeof(__half), stream);
             cudaMemsetAsync(kv_v[i], 0, (size_t)opts.max_ctx * KV_DIM * sizeof(__half), stream);
             cudaMemsetAsync(idx_k[i], 0, (size_t)opts.max_ctx * ID * sizeof(__half), stream);
         }
         if (mtp.loaded) {
+            switch_stage(n_stages - 1, dummy_err);
             cudaMemsetAsync(mtp_kv_k, 0, (size_t)opts.max_ctx * KV_DIM * sizeof(__half), stream);
             cudaMemsetAsync(mtp_kv_v, 0, (size_t)opts.max_ctx * KV_DIM * sizeof(__half), stream);
             cudaMemsetAsync(mtp_idx_k, 0, (size_t)opts.max_ctx * ID * sizeof(__half), stream);
         }
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            switch_stage(gdp_stage[(size_t)i], dummy_err);
             size_t s_el = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
             cudaMemsetAsync(gdp_S[i], 0, s_el * sizeof(float), stream);
             cudaMemsetAsync(gdp_q_hist[i], 0, (size_t)ht * QK_DIM * sizeof(float), stream);
             cudaMemsetAsync(gdp_k_hist[i], 0, (size_t)ht * NH * QK_DIM * sizeof(float), stream);
             cudaMemsetAsync(gdp_v_hist[i], 0, (size_t)ht * NH * V_DIM * sizeof(float), stream);
         }
-        cudaStreamSynchronize(stream);
+        for (int s = 0; s < n_stages; ++s) {
+            switch_stage(s, dummy_err);
+            cudaStreamSynchronize(stream);
+        }
+        switch_stage(0, dummy_err);
     }
 
     // Helper: capture a CUDA graph exec from a lambda emitting work on `stream`, then launch it once.
@@ -1247,18 +1544,20 @@ struct Mistral5Engine::Impl {
         const size_t kh_el = (size_t)ht * NH * QK_DIM;
         const size_t vh_el = (size_t)ht * NH * V_DIM;
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_S[i], gdp_S_snap[i] + (size_t)snap_idx * s_el, s_el * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_q_hist[i], gdp_q_hist_snap[i] + (size_t)snap_idx * qh_el, qh_el * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_k_hist[i], gdp_k_hist_snap[i] + (size_t)snap_idx * kh_el, kh_el * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_v_hist[i], gdp_v_hist_snap[i] + (size_t)snap_idx * vh_el, vh_el * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
+        if (!switch_stage(n_stages - 1, err)) return false;
         return true;
     }
 
     // Phase-Split VRAM Elasticity (Issue #18): temporarily borrow tail slots of d_expert_cache
     // to form a contiguous 4096- or 8192-token prefill slab with ZERO cudaMalloc and ZERO OOM risk!
     bool enter_prefill_slab(int target_T, std::string& err) {
-        if (target_T <= kBaseBatchT || phase_backup_cap <= 0) return true;
+        if (n_stages > 1 || target_T <= kBaseBatchT || phase_backup_cap <= 0) return true;
         target_T = std::min(target_T, kMaxSlabT);
         const int E = cfg.dim;
         const int WR = cfg.wr_count;
@@ -1469,8 +1768,12 @@ struct Mistral5Engine::Impl {
         const size_t vh_el = (size_t)ht * NH * V_DIM;
         const size_t per_layer = s_el + qh_el + kh_el + vh_el;
         prefix_gdp_blob.resize((size_t)cfg.n_gdp_layers * per_layer);
-        M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
             float* dst = prefix_gdp_blob.data() + (size_t)i * per_layer;
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_S[(size_t)i], s_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += s_el;
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_q_hist[(size_t)i], qh_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += qh_el;
@@ -1478,6 +1781,7 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_v_hist[(size_t)i], vh_el * sizeof(float), cudaMemcpyDeviceToHost));
         }
         if (mtp.loaded) {
+            if (!switch_stage(n_stages - 1, err)) return false;
             prefix_mtp_h.resize((size_t)cfg.dim);
             M5_CUDA_CHECK(cudaMemcpy(prefix_mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost));
         }
@@ -1500,6 +1804,7 @@ struct Mistral5Engine::Impl {
         const size_t vh_el = (size_t)ht * NH * V_DIM;
         const size_t per_layer = s_el + qh_el + kh_el + vh_el;
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
             const float* src = prefix_gdp_blob.data() + (size_t)i * per_layer;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_S[(size_t)i], src, s_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += s_el;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_q_hist[(size_t)i], src, qh_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += qh_el;
@@ -1507,6 +1812,7 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_v_hist[(size_t)i], src, vh_el * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
         if (mtp.loaded && prefix_mtp_h.size() == (size_t)cfg.dim) {
+            if (!switch_stage(n_stages - 1, err)) return false;
             M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_h, prefix_mtp_h.data(), (size_t)cfg.dim * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
         pos = prefix_pos;
@@ -1750,6 +2056,7 @@ struct Mistral5Engine::Impl {
             err = "context overflow: pos=" + std::to_string(pos) + " + T=" + std::to_string(T) + " > " + std::to_string(opts.max_ctx);
             return false;
         }
+        if (!switch_stage(0, err)) return false;
         const int E = cfg.dim;
         const int WR = cfg.wr_count;
         const int NE = cfg.n_experts;
@@ -1954,8 +2261,15 @@ struct Mistral5Engine::Impl {
             return true;
         };
 
-        // 2. Execute all 44 physical blocks.
+        // 2. Execute all 44 physical blocks (with 1 single d_R handoff at split_block in 2-GPU mode!).
         for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
+            if (n_stages == 2 && (int)bi == split_block) {
+                if (!handoff_R_0_to_1(T, err)) return false;
+                if (use_graph) {
+                    int32_t cur_p = pos;
+                    M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_p, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                }
+            }
             const auto& spec = cfg.blocks[bi];
             const auto& bw = blocks[bi];
 
@@ -2233,6 +2547,7 @@ struct Mistral5Engine::Impl {
                      std::vector<float>* draft_logits_out = nullptr) {
         if (!mtp.loaded) { err = "MTP not loaded"; return false; }
         if (start_mtp_pos + T > opts.max_ctx) { err = "MTP context overflow"; return false; }
+        if (!switch_stage(n_stages - 1, err)) return false;
 
         const int E = cfg.dim;
         const int NE = cfg.n_experts;
@@ -2449,6 +2764,7 @@ struct Mistral5Engine::Impl {
             err = "Pixtral Vision not loaded (pass --vision / enable_vision=true)";
             return false;
         }
+        if (!switch_stage(0, err)) return false;
         std::vector<float> patches;
         int gh = 0, gw = 0;
         if (!pixtral_preprocess_image(image_path, cfg, patches, gh, gw, err)) return false;
@@ -2568,7 +2884,7 @@ struct Mistral5Engine::Impl {
     }
 
     int rebalance_expert_cache() {
-        if (vram_slots <= 0 || ram_slots <= 0) return 0;
+        if (n_stages > 1 || vram_slots <= 0 || ram_slots <= 0) return 0;
         const int NE = cfg.n_experts;
         const int total = n_moe_total * NE;
         std::vector<uint32_t> hits((size_t)total);

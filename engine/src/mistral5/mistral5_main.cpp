@@ -16,8 +16,11 @@ static void print_usage(const char* prog) {
         "  --vision                Load Pixtral Vision encoder (FP16, ~3.08 GiB)\n"
         "  --max-tokens <N>        Tokens to generate (default: 64)\n"
         "  --ctx <N>               Max context length (default: 65536)\n"
-        "  --gpu <id>              CUDA device index (default: 0 = V100)\n"
         "  --vram-cache-gb <GB>    Expert cache size in GiB (0 = auto)\n"
+        "  --gpu <id>              CUDA device ID for Stage 0 (default: 0)\n"
+        "  --gpu2 <id>             CUDA device ID for Stage 1 (2-GPU layer-split; -1 = disabled)\n"
+        "  --gpus <id0,id1>        Shorthand for 2-GPU layer-split (e.g. --gpus 0,1)\n"
+        "  --split-block <N>       Block index starting Stage 1 (-1 = auto VRAM-balanced)\n"
         "  --cpu-threads <N>       CPU AVX2 worker threads (0 = auto)\n"
         "  --temp <T>              Sampling temperature (default: 0.0 greedy; serve default: 1.0)\n"
         "  --top-p <P>             Nucleus top-p (default: 1.0)\n"
@@ -61,6 +64,19 @@ int main(int argc, char** argv) {
         else if (a == "--max-tokens") gen.max_tokens = std::atoi(need("--max-tokens"));
         else if (a == "--ctx") opts.max_ctx = std::atoi(need("--ctx"));
         else if (a == "--gpu") opts.gpu_id = std::atoi(need("--gpu"));
+        else if (a == "--gpu2") opts.gpu2_id = std::atoi(need("--gpu2"));
+        else if (a == "--gpus") {
+            std::string s = need("--gpus");
+            size_t comma = s.find(',');
+            if (comma == std::string::npos) {
+                opts.gpu_id = std::atoi(s.c_str());
+                opts.gpu2_id = -1;
+            } else {
+                opts.gpu_id = std::atoi(s.substr(0, comma).c_str());
+                opts.gpu2_id = std::atoi(s.substr(comma + 1).c_str());
+            }
+        }
+        else if (a == "--split-block") opts.split_block = std::atoi(need("--split-block"));
         else if (a == "--vram-cache-gb") opts.vram_cache_gb = std::atof(need("--vram-cache-gb"));
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(need("--cpu-threads"));
         else if (a == "--temp") { gen.temperature = (float)std::atof(need("--temp")); temp_set = true; }

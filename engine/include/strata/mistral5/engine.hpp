@@ -10,7 +10,9 @@
 namespace strata::mistral5 {
 
 struct Mistral5Options {
-    int gpu_id = 0;                  // GPU 0: Tesla V100-PCIE-32GB (sm_70)
+    int gpu_id = 0;                  // GPU 0 (Stage 0): Tesla V100-PCIE-32GB (sm_70)
+    int gpu2_id = -1;                // GPU 1 (Stage 1) for 2-GPU layer-split (-1 = single GPU)
+    int split_block = -1;            // Block index where Stage 1 begins (-1 = auto VRAM-balanced split)
     int max_ctx = 65536;             // Target context length (FP16 KV + FP16 DSA K)
     int cpu_threads = 0;             // 0 = auto (physical cores)
     double vram_cache_gb = 0.0;      // 0 = auto-fill remaining V100 VRAM minus headroom
