@@ -1,0 +1,190 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::mistral5 {
+
+struct Mistral5Options {
+    int gpu_id = 0;                  // GPU 0: Tesla V100-PCIE-32GB (sm_70)
+    int max_ctx = 65536;             // Target context length (FP16 KV + FP16 DSA K)
+    int cpu_threads = 0;             // 0 = auto (physical cores)
+    double vram_cache_gb = 0.0;      // 0 = auto-fill remaining V100 VRAM minus headroom
+    double vram_headroom_gb = 1.5;   // Safety margin on V100 32GB
+    bool enable_mtp = true;          // Load MTP layer (FP16 dense + MXFP4 experts)
+    bool enable_vision = false;      // Load Pixtral Vision encoder (FP16, ~3.08 GiB)
+    bool use_cuda_graph = true;      // Capture CUDA Graphs for T=1 decode
+    bool mxfp4_split_half = false;   // false = OCP interleaved (2j, 2j+1); true = GGML split-half (j, j+16)
+    bool verbose = true;
+};
+
+struct Mistral5BlockSpec {
+    int block_idx = 0;        // 0..43
+    int safetensors_layer = 0;// layer index in consolidated-*.safetensors (e.g. 0, 1, 5, 7, ...)
+    char mixer = 0;           // 'M' (GDP), '*' (NoPE MQA+DSA), or 0 (none)
+    char ffn = 0;             // 'E' (Shortcut MoE), '-' (Dense FFN), or 0 (none)
+    int gdp_idx = -1;         // 0..31 if mixer == 'M'
+    int attn_idx = -1;        // 0..7  if mixer == '*'
+    int moe_idx = -1;         // 0..27 if ffn == 'E'
+    int dense_ffn_idx = -1;   // 0..3  if ffn == '-'
+};
+
+struct Mistral5Config {
+    int dim = 3072;
+    int n_layers = 72;
+    int head_dim = 256;
+    int hidden_dim = 12288;
+    int n_heads = 16;
+    int n_kv_heads = 1;
+    int vocab_size = 262144;
+    int max_position_embeddings = 1048576;
+    float norm_eps = 1e-5f;
+
+    // Wide Residual
+    int wr_count = 3;
+    float wr_max_forget = 0.1f;
+
+    // Gated DeltaProduct (GDP)
+    int gdp_qk_heads = 24;
+    int gdp_v_heads = 24;
+    int gdp_qk_head_dim = 128;
+    int gdp_v_head_dim = 64;
+    int gdp_conv_kernel = 4;
+    int gdp_num_householder = 3;
+    float gdp_decay_lower_bound = 0.0f; // >= 0 means no clamp (null in params.json)
+
+    // DSA Indexer
+    int dsa_top_k = 2048;
+    int dsa_n_heads = 4;
+    int dsa_head_dim = 128;
+    float dsa_norm_eps = 1e-6f;
+
+    // Latent Shortcut MoE
+    int n_experts = 512;
+    int top_k = 10;
+    int expert_hidden_dim = 4096;
+    int expert_latent_dim = 768;
+    int n_shared_experts = 1;
+    float routed_scale = 3.16f;
+    float sqrelu_clamp_scale = 16.0f;
+    bool router_bias_logit = false; // false = "score", true = "logit"
+
+    // MTP
+    bool has_mtp = true;
+    int mtp_depth = 3;
+
+    // Vision (Pixtral)
+    bool has_vision = true;
+    int vis_dim = 2048;
+    int vis_ff = 6144;
+    int vis_layers = 30;
+    int vis_heads = 16;
+    int vis_patch = 14;
+    int vis_spatial_merge = 2;
+    int vis_max_image_size = 1540;
+    float vis_rope_theta = 10000.0f;
+    int image_token_id = 10;
+    int image_break_token_id = 12;
+    int image_end_token_id = 13;
+
+    std::string hybrid_layer_pattern;
+    std::vector<Mistral5BlockSpec> blocks;
+    int n_gdp_layers = 0;
+    int n_attn_layers = 0;
+    int n_moe_layers = 0;
+    int n_dense_ffn_layers = 0;
+};
+
+struct Mistral5Stats {
+    size_t vram_dense_bytes = 0;
+    size_t vram_kv_state_bytes = 0;
+    size_t vram_expert_cache_bytes = 0;
+    size_t ram_expert_bytes = 0;
+    int vram_expert_slots = 0;
+    int total_experts = 0;
+    uint64_t expert_hits = 0;
+    uint64_t expert_misses = 0;
+    double prefill_ms = 0.0;
+    int prefill_tokens = 0;
+    double decode_ms = 0.0;
+    int decode_tokens = 0;
+    uint64_t mtp_proposed = 0;
+    uint64_t mtp_accepted = 0;
+};
+
+struct GenerateParams {
+    int max_tokens = 128;
+    float temperature = 0.0f; // 0 = greedy argmax; Mistral 5 recommended: temp=1.0, top_p=1.0, min_p=0.005
+    float top_p = 1.0f;
+    float min_p = 0.005f;     // Relative probability floor (p >= min_p * p_max)
+    int top_k = 0;            // 0 = disabled (recommended with min_p)
+    uint64_t seed = 42;
+    bool use_mtp = true;
+    int mtp_depth = 3;        // 1..3 speculative draft depth when use_mtp=true
+    bool stop_on_eos = true;
+};
+
+class Mistral5Engine {
+public:
+    Mistral5Engine();
+    ~Mistral5Engine();
+
+    Mistral5Engine(const Mistral5Engine&) = delete;
+    Mistral5Engine& operator=(const Mistral5Engine&) = delete;
+
+    bool load(const std::string& model_dir, const Mistral5Options& opts, std::string& err);
+    void reset();
+
+    // Forward pass returning host logits [vocab_size] for the last token.
+    bool prefill(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err, bool sync_mtp = true);
+    bool decode_one(int32_t token_id, std::vector<float>& logits_out, std::string& err);
+
+    // High-level text generation with streaming callback.
+    bool generate(const std::string& prompt,
+                  const GenerateParams& params,
+                  const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
+                  std::string& err);
+
+    // Multimodal generation with a Pixtral Vision input image (requires opts.enable_vision = true).
+    bool generate_with_image(const std::string& prompt,
+                             const std::string& image_path,
+                             const GenerateParams& params,
+                             const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
+                             std::string& err);
+
+    // Encode an image through Pixtral Vision (FP16) -> [hm * wm, dim] FP32 embeddings.
+    bool encode_image(const std::string& image_path,
+                      std::vector<float>& out_embeds,
+                      int& out_hm, int& out_wm,
+                      std::string& err);
+
+    // Promote hottest RAM experts into V100 VRAM cache using accumulated routing hit counts.
+    int rebalance_expert_cache();
+
+    // Thread-safe generation abort control (for HTTP/WebUI Stop button).
+    void request_stop();
+    void clear_stop();
+
+    // Tokenizer helpers
+    std::vector<int32_t> encode(const std::string& text, bool add_bos = true) const;
+    std::string decode(const std::vector<int32_t>& ids) const;
+    std::string decode_token(int32_t id) const;
+
+    const Mistral5Config& config() const;
+    Mistral5Stats stats() const;
+    int current_pos() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    bool run_decode_loop(std::vector<float>& logits,
+                         const GenerateParams& params,
+                         const std::function<void(int32_t, const std::string&)>& on_token,
+                         std::string& err);
+};
+
+} // namespace strata::mistral5

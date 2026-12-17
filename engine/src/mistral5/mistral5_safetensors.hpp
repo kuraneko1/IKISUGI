@@ -1,0 +1,512 @@
+#pragma once
+
+#include "strata/mistral5/engine.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace strata::mistral5 {
+
+// Minimal self-contained JSON value/parser for params.json, safetensors headers, and tekken.json.
+struct JsonVal {
+    enum Type { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } type = J_NULL;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JsonVal> arr;
+    std::unordered_map<std::string, JsonVal> obj;
+
+    bool has(const std::string& k) const { return type == J_OBJ && obj.find(k) != obj.end(); }
+    const JsonVal& operator[](const std::string& k) const {
+        static const JsonVal nil;
+        if (type != J_OBJ) return nil;
+        auto it = obj.find(k);
+        return it == obj.end() ? nil : it->second;
+    }
+    int as_int(int def = 0) const { return type == J_NUM ? static_cast<int>(num) : def; }
+    int64_t as_i64(int64_t def = 0) const { return type == J_NUM ? static_cast<int64_t>(num) : def; }
+    float as_float(float def = 0.0f) const { return type == J_NUM ? static_cast<float>(num) : def; }
+    bool as_bool(bool def = false) const { return type == J_BOOL ? b : def; }
+    std::string as_str(const std::string& def = "") const { return type == J_STR ? str : def; }
+};
+
+class JsonParser {
+    const char* s_;
+    size_t len_;
+    size_t p_ = 0;
+
+    void skip_ws() {
+        while (p_ < len_ && (s_[p_] == ' ' || s_[p_] == '\t' || s_[p_] == '\r' || s_[p_] == '\n')) ++p_;
+    }
+
+    bool parse_hex4(uint32_t& out) {
+        if (p_ + 4 > len_) return false;
+        out = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s_[p_++];
+            out <<= 4;
+            if (c >= '0' && c <= '9') out |= (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') out |= (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') out |= (uint32_t)(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    static void append_utf8(std::string& dst, uint32_t cp) {
+        if (cp < 0x80) {
+            dst.push_back((char)cp);
+        } else if (cp < 0x800) {
+            dst.push_back((char)(0xC0 | (cp >> 6)));
+            dst.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            dst.push_back((char)(0xE0 | (cp >> 12)));
+            dst.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            dst.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            dst.push_back((char)(0xF0 | (cp >> 18)));
+            dst.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            dst.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            dst.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    bool parse_string(std::string& out) {
+        if (p_ >= len_ || s_[p_] != '"') return false;
+        ++p_;
+        out.clear();
+        while (p_ < len_) {
+            char c = s_[p_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p_ >= len_) return false;
+                char e = s_[p_++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) return false;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p_ + 6 <= len_ && s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                            p_ += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo)) return false;
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: out.push_back(e); break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_value(JsonVal& v) {
+        skip_ws();
+        if (p_ >= len_) return false;
+        char c = s_[p_];
+        if (c == '"') {
+            v.type = JsonVal::J_STR;
+            return parse_string(v.str);
+        }
+        if (c == '{') {
+            v.type = JsonVal::J_OBJ;
+            ++p_;
+            skip_ws();
+            if (p_ < len_ && s_[p_] == '}') { ++p_; return true; }
+            while (p_ < len_) {
+                skip_ws();
+                std::string k;
+                if (!parse_string(k)) return false;
+                skip_ws();
+                if (p_ >= len_ || s_[p_] != ':') return false;
+                ++p_;
+                JsonVal child;
+                if (!parse_value(child)) return false;
+                v.obj.emplace(std::move(k), std::move(child));
+                skip_ws();
+                if (p_ < len_ && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < len_ && s_[p_] == '}') { ++p_; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            v.type = JsonVal::J_ARR;
+            ++p_;
+            skip_ws();
+            if (p_ < len_ && s_[p_] == ']') { ++p_; return true; }
+            while (p_ < len_) {
+                JsonVal child;
+                if (!parse_value(child)) return false;
+                v.arr.push_back(std::move(child));
+                skip_ws();
+                if (p_ < len_ && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < len_ && s_[p_] == ']') { ++p_; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == 't' && p_ + 4 <= len_ && std::memcmp(s_ + p_, "true", 4) == 0) {
+            v.type = JsonVal::J_BOOL; v.b = true; p_ += 4; return true;
+        }
+        if (c == 'f' && p_ + 5 <= len_ && std::memcmp(s_ + p_, "false", 5) == 0) {
+            v.type = JsonVal::J_BOOL; v.b = false; p_ += 5; return true;
+        }
+        if (c == 'n' && p_ + 4 <= len_ && std::memcmp(s_ + p_, "null", 4) == 0) {
+            v.type = JsonVal::J_NULL; p_ += 4; return true;
+        }
+        // Number
+        char* endp = nullptr;
+        v.num = std::strtod(s_ + p_, &endp);
+        if (endp == s_ + p_) return false;
+        v.type = JsonVal::J_NUM;
+        p_ = (size_t)(endp - s_);
+        return true;
+    }
+
+public:
+    JsonParser(const char* s, size_t len) : s_(s), len_(len) {}
+    bool parse(JsonVal& out) { return parse_value(out); }
+};
+
+inline bool parse_json_string(const std::string& text, JsonVal& out) {
+    JsonParser p(text.data(), text.size());
+    return p.parse(out);
+}
+
+inline bool parse_json_file(const std::string& path, JsonVal& out, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (!parse_json_string(buf, out)) { err = "invalid JSON in " + path; return false; }
+    return true;
+}
+
+// Parse hybrid_layer_pattern into physical blocks matching consolidated-*.safetensors layer indices.
+// In Mistral 5 Megatron checkpoints, each 'E' merges into the preceding 'M' or '*' layer index,
+// while standalone '-' has its own layer index.
+inline bool parse_mistral5_config_json(const JsonVal& root, Mistral5Config& cfg, std::string& err) {
+    (void)err;
+
+    cfg.dim = root["dim"].as_int(3072);
+    cfg.n_layers = root["n_layers"].as_int(72);
+    cfg.head_dim = root["head_dim"].as_int(256);
+    cfg.hidden_dim = root["hidden_dim"].as_int(12288);
+    cfg.n_heads = root["n_heads"].as_int(16);
+    cfg.n_kv_heads = root["n_kv_heads"].as_int(1);
+    cfg.vocab_size = root["vocab_size"].as_int(262144);
+    cfg.max_position_embeddings = root["max_position_embeddings"].as_int(1048576);
+    cfg.norm_eps = root["norm_eps"].as_float(1e-5f);
+    cfg.sqrelu_clamp_scale = root["squared_relu_tanh_clamp_scale"].as_float(16.0f);
+    cfg.hybrid_layer_pattern = root["hybrid_layer_pattern"].as_str();
+
+    if (root.has("residual") && root["residual"].has("wide_residual")) {
+        const auto& wr = root["residual"]["wide_residual"];
+        cfg.wr_count = wr["num_residuals"].as_int(3);
+        if (wr.has("retention")) cfg.wr_max_forget = wr["retention"]["max_forget"].as_float(0.1f);
+    }
+    if (root.has("gdp")) {
+        const auto& g = root["gdp"];
+        cfg.gdp_qk_heads = g["n_qk_heads"].as_int(24);
+        cfg.gdp_v_heads = g["n_v_heads"].as_int(24);
+        cfg.gdp_qk_head_dim = g["qk_head_dim"].as_int(128);
+        cfg.gdp_v_head_dim = g["v_head_dim"].as_int(64);
+        cfg.gdp_conv_kernel = g["conv_kernel_size"].as_int(4);
+        cfg.gdp_num_householder = g["num_householder"].as_int(3);
+        if (g.has("decay") && g["decay"].has("lower_bound") && g["decay"]["lower_bound"].type == JsonVal::J_NUM) {
+            cfg.gdp_decay_lower_bound = g["decay"]["lower_bound"].as_float(0.0f);
+        }
+    }
+    if (root.has("dsa")) {
+        const auto& d = root["dsa"];
+        cfg.dsa_top_k = d["topk"].as_int(2048);
+        cfg.dsa_n_heads = d["n_heads"].as_int(4);
+        cfg.dsa_head_dim = d["head_dim"].as_int(128);
+        cfg.dsa_norm_eps = d["norm_eps"].as_float(1e-6f);
+    }
+    if (root.has("moe")) {
+        const auto& m = root["moe"];
+        cfg.n_experts = m["num_experts"].as_int(512);
+        cfg.top_k = m["num_experts_per_tok"].as_int(10);
+        cfg.expert_hidden_dim = m["expert_hidden_dim"].as_int(4096);
+        cfg.expert_latent_dim = m["expert_latent_dim"].as_int(768);
+        cfg.n_shared_experts = m["num_shared_experts"].as_int(1);
+        cfg.routed_scale = m["routed_scale"].as_float(3.16f);
+        cfg.router_bias_logit = (m["router_bias_space"].as_str("score") == "logit");
+    }
+    if (root.has("mtp") && root["mtp"].type == JsonVal::J_OBJ) {
+        cfg.has_mtp = root["mtp"]["n_layers"].as_int(0) > 0;
+        cfg.mtp_depth = root["mtp"]["depth"].as_int(3);
+    }
+    if (root.has("vision_encoder") && root["vision_encoder"].type == JsonVal::J_OBJ) {
+        const auto& v = root["vision_encoder"];
+        cfg.has_vision = true;
+        cfg.vis_dim = v["hidden_size"].as_int(2048);
+        cfg.vis_ff = v["intermediate_size"].as_int(6144);
+        cfg.vis_layers = v["num_hidden_layers"].as_int(30);
+        cfg.vis_heads = v["num_attention_heads"].as_int(16);
+        cfg.vis_patch = v["patch_size"].as_int(14);
+        cfg.vis_spatial_merge = v["spatial_merge_size"].as_int(2);
+        cfg.vis_max_image_size = v["max_image_size"].as_int(1540);
+        cfg.vis_rope_theta = v["rope_theta"].as_float(10000.0f);
+        cfg.image_token_id = v["image_token_id"].as_int(10);
+        cfg.image_break_token_id = v["image_break_token_id"].as_int(12);
+        cfg.image_end_token_id = v["image_end_token_id"].as_int(13);
+    }
+
+    // Build physical block schedule from hybrid_layer_pattern.
+    cfg.blocks.clear();
+    cfg.n_gdp_layers = cfg.n_attn_layers = cfg.n_moe_layers = cfg.n_dense_ffn_layers = 0;
+    const std::string& pat = cfg.hybrid_layer_pattern;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == 'M' || c == '*') {
+            Mistral5BlockSpec b;
+            b.block_idx = (int)cfg.blocks.size();
+            b.safetensors_layer = (int)i;
+            b.mixer = c;
+            if (c == 'M') b.gdp_idx = cfg.n_gdp_layers++;
+            else b.attn_idx = cfg.n_attn_layers++;
+            if (i + 1 < pat.size() && pat[i + 1] == 'E') {
+                b.ffn = 'E';
+                b.moe_idx = cfg.n_moe_layers++;
+                ++i; // 'E' shares safetensors_layer with its preceding mixer
+            }
+            cfg.blocks.push_back(b);
+        } else if (c == '-') {
+            Mistral5BlockSpec b;
+            b.block_idx = (int)cfg.blocks.size();
+            b.safetensors_layer = (int)i;
+            b.mixer = 0;
+            b.ffn = '-';
+            b.dense_ffn_idx = cfg.n_dense_ffn_layers++;
+            cfg.blocks.push_back(b);
+        } else if (c == 'E') {
+            err = "unexpected standalone 'E' in hybrid_layer_pattern";
+            return false;
+        }
+    }
+    return !cfg.blocks.empty();
+}
+
+inline bool parse_mistral5_config(const std::string& model_dir, Mistral5Config& cfg, std::string& err) {
+    JsonVal root;
+    if (!parse_json_file(model_dir + "/params.json", root, err)) return false;
+    return parse_mistral5_config_json(root, cfg, err);
+}
+
+inline bool parse_mistral5_config_str(const std::string& json_str, Mistral5Config& cfg, std::string& err) {
+    JsonVal root;
+    if (!parse_json_string(json_str, root)) { err = "failed to parse params_json from GGUF"; return false; }
+    return parse_mistral5_config_json(root, cfg, err);
+}
+
+struct TensorEntry {
+    int shard_idx = -1;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    uint64_t byte_offset = 0; // absolute offset from start of mmap
+    uint64_t nbytes = 0;
+};
+
+// Zero-copy mmap multi-shard Safetensors reader.
+class SafetensorsStore {
+    struct MappedShard {
+        std::string path;
+        int fd = -1;
+        void* data = MAP_FAILED;
+        size_t size = 0;
+    };
+    std::vector<MappedShard> shards_;
+    std::unordered_map<std::string, TensorEntry> index_;
+
+public:
+    ~SafetensorsStore() { close(); }
+
+    void close() {
+        for (auto& s : shards_) {
+            if (s.data != MAP_FAILED && s.data != nullptr) munmap(s.data, s.size);
+            if (s.fd >= 0) ::close(s.fd);
+            s.data = MAP_FAILED;
+            s.fd = -1;
+        }
+        shards_.clear();
+        index_.clear();
+    }
+
+    bool open_dir(const std::string& dir, std::string& err) {
+        close();
+        namespace fs = std::filesystem;
+        std::vector<std::string> files;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            if (!e.is_regular_file()) continue;
+            std::string fn = e.path().filename().string();
+            if (fn.size() > 12 && fn.substr(fn.size() - 12) == ".safetensors") {
+                files.push_back(e.path().string());
+            }
+        }
+        std::sort(files.begin(), files.end());
+        if (files.empty()) { err = "no .safetensors files in " + dir; return false; }
+
+        for (size_t si = 0; si < files.size(); ++si) {
+            int fd = ::open(files[si].c_str(), O_RDONLY);
+            if (fd < 0) { err = "failed to open " + files[si]; return false; }
+            struct stat st{};
+            if (fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed " + files[si]; return false; }
+            void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED) { ::close(fd); err = "mmap failed " + files[si]; return false; }
+            shards_.push_back({files[si], fd, p, (size_t)st.st_size});
+
+            if ((size_t)st.st_size < 8) { err = "truncated safetensors " + files[si]; return false; }
+            uint64_t hlen = 0;
+            std::memcpy(&hlen, p, 8);
+            if (8 + hlen > (uint64_t)st.st_size) { err = "invalid header length in " + files[si]; return false; }
+
+            JsonVal hdr;
+            JsonParser parser(static_cast<const char*>(p) + 8, (size_t)hlen);
+            if (!parser.parse(hdr) || hdr.type != JsonVal::J_OBJ) {
+                err = "failed to parse safetensors header in " + files[si];
+                return false;
+            }
+            uint64_t base = 8 + hlen;
+            for (const auto& kv : hdr.obj) {
+                if (kv.first == "__metadata__") continue;
+                const auto& info = kv.second;
+                TensorEntry te;
+                te.shard_idx = (int)si;
+                te.dtype = info["dtype"].as_str();
+                const auto& sh = info["shape"];
+                for (const auto& d : sh.arr) te.shape.push_back(d.as_i64());
+                const auto& offs = info["data_offsets"];
+                if (offs.arr.size() != 2) continue;
+                uint64_t o0 = (uint64_t)offs.arr[0].as_i64();
+                uint64_t o1 = (uint64_t)offs.arr[1].as_i64();
+                te.byte_offset = base + o0;
+                te.nbytes = o1 - o0;
+                index_.emplace(kv.first, std::move(te));
+            }
+        }
+        return true;
+    }
+
+    bool has(const std::string& key) const { return index_.find(key) != index_.end(); }
+
+    const TensorEntry* find(const std::string& key) const {
+        auto it = index_.find(key);
+        return it == index_.end() ? nullptr : &it->second;
+    }
+
+    const uint8_t* ptr(const TensorEntry& te) const {
+        return static_cast<const uint8_t*>(shards_[te.shard_idx].data) + te.byte_offset;
+    }
+
+    const uint8_t* ptr(const std::string& key, TensorEntry* out_te = nullptr) const {
+        const TensorEntry* te = find(key);
+        if (!te) return nullptr;
+        if (out_te) *out_te = *te;
+        return ptr(*te);
+    }
+
+    // Advise kernel to drop clean page cache for shards after copying into GPU/RAM arenas.
+    void advise_dontneed() {
+        for (auto& s : shards_) {
+            if (s.data != MAP_FAILED && s.size > 0) {
+                (void)madvise(s.data, s.size, MADV_DONTNEED);
+                if (s.fd >= 0) (void)posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+
+    size_t num_tensors() const { return index_.size(); }
+};
+
+// Fast BF16 -> FP32 scalar conversion.
+inline float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// IEEE-754 F32 -> F16 (round-to-nearest-even) for host-side BF16 -> FP16 conversion.
+inline uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t exp = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31) {
+        return (uint16_t)(sign | 0x7BFFu); // clamp finite max 65504 to avoid Inf
+    }
+    if (new_exp <= 0) {
+        if (new_exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - new_exp);
+        uint32_t half_mant = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t half_bit = 1u << (shift - 1u);
+        if (rem > half_bit || (rem == half_bit && (half_mant & 1u))) ++half_mant;
+        return (uint16_t)(sign | half_mant);
+    }
+    uint32_t round_bit = 0x00001000u;
+    uint32_t rem = mant & 0x00001FFFu;
+    uint32_t hmant = mant >> 13;
+    if (rem > round_bit || (rem == round_bit && (hmant & 1u))) {
+        ++hmant;
+        if (hmant == 0x400u) {
+            hmant = 0;
+            ++new_exp;
+            if (new_exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)new_exp << 10) | hmant);
+}
+
+// Interleaved per-block MXFP4 layout: 17 bytes per 32 elements = [1B UE8M0 scale][16B packed FP4].
+// Exact same byte size as separate (weight + weight_scale), but keeps scale + nibbles in 1 cache line.
+inline void pack_mxfp4_matrix(uint8_t* dst,
+                              const uint8_t* w_nibbles,
+                              const uint8_t* w_scales,
+                              int rows,
+                              int cols) {
+    const int n_blocks = cols / 32;
+    const int row_nib_bytes = cols / 2;
+    uint8_t* out = dst;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* rn = w_nibbles + (size_t)r * row_nib_bytes;
+        const uint8_t* rs = w_scales + (size_t)r * n_blocks;
+        for (int b = 0; b < n_blocks; ++b) {
+            out[0] = rs[b];
+            std::memcpy(out + 1, rn + (size_t)b * 16, 16);
+            out += 17;
+        }
+    }
+}
+
+} // namespace strata::mistral5
