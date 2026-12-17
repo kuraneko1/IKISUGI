@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -32,7 +33,11 @@ class GgufReader {
         size_t done = 0;
         while (done < n) {
             ssize_t r = ::pread(fd, p + done, n - done, (off_t)(off + done));
-            if (r <= 0) return false;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
             done += (size_t)r;
         }
         off += n;
@@ -42,6 +47,7 @@ class GgufReader {
     static bool read_str(int fd, uint64_t& off, std::string& out) {
         uint64_t len = 0;
         if (!read_exact(fd, off, &len, 8)) return false;
+        if (len > (1ull << 30)) return false;
         out.resize((size_t)len);
         if (len > 0 && !read_exact(fd, off, out.data(), (size_t)len)) return false;
         return true;
@@ -162,7 +168,11 @@ public:
         size_t done = 0;
         while (done < e.nbytes) {
             ssize_t r = ::pread(fd_, p + done, (size_t)(e.nbytes - done), (off_t)(e.file_offset + done));
-            if (r <= 0) return false;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
             done += (size_t)r;
         }
         return true;

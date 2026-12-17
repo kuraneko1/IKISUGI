@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="500" viewBox="0 0 1280 500">
+  <rect width="1280" height="500" fill="#0f1117"/>
+  <style>
+    .title { font: bold 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #eceff4; }
+    .sub   { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #d8dee9; }
+    .lbl   { font: bold 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #eceff4; text-anchor: middle; }
+    .axis  { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #d8dee9; }
+    .grid  { stroke: #2e3440; stroke-dasharray: 4 4; stroke-width: 1; }
+  </style>
+
+  <!-- Panel A -->
+  <rect x="20" y="20" width="610" height="460" rx="8" fill="#161a23" stroke="#2e3440"/>
+  <text x="325" y="48" class="title" text-anchor="middle">Mistral 5 Nano (95B-A7B) Prefill on Tesla V100-32GB</text>
+  <text x="325" y="66" class="sub" text-anchor="middle">GGUF FP16 Dense + MXFP4 Experts, MTP=ON, Vision=ON (tok/s, higher is better)</text>
+
+  <!-- Grid A (y: 410 = 0, 110 = 500 -> 0.6 px per tok/s) -->
+  <line x1="75" y1="410" x2="605" y2="410" stroke="#4c566a"/>
+  <line x1="75" y1="350" x2="605" y2="350" class="grid"/><text x="68" y="354" class="axis" text-anchor="end">100</text>
+  <line x1="75" y1="290" x2="605" y2="290" class="grid"/><text x="68" y="294" class="axis" text-anchor="end">200</text>
+  <line x1="75" y1="230" x2="605" y2="230" class="grid"/><text x="68" y="234" class="axis" text-anchor="end">300</text>
+  <line x1="75" y1="170" x2="605" y2="170" class="grid"/><text x="68" y="174" class="axis" text-anchor="end">400</text>
+  <line x1="75" y1="110" x2="605" y2="110" class="grid"/><text x="68" y="114" class="axis" text-anchor="end">500</text>
+
+  <!-- 1K PCIe Gen3 x16 Floor line: 389.5 -> y = 410 - 389.5*0.6 = 176.3 -->
+  <line x1="75" y1="176" x2="605" y2="176" stroke="#a3be8c" stroke-dasharray="6 4" stroke-width="1.5"/>
+  <text x="600" y="169" class="axis" fill="#a3be8c" text-anchor="end">1K PCIe Floor (389.5 tok/s)</text>
+
+  <!-- Bars A: groups at x=120, 225, 330, 435, 540 -->
+  <!-- ~281: 42.8 / 68.2 / 93.5 -->
+  <rect x="88"  y="384" width="22" height="26" fill="#bf616a"/><text x="99"  y="379" class="lbl">43</text>
+  <rect x="112" y="369" width="22" height="41" fill="#ebcb8b"/><text x="123" y="364" class="lbl">68</text>
+  <rect x="136" y="354" width="22" height="56" fill="#88c0d0"/><text x="147" y="349" class="lbl">94</text>
+  <text x="123" y="430" class="axis" text-anchor="middle">~281 tok</text>
+
+  <!-- ~1117: 89.8 / 200.1 / 251.9 -->
+  <rect x="193" y="356" width="22" height="54" fill="#bf616a"/><text x="204" y="351" class="lbl">90</text>
+  <rect x="217" y="290" width="22" height="120" fill="#ebcb8b"/><text x="228" y="285" class="lbl">200</text>
+  <rect x="241" y="259" width="22" height="151" fill="#88c0d0"/><text x="252" y="254" class="lbl">252</text>
+  <text x="228" y="430" class="axis" text-anchor="middle">~1117 tok</text>
+
+  <!-- ~4096: 457.1 -->
+  <rect x="346" y="136" width="24" height="274" fill="#88c0d0"/><text x="358" y="130" class="lbl">457</text>
+  <text x="358" y="430" class="axis" text-anchor="middle">~4096 tok</text>
+
+  <!-- ~4423: 154.4 / 213.6 / 463.9 -->
+  <rect x="403" y="317" width="22" height="93" fill="#bf616a"/><text x="414" y="312" class="lbl">154</text>
+  <rect x="427" y="282" width="22" height="128" fill="#ebcb8b"/><text x="438" y="277" class="lbl">214</text>
+  <rect x="451" y="132" width="22" height="278" fill="#88c0d0"/><text x="462" y="126" class="lbl">464</text>
+  <text x="438" y="430" class="axis" text-anchor="middle">~4423 tok</text>
+
+  <!-- ~7350: 471.9 -->
+  <rect x="530" y="127" width="24" height="283" fill="#88c0d0"/><text x="542" y="121" class="lbl">472</text>
+  <text x="542" y="430" class="axis" text-anchor="middle">~7350 tok</text>
+
+  <!-- Legend A -->
+  <rect x="85" y="448" width="12" height="12" fill="#bf616a"/><text x="102" y="458" class="axis">Baseline (#17)</text>
+  <rect x="210" y="448" width="12" height="12" fill="#ebcb8b"/><text x="227" y="458" class="axis">Phase 0 (MTP TC + WavePool)</text>
+  <rect x="410" y="448" width="12" height="12" fill="#88c0d0"/><text x="427" y="458" class="axis">Phase 1+2 (Fused WMMA + Slab)</text>
+
+  <!-- Panel B -->
+  <rect x="650" y="20" width="610" height="460" rx="8" fill="#161a23" stroke="#2e3440"/>
+  <text x="955" y="48" class="title" text-anchor="middle">nsys Profile Breakdown (1K Chunk, V100 sm_70)</text>
+  <text x="955" y="66" class="sub" text-anchor="middle">Time in ms (lower is better; launches 49,656 -> 1,535 = 32.3x fewer)</text>
+
+  <!-- Grid B (y: 410 = 0 ms, 110 = 3000 ms -> 0.1 px per ms) -->
+  <line x1="710" y1="410" x2="1235" y2="410" stroke="#4c566a"/>
+  <line x1="710" y1="310" x2="1235" y2="310" class="grid"/><text x="703" y="314" class="axis" text-anchor="end">1000</text>
+  <line x1="710" y1="210" x2="1235" y2="210" class="grid"/><text x="703" y="214" class="axis" text-anchor="end">2000</text>
+  <line x1="710" y1="110" x2="1235" y2="110" class="grid"/><text x="703" y="114" class="axis" text-anchor="end">3000</text>
+
+  <!-- MoE Kernels: 1228 -> 381 -->
+  <rect x="735" y="287" width="28" height="123" fill="#d08770"/><text x="749" y="281" class="lbl">1228</text>
+  <rect x="767" y="372" width="28" height="38"  fill="#a3be8c"/><text x="781" y="366" class="lbl">381</text>
+  <text x="765" y="430" class="axis" text-anchor="middle">MoE Kernels</text>
+
+  <!-- GDP Scan: 531 -> 231 -->
+  <rect x="838" y="357" width="28" height="53" fill="#d08770"/><text x="852" y="351" class="lbl">531</text>
+  <rect x="870" y="387" width="28" height="23" fill="#a3be8c"/><text x="884" y="381" class="lbl">231</text>
+  <text x="868" y="430" class="axis" text-anchor="middle">GDP Scan (32L)</text>
+
+  <!-- API Launch: 817 -> 8.5 -->
+  <rect x="941" y="328" width="28" height="82" fill="#d08770"/><text x="955" y="322" class="lbl">817</text>
+  <rect x="973" y="408" width="28" height="2"  fill="#a3be8c"/><text x="987" y="402" class="lbl">8.5</text>
+  <text x="971" y="430" class="axis" text-anchor="middle">API Launch</text>
+
+  <!-- Total GPU Kernels: 2019 -> 919 -->
+  <rect x="1044" y="208" width="28" height="202" fill="#d08770"/><text x="1058" y="202" class="lbl">2019</text>
+  <rect x="1076" y="318" width="28" height="92"  fill="#a3be8c"/><text x="1090" y="312" class="lbl">919</text>
+  <text x="1074" y="430" class="axis" text-anchor="middle">Total GPU</text>
+
+  <!-- PCIe H2D Floor: 2839 -> 2818 -->
+  <rect x="1147" y="126" width="28" height="284" fill="#d08770"/><text x="1161" y="120" class="lbl">2839</text>
+  <rect x="1179" y="128" width="28" height="282" fill="#a3be8c"/><text x="1193" y="122" class="lbl">2818</text>
+  <text x="1177" y="430" class="axis" text-anchor="middle">PCIe H2D</text>
+
+  <!-- Legend B -->
+  <rect x="760" y="448" width="12" height="12" fill="#d08770"/><text x="777" y="458" class="axis">Phase 0 (Dequant + cuBLAS, 49,656 launches)</text>
+  <rect x="1045" y="448" width="12" height="12" fill="#a3be8c"/><text x="1062" y="458" class="axis">Phase 1+2 (Fused WMMA, 1,535)</text>
+</svg>

@@ -493,7 +493,7 @@ inline int run_http_server(Mistral5Engine& engine,
             bool has_img = !img_uri.empty() && vision_enabled && save_data_uri_to_tmp(img_uri, img_tmp_path);
 
             std::lock_guard<std::mutex> lk(eng_mu);
-            engine.reset();
+            if (has_img) engine.reset();
             engine.clear_stop();
             is_generating.store(true);
 

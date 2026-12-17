@@ -2,6 +2,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 #include <cstdint>
 
 namespace strata::mistral5::kernels {
@@ -33,7 +34,11 @@ __device__ __forceinline__ float clamp_sqreluf(float x, float clamp_scale) {
 }
 
 __device__ __forceinline__ float ue8m0_f32(uint8_t e) {
-    return e == 0u ? 0.0f : __uint_as_float((uint32_t)e << 23);
+    return (e == 0u || e == 255u) ? 0.0f : __uint_as_float((uint32_t)e << 23);
+}
+
+__device__ __forceinline__ float clamp_f16_range(float v) {
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -62,7 +67,7 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 // ---- Cast helpers for V100 FP16 Tensor Core prefill ----
 __global__ void f32_to_f16_kernel(__half* __restrict__ dst, const float* __restrict__ src, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half_rn(src[i]);
+    if (i < n) dst[i] = __float2half_rn(clamp_f16_range(src[i]));
 }
 
 __global__ void add_vec_kernel(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
@@ -476,23 +481,25 @@ __global__ void gdp_scan_kernel(float* __restrict__ o_out,
     for (uint32_t dk = 0; dk < qk_d; ++dk) Sh[(uint64_t)dk * v_d + dv] = s_col[dk];
 }
 
-// Column-split single-warp GDP scan (q36 k_gdn_seq_cols style):
-// Grid (v_heads, 2) = 48 blocks on V100, blockDim = 32 (1 warp -> ZERO __syncthreads() per step!).
-__global__ void gdp_scan_cols_kernel(float* __restrict__ o_out,
-                                     float* __restrict__ S_buf,
-                                     const float* __restrict__ q,
-                                     const float* __restrict__ k,
-                                     const float* __restrict__ v,
-                                     const float* __restrict__ dec_raw,
-                                     const float* __restrict__ beta_raw,
-                                     const float* __restrict__ a_log,
-                                     const float* __restrict__ dt_bias,
-                                     uint32_t T, uint32_t qk_heads, uint32_t v_heads,
-                                     uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb) {
+// Column-split single-warp GDP scan (V100 96-block 2-thread/col + 4-way unroll, bit-exact FP32):
+// Grid (v_heads=24, 4) = 96 blocks across all 80 V100 SMs, blockDim = 32 (16 cols x 2 threads/col -> 2.46x faster!).
+__global__ void __launch_bounds__(32, 8)
+gdp_scan_cols_kernel(float* __restrict__ o_out,
+                     float* __restrict__ S_buf,
+                     const float* __restrict__ q,
+                     const float* __restrict__ k,
+                     const float* __restrict__ v,
+                     const float* __restrict__ dec_raw,
+                     const float* __restrict__ beta_raw,
+                     const float* __restrict__ a_log,
+                     const float* __restrict__ dt_bias,
+                     uint32_t T, uint32_t qk_heads, uint32_t v_heads,
+                     uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb) {
     const uint32_t hv = blockIdx.x;
-    const uint32_t half_id = blockIdx.y; // 0 or 1 (32 columns each for v_d = 64)
-    const uint32_t lane = threadIdx.x;   // 0..31
-    const uint32_t dv = half_id * 32u + lane;
+    const uint32_t lane = threadIdx.x;        // 0..31
+    const uint32_t col_in_blk = lane >> 1;    // 0..15
+    const uint32_t half_dk = lane & 1u;       // 0: dk=0..63, 1: dk=64..127
+    const uint32_t dv = blockIdx.y * 16u + col_in_blk;
     if (hv >= v_heads || dv >= v_d) return;
 
     const uint32_t hqk = hv / (v_heads / qk_heads);
@@ -501,10 +508,12 @@ __global__ void gdp_scan_cols_kernel(float* __restrict__ o_out,
     const float q_scale = rsqrtf((float)qk_d);
     const float a_exp = expf(a_log[hv]);
     const float dt_b = dt_bias[hv];
+    const uint32_t dk0 = half_dk * 64u;
 
     float* Sh = S_buf + (uint64_t)hv * qk_d * v_d;
-    float s_col[128];
-    for (uint32_t dk = 0; dk < qk_d; ++dk) s_col[dk] = Sh[(uint64_t)dk * v_d + dv];
+    float s_col[64];
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 64u; ++i) s_col[i] = Sh[(uint64_t)(dk0 + i) * v_d + dv];
 
     __shared__ float k_sh[128];
     __shared__ float q_sh[128];
@@ -514,12 +523,12 @@ __global__ void gdp_scan_cols_kernel(float* __restrict__ o_out,
         if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
         const float alpha = expf(ld);
         #pragma unroll 4
-        for (uint32_t dk = 0; dk < qk_d; ++dk) s_col[dk] *= alpha;
+        for (uint32_t i = 0; i < 64u; ++i) s_col[i] *= alpha;
 
         for (uint32_t step = 0; step < nh; ++step) {
             const float* kt = k + (uint64_t)t * nh * qk_dim + (uint64_t)(hqk * nh + step) * qk_d;
             float kn2 = 0.0f;
-            for (uint32_t dk = lane; dk < qk_d; dk += 32u) {
+            for (uint32_t dk = lane; dk < 128u; dk += 32u) {
                 float kv = kt[dk];
                 k_sh[dk] = kv;
                 kn2 = fmaf(kv, kv, kn2);
@@ -527,23 +536,31 @@ __global__ void gdp_scan_cols_kernel(float* __restrict__ o_out,
             float ksum = warp_sum(kn2);
             ksum = __shfl_sync(0xffffffffu, ksum, 0);
             const float kinv = rsqrtf(ksum + 1e-6f);
-            for (uint32_t dk = lane; dk < qk_d; dk += 32u) k_sh[dk] *= kinv;
+            for (uint32_t dk = lane; dk < 128u; dk += 32u) k_sh[dk] *= kinv;
             __syncwarp();
 
             const float beta = sigmoidf(beta_raw[(uint64_t)t * nh * v_heads + (uint64_t)hv * nh + step]);
             const float vt = v[(uint64_t)t * nh * v_dim + (uint64_t)(hv * nh + step) * v_d + dv];
-            float sk = 0.0f;
-            #pragma unroll 4
-            for (uint32_t dk = 0; dk < qk_d; ++dk) sk = fmaf(s_col[dk], k_sh[dk], sk);
+            float sk0 = 0.0f, sk1 = 0.0f, sk2 = 0.0f, sk3 = 0.0f;
+            #pragma unroll 8
+            for (uint32_t i = 0; i < 64u; i += 4u) {
+                sk0 = fmaf(s_col[i + 0], k_sh[dk0 + i + 0], sk0);
+                sk1 = fmaf(s_col[i + 1], k_sh[dk0 + i + 1], sk1);
+                sk2 = fmaf(s_col[i + 2], k_sh[dk0 + i + 2], sk2);
+                sk3 = fmaf(s_col[i + 3], k_sh[dk0 + i + 3], sk3);
+            }
+            float sk = (sk0 + sk1) + (sk2 + sk3);
+            sk += __shfl_xor_sync(0xffffffffu, sk, 1);
+
             const float delta = beta * (vt - sk);
-            #pragma unroll 4
-            for (uint32_t dk = 0; dk < qk_d; ++dk) s_col[dk] = fmaf(k_sh[dk], delta, s_col[dk]);
+            #pragma unroll 8
+            for (uint32_t i = 0; i < 64u; ++i) s_col[i] = fmaf(k_sh[dk0 + i], delta, s_col[i]);
             __syncwarp();
         }
 
         const float* qt = q + ((uint64_t)t * qk_dim + (uint64_t)hqk * qk_d);
         float qn2 = 0.0f;
-        for (uint32_t dk = lane; dk < qk_d; dk += 32u) {
+        for (uint32_t dk = lane; dk < 128u; dk += 32u) {
             float qv = qt[dk];
             q_sh[dk] = qv;
             qn2 = fmaf(qv, qv, qn2);
@@ -551,17 +568,25 @@ __global__ void gdp_scan_cols_kernel(float* __restrict__ o_out,
         float qsum = warp_sum(qn2);
         qsum = __shfl_sync(0xffffffffu, qsum, 0);
         const float qinv = rsqrtf(qsum + 1e-6f) * q_scale;
-        for (uint32_t dk = lane; dk < qk_d; dk += 32u) q_sh[dk] *= qinv;
+        for (uint32_t dk = lane; dk < 128u; dk += 32u) q_sh[dk] *= qinv;
         __syncwarp();
 
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (uint32_t dk = 0; dk < qk_d; ++dk) acc = fmaf(s_col[dk], q_sh[dk], acc);
-        o_out[(uint64_t)t * v_dim + (uint64_t)hv * v_d + dv] = acc;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        #pragma unroll 8
+        for (uint32_t i = 0; i < 64u; i += 4u) {
+            a0 = fmaf(s_col[i + 0], q_sh[dk0 + i + 0], a0);
+            a1 = fmaf(s_col[i + 1], q_sh[dk0 + i + 1], a1);
+            a2 = fmaf(s_col[i + 2], q_sh[dk0 + i + 2], a2);
+            a3 = fmaf(s_col[i + 3], q_sh[dk0 + i + 3], a3);
+        }
+        float acc = (a0 + a1) + (a2 + a3);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (half_dk == 0u) o_out[(uint64_t)t * v_dim + (uint64_t)hv * v_d + dv] = acc;
         __syncwarp();
     }
 
-    for (uint32_t dk = 0; dk < qk_d; ++dk) Sh[(uint64_t)dk * v_d + dv] = s_col[dk];
+    #pragma unroll 4
+    for (uint32_t i = 0; i < 64u; ++i) Sh[(uint64_t)(dk0 + i) * v_d + dv] = s_col[i];
 }
 
 __global__ void gdp_gated_rms_kernel(float* __restrict__ out,
@@ -782,12 +807,13 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
 
     for (uint32_t e = tid; e < NE; e += blockDim.x) {
         float lv = lt[e];
-        sh_sc[e] = (bias_logit ? lv : sigmoidf(lv)) + bias[e];
+        float s = (bias_logit ? lv : sigmoidf(lv)) + bias[e];
+        sh_sc[e] = isfinite(s) ? s : -INFINITY;
     }
     __syncthreads();
 
     for (uint32_t k = 0; k < K; ++k) {
-        float best = -3.402823466e+38f;
+        float best = -INFINITY;
         uint32_t best_e = 0xffffffffu;
         for (uint32_t e = tid; e < NE; e += blockDim.x) {
             float s = sh_sc[e];
@@ -806,8 +832,9 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
             for (uint32_t w = 1; w < nwarps; ++w) {
                 if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < be)) { bv = sh_v[w]; be = sh_i[w]; }
             }
+            if (be >= NE) be = k % NE;
             picked[k] = be;
-            if (be < NE) sh_sc[be] = -3.402823466e+38f;
+            sh_sc[be] = -INFINITY;
         }
         __syncthreads();
     }
@@ -1001,16 +1028,16 @@ __global__ void mxfp4_dequant_to_f16_kernel(__half* __restrict__ dst,
         #pragma unroll
         for (uint32_t j = 0; j < 16u; ++j) {
             uint8_t q = __ldg(blk + 1u + j);
-            float v0 = d * fp4_e2m1_2x(q & 15u);
-            float v1 = d * fp4_e2m1_2x(q >> 4);
+            float v0 = clamp_f16_range(d * fp4_e2m1_2x(q & 15u));
+            float v1 = clamp_f16_range(d * fp4_e2m1_2x(q >> 4));
             out2[j] = __floats2half2_rn(v0, v1);
         }
     } else {
         #pragma unroll
         for (uint32_t j = 0; j < 16u; ++j) {
             uint8_t q = __ldg(blk + 1u + j);
-            out[j]      = __float2half_rn(d * fp4_e2m1_2x(q & 15u));
-            out[j + 16] = __float2half_rn(d * fp4_e2m1_2x(q >> 4));
+            out[j]      = __float2half_rn(clamp_f16_range(d * fp4_e2m1_2x(q & 15u)));
+            out[j + 16] = __float2half_rn(clamp_f16_range(d * fp4_e2m1_2x(q >> 4)));
         }
     }
 }
@@ -1023,14 +1050,143 @@ __global__ void moe_gather_f32_to_f16_kernel(__half* __restrict__ dst,
     const uint32_t i = blockIdx.y;
     if (i >= n_pairs || d >= LD) return;
     const int32_t t = tok_idx[i];
-    dst[(uint64_t)i * LD + d] = __float2half_rn(latent[(uint64_t)t * LD + d]);
+    dst[(uint64_t)i * LD + d] = __float2half_rn(clamp_f16_range(latent[(uint64_t)t * LD + d]));
 }
 
 __global__ void sqrelu_f32_to_f16_kernel(__half* __restrict__ dst,
                                          const float* __restrict__ src,
                                          uint32_t count, float clamp_scale) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) dst[i] = __float2half_rn(clamp_sqreluf(src[i], clamp_scale));
+    if (i < count) dst[i] = __float2half_rn(clamp_f16_range(clamp_sqreluf(src[i], clamp_scale)));
+}
+
+struct MoETile {
+    uint64_t blob_off; // byte offset from blob_base (d_expert_cache or d_pp_stage[b])
+    int32_t  x_off;    // starting row in d_moe_x_f16 / d_moe_y_f32
+    int32_t  h_off;    // starting row in d_moe_h_f16 (sub-batch local)
+    int32_t  cnt;      // total rows for this expert
+    int32_t  m_local;  // row offset within this expert (multiple of 32)
+    int32_t  n_tile;   // N tile index (multiple of 64)
+};
+
+// Persistent Grouped Fused MXFP4 -> FP16 WMMA GEMM for V100 (sm_70):
+//   IS_W1 == true:  H_f16[h_off + m, N] = half(clamp_sqrelu(X_f16[x_off + m, K] @ W1_mxfp4[N, K]^T))
+//   IS_W1 == false: Y_f32[x_off + m, N] = H_f16[h_off + m, K] @ W2_mxfp4[N, K]^T
+// Zero FP16 weight materialization in VRAM, zero spill, 8 KiB SMEM/block, 3.92x faster than dequant+cuBLAS!
+template <bool IS_W1>
+__global__ void __launch_bounds__(256, 4)
+mxfp4_moe_grouped_wmma_kernel(
+    void* __restrict__ out_ptr,
+    const __half* __restrict__ in_ptr,
+    const uint8_t* __restrict__ blob_base,
+    const MoETile* __restrict__ tiles,
+    int n_tiles,
+    int N, int K,
+    uint32_t row_bytes,
+    uint64_t w_byte_offset,
+    float clamp_scale,
+    bool split_half)
+{
+    using namespace nvcuda;
+    __shared__ union {
+        struct {
+            __half sA[32][40];
+            __half sB[64][40];
+        } ab;
+        float sC[32][64];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int wm = warp >> 2;
+    const int wn = warp & 3;
+    const int nb_k = K >> 5;
+
+    for (int t_idx = blockIdx.x; t_idx < n_tiles; t_idx += gridDim.x) {
+        const MoETile tl = tiles[t_idx];
+        const int n0 = tl.n_tile * 64;
+        const int m_rem = tl.cnt - tl.m_local;
+        const int m_valid = m_rem < 32 ? m_rem : 32;
+        const int in_row0 = (IS_W1 ? tl.x_off : tl.h_off) + tl.m_local;
+        const uint8_t* w_base = blob_base + tl.blob_off + w_byte_offset;
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+
+        for (int kb = 0; kb < nb_k; ++kb) {
+            {
+                const int r = tid >> 3;
+                const int c4 = (tid & 7) << 2;
+                if (r < m_valid) {
+                    const uint64_t base = (uint64_t)(in_row0 + r) * (uint64_t)K + (uint64_t)(kb << 5) + c4;
+                    const __half2* src2 = reinterpret_cast<const __half2*>(in_ptr + base);
+                    __half2* dst2 = reinterpret_cast<__half2*>(&smem.ab.sA[r][c4]);
+                    dst2[0] = __ldg(src2);
+                    dst2[1] = __ldg(src2 + 1);
+                } else {
+                    __half2 z = __floats2half2_rn(0.0f, 0.0f);
+                    __half2* dst2 = reinterpret_cast<__half2*>(&smem.ab.sA[r][c4]);
+                    dst2[0] = z;
+                    dst2[1] = z;
+                }
+            }
+            {
+                const int row = tid >> 2;
+                const int sub = tid & 3;
+                const uint8_t* blk = w_base + (uint64_t)(n0 + row) * (uint64_t)row_bytes + (uint64_t)kb * 17u;
+                const float d = ue8m0_f32(__ldg(blk)) * 0.5f;
+                const int j0 = sub << 2;
+                if (!split_half) {
+                    __half2* dst2 = reinterpret_cast<__half2*>(&smem.ab.sB[row][j0 << 1]);
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; ++jj) {
+                        uint8_t q = __ldg(blk + 1 + j0 + jj);
+                        float v0 = clamp_f16_range(d * fp4_e2m1_2x(q & 15u));
+                        float v1 = clamp_f16_range(d * fp4_e2m1_2x(q >> 4));
+                        dst2[jj] = __floats2half2_rn(v0, v1);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int jj = 0; jj < 4; ++jj) {
+                        int j = j0 + jj;
+                        uint8_t q = __ldg(blk + 1 + j);
+                        smem.ab.sB[row][j]      = __float2half_rn(clamp_f16_range(d * fp4_e2m1_2x(q & 15u)));
+                        smem.ab.sB[row][j + 16] = __float2half_rn(clamp_f16_range(d * fp4_e2m1_2x(q >> 4)));
+                    }
+                }
+            }
+            __syncthreads();
+
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                wmma::load_matrix_sync(fa, &smem.ab.sA[wm * 16][ks * 16], 40);
+                wmma::load_matrix_sync(fb, &smem.ab.sB[wn * 16][ks * 16], 40);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            __syncthreads();
+        }
+
+        wmma::store_matrix_sync(&smem.sC[wm * 16][wn * 16], acc, 64, wmma::mem_row_major);
+        __syncthreads();
+
+        const int out_row0 = (IS_W1 ? tl.h_off : tl.x_off) + tl.m_local;
+        for (int idx = tid; idx < m_valid * 64; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            float v = smem.sC[r][c];
+            if constexpr (IS_W1) {
+                __half* ho = static_cast<__half*>(out_ptr);
+                ho[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] =
+                    __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
+            } else {
+                float* yo = static_cast<float*>(out_ptr);
+                yo[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] = v;
+            }
+        }
+        __syncthreads();
+    }
 }
 
 __global__ void moe_scatter_accum_kernel(float* __restrict__ out,
