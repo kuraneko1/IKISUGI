@@ -703,16 +703,19 @@ struct Mistral5Engine::Impl {
     }
 
     bool linear_fp16(float* d_out, const __half* d_W, const float* d_in,
-                     int T, int out_dim, int in_dim, std::string& err) {
+                     int T, int out_dim, int in_dim, std::string& err,
+                     bool reuse_f16_in = false) {
         if (T == 1) {
             dim3 grid((uint32_t)((out_dim + 7) / 8), 1u);
             kernels::fp16_gemv_kernel<<<grid, 128, 0, stream>>>(
                 d_out, d_W, d_in, (uint32_t)out_dim, (uint32_t)in_dim);
             return true;
         }
-        // Prefill: V100 sm_70 FP16 Tensor Core GEMM via cuBLAS
-        size_t n_in = (size_t)T * (size_t)in_dim;
-        kernels::f32_to_f16_kernel<<<(uint32_t)((n_in + 255) / 256), 256, 0, stream>>>(d_x_f16, d_in, n_in);
+        // Prefill / MTP verify (T > 1): V100 sm_70 FP16 Tensor Core GEMM via cuBLAS
+        if (!reuse_f16_in) {
+            size_t n_in = (size_t)T * (size_t)in_dim;
+            kernels::f32_to_f16_kernel<<<(uint32_t)((n_in + 255) / 256), 256, 0, stream>>>(d_x_f16, d_in, n_in);
+        }
         const float alpha = 1.0f;
         const float beta = 0.0f;
         M5_CUBLAS_CHECK(cublasGemmEx(
@@ -2129,11 +2132,11 @@ struct Mistral5Engine::Impl {
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
                 if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err)) return false;
-                if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err)) return false;
-                if (!linear_fp16(d_v, g.wv, d_x, T, NH * V_DIM, E, err)) return false;
-                if (!linear_fp16(d_dec, g.w_decay, d_x, T, cfg.gdp_v_heads, E, err)) return false;
-                if (!linear_fp16(d_beta, g.w_beta, d_x, T, NH * cfg.gdp_v_heads, E, err)) return false;
-                if (!linear_fp16(d_gate, g.wo_gate, d_x, T, V_DIM, E, err)) return false;
+                if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                if (!linear_fp16(d_v, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                if (!linear_fp16(d_dec, g.w_decay, d_x, T, cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
+                if (!linear_fp16(d_beta, g.w_beta, d_x, T, NH * cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
+                if (!linear_fp16(d_gate, g.wo_gate, d_x, T, V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
 
                 float* qh_snap = save_gdp_snap ? gdp_q_hist_snap[(size_t)gi] : nullptr;
                 float* kh_snap = save_gdp_snap ? gdp_k_hist_snap[(size_t)gi] : nullptr;
@@ -2184,14 +2187,14 @@ struct Mistral5Engine::Impl {
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
                 if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
-                if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err)) return false;
-                if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err)) return false;
+                if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
 
                 dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
                 kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
                     kv_k[(size_t)ai], kv_v[(size_t)ai], d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)pos, pos_dev);
 
-                if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err)) return false;
+                if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
                 kernels::layernorm_to_fp16_cache_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                     idx_k[(size_t)ai], d_idx_k_tmp, a.idx_k_norm_w, a.idx_k_norm_b,
                     (uint32_t)T, (uint32_t)ID, (uint32_t)pos, pos_dev, cfg.dsa_norm_eps);
@@ -2223,10 +2226,17 @@ struct Mistral5Engine::Impl {
                 }
 
                 dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
-                kernels::attn_nope_mqa_fp16_kernel<<<ag, (uint32_t)cfg.head_dim, 0, stream>>>(
-                    d_k, d_q, kv_k[(size_t)ai], kv_v[(size_t)ai], sel_ptr,
-                    (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                    (uint32_t)cfg.head_dim, (uint32_t)cfg.dsa_top_k);
+                if (cfg.head_dim == 256) {
+                    kernels::attn_nope_mqa_fp16_d256_kernel<<<ag, 256u, 0, stream>>>(
+                        d_k, d_q, kv_k[(size_t)ai], kv_v[(size_t)ai], sel_ptr,
+                        (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                        (uint32_t)cfg.dsa_top_k);
+                } else {
+                    kernels::attn_nope_mqa_fp16_kernel<<<ag, (uint32_t)cfg.head_dim, 0, stream>>>(
+                        d_k, d_q, kv_k[(size_t)ai], kv_v[(size_t)ai], sel_ptr,
+                        (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                        (uint32_t)cfg.head_dim, (uint32_t)cfg.dsa_top_k);
+                }
                 if (!linear_fp16(d_u, a.wo, d_k, T, E, Q_DIM, err)) return false;
                 if (next_read_out) {
                     kernels::wr_write_and_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
@@ -2338,8 +2348,9 @@ struct Mistral5Engine::Impl {
             }
 
             bool cpu_dispatched = false;
+            const bool need_cpu_moe = (ram_slots > 0);
 
-            // Phase A: Shortcut MoE routing + latent down_proj + D2H copy
+            // Phase A: Shortcut MoE routing + latent down_proj (+ D2H sync only when Host RAM experts exist!)
             {
                 NvtxScope _nv_rt("MoE_Route_Sync");
                 auto run_moe_route = [&]() -> bool {
@@ -2353,11 +2364,13 @@ struct Mistral5Engine::Impl {
                         d_router_logits, m.router_bias,
                         (uint32_t)T, (uint32_t)NE, (uint32_t)K,
                         cfg.router_bias_logit, cfg.routed_scale);
-                    if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err)) return false;
-                    M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-                    M5_CUDA_CHECK(cudaMemcpyAsync(h_top_slot_pin, d_top_slot, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-                    M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, stream));
-                    M5_CUDA_CHECK(cudaMemcpyAsync(h_latent_pin, d_latent, (size_t)T * LD * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (need_cpu_moe) {
+                        M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                        M5_CUDA_CHECK(cudaMemcpyAsync(h_top_slot_pin, d_top_slot, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                        M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                        M5_CUDA_CHECK(cudaMemcpyAsync(h_latent_pin, d_latent, (size_t)T * LD * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    }
                     return true;
                 };
                 if (use_graph) {
@@ -2369,31 +2382,37 @@ struct Mistral5Engine::Impl {
                 } else {
                     if (!run_moe_route()) return false;
                 }
-                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (need_cpu_moe) {
+                    M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
             }
 
             // Dispatch CPU miss experts asynchronously while V100 executes Phase B!
-            cpu_jobs.clear();
-            for (int tk = 0; tk < T * K; ++tk) {
-                if (h_top_slot_pin[tk] >= 0) {
-                    ++stats.expert_hits;
-                } else {
-                    ++stats.expert_misses;
-                    int e = h_top_idx_pin[tk];
-                    int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
-                    int t = tk / K;
-                    Mxfp4CpuPool::Job job;
-                    job.blob = h_ram_experts.data() + (size_t)rslot * expert_bytes;
-                    job.latent = h_latent_pin + (size_t)t * LD;
-                    job.out = h_cpu_job_outs.data() + (size_t)tk * LD;
-                    job.weight = h_top_w_pin[tk];
-                    cpu_jobs.push_back(job);
+            if (need_cpu_moe) {
+                cpu_jobs.clear();
+                for (int tk = 0; tk < T * K; ++tk) {
+                    if (h_top_slot_pin[tk] >= 0) {
+                        ++stats.expert_hits;
+                    } else {
+                        ++stats.expert_misses;
+                        int e = h_top_idx_pin[tk];
+                        int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
+                        int t = tk / K;
+                        Mxfp4CpuPool::Job job;
+                        job.blob = h_ram_experts.data() + (size_t)rslot * expert_bytes;
+                        job.latent = h_latent_pin + (size_t)t * LD;
+                        job.out = h_cpu_job_outs.data() + (size_t)tk * LD;
+                        job.weight = h_top_w_pin[tk];
+                        cpu_jobs.push_back(job);
+                    }
                 }
-            }
-            if (!cpu_jobs.empty()) {
-                cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
-                                       cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
-                cpu_dispatched = true;
+                if (!cpu_jobs.empty()) {
+                    cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
+                                           cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                    cpu_dispatched = true;
+                }
+            } else {
+                stats.expert_hits += (uint64_t)T * (uint64_t)K;
             }
 
             // Phase B: Mixer (GDP/MQA, fused WR write + shared_experts read) + GPU VRAM MXFP4 experts + Shared Expert
@@ -2588,7 +2607,7 @@ struct Mistral5Engine::Impl {
             d_router_logits, mtp.router_bias,
             (uint32_t)T, (uint32_t)NE, (uint32_t)K,
             cfg.router_bias_logit, cfg.routed_scale);
-        if (!linear_fp16(d_latent, mtp.down_proj, d_rx, T, LD, E, err)) return false;
+        if (!linear_fp16(d_latent, mtp.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
 
         auto run_mtp_mqa = [&]() -> bool {
             NvtxScope _nv_mmqa("MTP_MQA_DSA");
@@ -2596,13 +2615,13 @@ struct Mistral5Engine::Impl {
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                 d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
             if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
-            if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err)) return false;
-            if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err)) return false;
+            if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+            if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
 
             dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
             kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
                 mtp_kv_k, mtp_kv_v, d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)start_mtp_pos, nullptr);
-            if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err)) return false;
+            if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
             kernels::layernorm_to_fp16_cache_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                 mtp_idx_k, d_idx_k_tmp, a.idx_k_norm_w, a.idx_k_norm_b,
                 (uint32_t)T, (uint32_t)ID, (uint32_t)start_mtp_pos, nullptr, cfg.dsa_norm_eps);
@@ -2632,10 +2651,17 @@ struct Mistral5Engine::Impl {
                 sel_ptr = d_dsa_sel;
             }
             dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
-            kernels::attn_nope_mqa_fp16_kernel<<<ag, (uint32_t)cfg.head_dim, 0, stream>>>(
-                d_k, d_q, mtp_kv_k, mtp_kv_v, sel_ptr,
-                (uint32_t)T, (uint32_t)start_mtp_pos, nullptr, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                (uint32_t)cfg.head_dim, (uint32_t)cfg.dsa_top_k);
+            if (cfg.head_dim == 256) {
+                kernels::attn_nope_mqa_fp16_d256_kernel<<<ag, 256u, 0, stream>>>(
+                    d_k, d_q, mtp_kv_k, mtp_kv_v, sel_ptr,
+                    (uint32_t)T, (uint32_t)start_mtp_pos, nullptr, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                    (uint32_t)cfg.dsa_top_k);
+            } else {
+                kernels::attn_nope_mqa_fp16_kernel<<<ag, (uint32_t)cfg.head_dim, 0, stream>>>(
+                    d_k, d_q, mtp_kv_k, mtp_kv_v, sel_ptr,
+                    (uint32_t)T, (uint32_t)start_mtp_pos, nullptr, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                    (uint32_t)cfg.head_dim, (uint32_t)cfg.dsa_top_k);
+            }
             if (!linear_fp16(d_u, a.wo, d_k, T, E, Q_DIM, err)) return false;
             kernels::add_vec_kernel<<<(uint32_t)(((size_t)T * E + 255) / 256), 256, 0, stream>>>(
                 d_mtp_res, d_u, (size_t)T * E);
@@ -2657,34 +2683,38 @@ struct Mistral5Engine::Impl {
             };
             if (!run_moe_prefill_tc(mi, T, overlap_fn, err)) return false;
         } else {
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_slot_pin, d_top_slot, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_latent_pin, d_latent, (size_t)T * LD * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
-
-            cpu_jobs.clear();
-            for (int tk = 0; tk < T * K; ++tk) {
-                if (h_top_slot_pin[tk] >= 0) {
-                    ++stats.expert_hits;
-                } else {
-                    ++stats.expert_misses;
-                    int e = h_top_idx_pin[tk];
-                    int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
-                    int t = tk / K;
-                    Mxfp4CpuPool::Job job;
-                    job.blob = h_ram_experts.data() + (size_t)rslot * expert_bytes;
-                    job.latent = h_latent_pin + (size_t)t * LD;
-                    job.out = h_cpu_job_outs.data() + (size_t)tk * LD;
-                    job.weight = h_top_w_pin[tk];
-                    cpu_jobs.push_back(job);
-                }
-            }
             bool cpu_dispatched = false;
-            if (!cpu_jobs.empty()) {
-                cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
-                                       cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
-                cpu_dispatched = true;
+            if (ram_slots > 0) {
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_top_slot_pin, d_top_slot, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_latent_pin, d_latent, (size_t)T * LD * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                cpu_jobs.clear();
+                for (int tk = 0; tk < T * K; ++tk) {
+                    if (h_top_slot_pin[tk] >= 0) {
+                        ++stats.expert_hits;
+                    } else {
+                        ++stats.expert_misses;
+                        int e = h_top_idx_pin[tk];
+                        int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
+                        int t = tk / K;
+                        Mxfp4CpuPool::Job job;
+                        job.blob = h_ram_experts.data() + (size_t)rslot * expert_bytes;
+                        job.latent = h_latent_pin + (size_t)t * LD;
+                        job.out = h_cpu_job_outs.data() + (size_t)tk * LD;
+                        job.weight = h_top_w_pin[tk];
+                        cpu_jobs.push_back(job);
+                    }
+                }
+                if (!cpu_jobs.empty()) {
+                    cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
+                                           cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                    cpu_dispatched = true;
+                }
+            } else {
+                stats.expert_hits += (uint64_t)T * (uint64_t)K;
             }
 
             if (!run_mtp_mqa()) return false;

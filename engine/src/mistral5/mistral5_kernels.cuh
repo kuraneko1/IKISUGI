@@ -782,6 +782,122 @@ __global__ void attn_nope_mqa_fp16_kernel(float* __restrict__ out,
     out[((uint64_t)t * n_heads + h) * head_dim + d] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
 }
 
+// Fast 8-warp-per-block MQA NoPE Attention for head_dim == 256:
+// - Each warp (32 lanes x 8 elems = 256) holds Q[h, 0..255] in registers and loads K/V via 128-bit uint4.
+// - Dot product uses pure warp __shfl_xor_sync (ZERO __syncthreads() inside the KV loop!).
+// - 8 warps process KV positions in parallel, then perform one exact FP32 online-softmax merge.
+__global__ void attn_nope_mqa_fp16_d256_kernel(float* __restrict__ out,
+                                               const float* __restrict__ q,
+                                               const __half* __restrict__ kv_k,
+                                               const __half* __restrict__ kv_v,
+                                               const int32_t* __restrict__ sel,
+                                               uint32_t T, uint32_t pos0,
+                                               const int32_t* __restrict__ d_pos,
+                                               uint32_t n_heads, uint32_t n_kv_heads,
+                                               uint32_t dsa_top_k) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || h >= n_heads) return;
+
+    const uint32_t tid = threadIdx.x; // 0..255 (8 warps x 32 lanes)
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t d0 = lane * 8u;
+
+    const uint32_t base_pos = d_pos ? (uint32_t)(*d_pos) : pos0;
+    const uint32_t kh = h / (n_heads / n_kv_heads);
+    const uint32_t kv_dim = n_kv_heads * 256u;
+    const uint32_t seq_len = base_pos + t + 1u;
+    const bool sparse = (sel != nullptr && seq_len > dsa_top_k);
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    constexpr float scale = 0.0625f; // rsqrtf(256.0f)
+
+    const float* q_ptr = q + ((uint64_t)t * n_heads + h) * 256u + d0;
+    float4 q0 = reinterpret_cast<const float4*>(q_ptr)[0];
+    float4 q1 = reinterpret_cast<const float4*>(q_ptr)[1];
+    const float qv[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+
+    const int32_t* sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : nullptr;
+
+    float m_run = -3.4e38f;
+    float l_run = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint32_t it = warp; it < n_iter; it += 8u) {
+        const int32_t pos = sparse ? sel_t[it] : (int32_t)it;
+        if (pos < 0 || (uint32_t)pos >= seq_len) continue;
+        const uint64_t kv_off = (uint64_t)pos * kv_dim + (uint64_t)kh * 256u + d0;
+
+        const uint4 ku = reinterpret_cast<const uint4*>(kv_k + kv_off)[0];
+        const __half2* kh2 = reinterpret_cast<const __half2*>(&ku);
+        float2 k0 = __half22float2(kh2[0]);
+        float2 k1 = __half22float2(kh2[1]);
+        float2 k2 = __half22float2(kh2[2]);
+        float2 k3 = __half22float2(kh2[3]);
+
+        float dot = qv[0] * k0.x + qv[1] * k0.y
+                  + qv[2] * k1.x + qv[3] * k1.y
+                  + qv[4] * k2.x + qv[5] * k2.y
+                  + qv[6] * k3.x + qv[7] * k3.y;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        const float score = dot * scale;
+        const float m_new = fmaxf(m_run, score);
+        const float e_old = expf(m_run - m_new);
+        const float e_new = expf(score - m_new);
+
+        const uint4 vu = reinterpret_cast<const uint4*>(kv_v + kv_off)[0];
+        const __half2* vh2 = reinterpret_cast<const __half2*>(&vu);
+        float2 v0 = __half22float2(vh2[0]);
+        float2 v1 = __half22float2(vh2[1]);
+        float2 v2 = __half22float2(vh2[2]);
+        float2 v3 = __half22float2(vh2[3]);
+
+        acc[0] = acc[0] * e_old + e_new * v0.x;
+        acc[1] = acc[1] * e_old + e_new * v0.y;
+        acc[2] = acc[2] * e_old + e_new * v1.x;
+        acc[3] = acc[3] * e_old + e_new * v1.y;
+        acc[4] = acc[4] * e_old + e_new * v2.x;
+        acc[5] = acc[5] * e_old + e_new * v2.y;
+        acc[6] = acc[6] * e_old + e_new * v3.x;
+        acc[7] = acc[7] * e_old + e_new * v3.y;
+        l_run = l_run * e_old + e_new;
+        m_run = m_new;
+    }
+
+    __shared__ float sh_m[8];
+    __shared__ float sh_l[8];
+    __shared__ float sh_acc[8][256];
+    if (lane == 0u) {
+        sh_m[warp] = m_run;
+        sh_l[warp] = l_run;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sh_acc[warp][d0 + (uint32_t)i] = acc[i];
+    }
+    __syncthreads();
+
+    float m_all = -3.4e38f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sh_l[w] > 0.0f) m_all = fmaxf(m_all, sh_m[w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sh_l[w] > 0.0f) {
+            float sc = expf(sh_m[w] - m_all);
+            l_all += sh_l[w] * sc;
+            o_all += sh_acc[w][tid] * sc;
+        }
+    }
+    out[((uint64_t)t * n_heads + h) * 256u + tid] = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+}
+
 // ---- 8. MoE Router + Strata VRAM Residency Split ----
 __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
                                         int32_t* __restrict__ top_slot,
