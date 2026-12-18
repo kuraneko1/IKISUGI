@@ -454,6 +454,245 @@ struct UninitHostBuffer {
     bool empty() const { return n_ == 0; }
 };
 
+// Persistent tiny worker pool for host-side weight conversion and expert packing.
+// The caller thread participates, so n_threads = total parallelism.
+struct LoaderWorkerPool {
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_, cv_done_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+    int n_threads_ = 1;
+    int parts_ = 0;
+    const std::function<void(int)>* fn_ = nullptr;
+    std::atomic<int> next_{0};
+    std::atomic<int> done_{0};
+
+    int num_threads() const { return n_threads_; }
+
+    bool init(int n_threads, std::string& err) {
+        shutdown();
+        n_threads_ = std::max(1, n_threads);
+        try {
+            workers_.reserve((size_t)(n_threads_ - 1));
+            for (int i = 0; i + 1 < n_threads_; ++i) {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            err = "failed to start dense loader threads";
+            shutdown();
+            return false;
+        }
+        return true;
+    }
+
+    void work_parts(const std::function<void(int)>* fn, int parts) {
+        for (;;) {
+            int i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= parts) break;
+            (*fn)(i);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen; });
+            if (stop_) return;
+            seen = epoch_;
+            const std::function<void(int)>* fn = fn_;
+            int parts = parts_;
+            lk.unlock();
+            work_parts(fn, parts);
+            if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads_) {
+                std::lock_guard<std::mutex> l2(mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    void run(int parts, const std::function<void(int)>& fn) {
+        if (parts <= 0) return;
+        if (n_threads_ <= 1 || parts == 1) {
+            for (int i = 0; i < parts; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        parts_ = parts;
+        fn_ = &fn;
+        next_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        ++epoch_;
+        lk.unlock();
+        cv_start_.notify_all();
+        work_parts(&fn, parts);
+        if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads_) {
+            std::lock_guard<std::mutex> l2(mu_);
+            cv_done_.notify_one();
+        }
+        lk.lock();
+        cv_done_.wait(lk, [&]() {
+            return done_.load(std::memory_order_acquire) == n_threads_;
+        });
+        fn_ = nullptr;
+    }
+
+    void shutdown() {
+        if (workers_.empty()) {
+            n_threads_ = 1;
+            fn_ = nullptr;
+            parts_ = 0;
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
+        stop_ = false;
+        epoch_ = 0;
+        fn_ = nullptr;
+        parts_ = 0;
+        n_threads_ = 1;
+    }
+};
+
+// Pinned staging ring for asynchronous dense/Vision H2D uploads.
+// Four 8 MiB slots let conversion/read of chunk N+1 overlap the PCIe DMA of chunk N.
+struct DenseStageRing {
+    static constexpr int kSlots = 4;
+    static constexpr size_t kSlotBytes = 8ull << 20;
+    struct Slot {
+        uint8_t* host = nullptr;
+        cudaEvent_t ev = nullptr;
+        int dev = -1;
+        int ev_dev = -1;
+        bool pending = false;
+    };
+    Slot slots[kSlots];
+    LoaderWorkerPool pool;
+    int next = 0;
+    int cur_dev = -1;
+    bool ready = false;
+
+    ~DenseStageRing() { shutdown(); }
+
+    bool init(int threads, std::string& err) {
+        shutdown();
+        if (!pool.init(threads, err)) return false;
+        for (int i = 0; i < kSlots; ++i) {
+            cudaError_t ce = cudaHostAlloc(reinterpret_cast<void**>(&slots[i].host), kSlotBytes, cudaHostAllocPortable);
+            if (ce != cudaSuccess) {
+                err = std::string("dense loader pinned ring alloc failed: ") + cudaGetErrorString(ce);
+                shutdown();
+                return false;
+            }
+            slots[i].ev = nullptr;
+            slots[i].dev = -1;
+            slots[i].ev_dev = -1;
+            slots[i].pending = false;
+        }
+        cur_dev = -1;
+        next = 0;
+        ready = true;
+        return true;
+    }
+
+    bool drain(std::string& err) {
+        int was = -1;
+        cudaGetDevice(&was);
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (!s.pending) continue;
+            M5_CUDA_CHECK(cudaSetDevice(s.dev));
+            M5_CUDA_CHECK(cudaEventSynchronize(s.ev));
+            s.pending = false;
+        }
+        if (was >= 0) M5_CUDA_CHECK(cudaSetDevice(was));
+        return true;
+    }
+
+    bool ensure_device(int dev, std::string& err) {
+        if (cur_dev == dev) return true;
+        if (cur_dev >= 0 && !drain(err)) return false;
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (!s.ev) continue;
+            if (s.ev_dev >= 0) M5_CUDA_CHECK(cudaSetDevice(s.ev_dev));
+            M5_CUDA_CHECK(cudaEventDestroy(s.ev));
+            s.ev = nullptr;
+            s.ev_dev = -1;
+        }
+        M5_CUDA_CHECK(cudaSetDevice(dev));
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            M5_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming));
+            s.ev_dev = dev;
+        }
+        cur_dev = dev;
+        return true;
+    }
+
+    Slot* acquire(int dev, std::string& err) {
+        if (!ready) { err = "dense loader ring not initialized"; return nullptr; }
+        if (!ensure_device(dev, err)) return nullptr;
+        Slot& s = slots[next];
+        next = (next + 1) % kSlots;
+        if (s.pending) {
+            int was = -1;
+            cudaGetDevice(&was);
+            cudaError_t ce = cudaSetDevice(s.dev);
+            if (ce != cudaSuccess) { err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce); return nullptr; }
+            ce = cudaEventSynchronize(s.ev);
+            if (ce != cudaSuccess) { err = std::string("cudaEventSynchronize failed: ") + cudaGetErrorString(ce); return nullptr; }
+            s.pending = false;
+            if (was >= 0) { ce = cudaSetDevice(was); if (ce != cudaSuccess) { err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce); return nullptr; } }
+        }
+        s.dev = dev;
+        return &s;
+    }
+
+    bool copy_to_device(Slot& s, void* dst, size_t bytes, cudaStream_t stream, std::string& err) {
+        if (bytes > kSlotBytes) { err = "dense loader chunk exceeds pinned slot"; return false; }
+        M5_CUDA_CHECK(cudaMemcpyAsync(dst, s.host, bytes, cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaEventRecord(s.ev, stream));
+        s.pending = true;
+        return true;
+    }
+
+    void shutdown() {
+        if (cur_dev >= 0) {
+            std::string ignored;
+            (void)drain(ignored);
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (s.ev) {
+                if (s.ev_dev >= 0) cudaSetDevice(s.ev_dev);
+                cudaEventDestroy(s.ev);
+                s.ev = nullptr;
+                s.ev_dev = -1;
+            }
+            if (s.host) {
+                cudaFreeHost(s.host);
+                s.host = nullptr;
+            }
+            s.dev = -1;
+            s.pending = false;
+        }
+        cur_dev = -1;
+        next = 0;
+        ready = false;
+        pool.shutdown();
+    }
+};
+
 struct Mistral5Engine::Impl {
     std::unique_ptr<Tp2Runner> tp2; // Active when opts.tp_size == 2 (#66-#70)
     Mistral5Config cfg;
@@ -685,6 +924,7 @@ struct Mistral5Engine::Impl {
         }
     };
     std::unique_ptr<WaveCopyPool> wave_copy_pool;
+    std::unique_ptr<DenseStageRing> dense_loader;
 
     // Pre-allocated host scratch for MoE prefill grouping (zero per-layer heap allocs)
     struct ExpGrp { int exp; int slot; int off; int cnt; };
@@ -1176,6 +1416,7 @@ struct Mistral5Engine::Impl {
     }
 
     ~Impl() {
+        if (dense_loader) dense_loader.reset();
         {
             std::string dummy_err;
             flush_pending_checkpoint(false, dummy_err);
@@ -1273,62 +1514,221 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
-    bool upload_f32_tensor(const SafetensorsStore& st, const std::string& key,
-                           float*& d_ptr, size_t expected_elems, std::string& err) {
-        UninitHostBuffer<float> tmp;
-        tmp.ensure(expected_elems);
+    enum class DenseSrcKind { ST_F32, ST_F16, ST_BF16, GGUF_F32, GGUF_F16, GGUF_BF16 };
+    struct DenseSrc {
+        DenseSrcKind kind = DenseSrcKind::ST_F32;
+        const uint8_t* st_ptr = nullptr;
+        const GgufTensorEntry* ge = nullptr;
+    };
+
+    bool resolve_f32_src(const SafetensorsStore& st, const std::string& key, size_t expected_elems,
+                         DenseSrc& out, std::string& err) {
         if (use_gguf) {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
             if (ge->ggml_type == 0) {
-                if (ge->nbytes != expected_elems * 4) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
+                if (ge->nbytes != expected_elems * 4) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F32;
             } else if (ge->ggml_type == 1) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                UninitHostBuffer<uint16_t> h16;
-                h16.ensure(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f16_bits_to_f32(h16[i]);
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F16;
             } else if (ge->ggml_type == 30) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                UninitHostBuffer<uint16_t> h16;
-                h16.ensure(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(h16[i]);
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_BF16;
             } else {
                 err = "unsupported GGUF type for f32 tensor " + key; return false;
             }
-        } else {
-            const TensorEntry* te = st.find(key);
-            if (!te) { err = "missing tensor: " + key; return false; }
-            if (!tensor_shape_elems(*te, expected_elems)) {
-                err = "tensor shape mismatch for " + key;
-                return false;
-            }
-            const uint8_t* src = st.ptr(*te);
-            if (te->dtype == "F32") {
-                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
-                std::memcpy(tmp.data(), src, expected_elems * 4);
-            } else if (te->dtype == "BF16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(s16[i]);
-            } else {
-                err = "unsupported dtype " + te->dtype + " for f32 tensor " + key;
-                return false;
-            }
+            out.ge = ge;
+            return true;
         }
+        const TensorEntry* te = st.find(key);
+        if (!te) { err = "missing tensor: " + key; return false; }
+        if (!tensor_shape_elems(*te, expected_elems)) {
+            err = "tensor shape mismatch for " + key;
+            return false;
+        }
+        out.st_ptr = st.ptr(*te);
+        if (te->dtype == "F32") {
+            if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F32;
+        } else if (te->dtype == "BF16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_BF16;
+        } else {
+            err = "unsupported dtype " + te->dtype + " for f32 tensor " + key;
+            return false;
+        }
+        return true;
+    }
+
+    bool resolve_f16_src(const SafetensorsStore& st, const std::string& key, size_t expected_elems,
+                         DenseSrc& out, std::string& err) {
+        if (use_gguf) {
+            const GgufTensorEntry* ge = gguf_reader.find(key);
+            if (!ge) { err = "missing GGUF tensor: " + key; return false; }
+            if (ge->ggml_type == 1) {
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F16;
+            } else if (ge->ggml_type == 0) {
+                if (ge->nbytes != expected_elems * 4) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F32;
+            } else if (ge->ggml_type == 30) {
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_BF16;
+            } else {
+                err = "unsupported GGUF type for f16 matrix " + key; return false;
+            }
+            out.ge = ge;
+            return true;
+        }
+        const TensorEntry* te = st.find(key);
+        if (!te) { err = "missing tensor: " + key; return false; }
+        if (!tensor_shape_elems(*te, expected_elems)) {
+            err = "tensor shape mismatch for " + key;
+            return false;
+        }
+        out.st_ptr = st.ptr(*te);
+        if (te->dtype == "BF16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_BF16;
+        } else if (te->dtype == "F16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F16;
+        } else if (te->dtype == "F32") {
+            if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F32;
+        } else {
+            err = "unsupported dtype " + te->dtype + " for f16 matrix " + key;
+            return false;
+        }
+        return true;
+    }
+
+    void parallel_elems(size_t n, const std::function<void(size_t, size_t)>& fn) {
+        if (n == 0) return;
+        const int parts = dense_loader ? dense_loader->pool.num_threads() : 1;
+        if (parts <= 1 || n < 262144u) { fn(0, n); return; }
+        dense_loader->pool.run(parts, [&](int tid) {
+            const size_t i0 = n * (size_t)tid / (size_t)parts;
+            const size_t i1 = n * (size_t)(tid + 1) / (size_t)parts;
+            if (i0 < i1) fn(i0, i1);
+        });
+    }
+
+    bool fill_f32_from_src(const DenseSrc& src, size_t off, size_t count, float* dst,
+                           const std::string& key, std::string& err) {
+        switch (src.kind) {
+            case DenseSrcKind::ST_F32: {
+                const float* sf = reinterpret_cast<const float*>(src.st_ptr) + off;
+                std::memcpy(dst, sf, count * sizeof(float));
+                return true;
+            }
+            case DenseSrcKind::ST_BF16: {
+                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = bf16_to_f32(s16[i]);
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F32: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 4, dst, count * 4)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                return true;
+            }
+            case DenseSrcKind::GGUF_F16:
+            case DenseSrcKind::GGUF_BF16: {
+                uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, p, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                for (size_t i = count; i-- > 0;) {
+                    uint16_t bits = 0;
+                    std::memcpy(&bits, p + i * 2, 2);
+                    const float f = (src.kind == DenseSrcKind::GGUF_F16) ? f16_bits_to_f32(bits) : bf16_to_f32(bits);
+                    std::memcpy(p + i * 4, &f, 4);
+                }
+                return true;
+            }
+            default: err = "unsupported source for f32 tensor " + key; return false;
+        }
+    }
+
+    bool fill_f16_from_src(const DenseSrc& src, size_t off, size_t count, uint16_t* dst,
+                           float* f32_scratch, const std::string& key, std::string& err) {
+        switch (src.kind) {
+            case DenseSrcKind::ST_F16: {
+                std::memcpy(dst, src.st_ptr + off * 2, count * 2);
+                return true;
+            }
+            case DenseSrcKind::ST_BF16: {
+                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(bf16_to_f32(s16[i]));
+                });
+                return true;
+            }
+            case DenseSrcKind::ST_F32: {
+                const float* sf = reinterpret_cast<const float*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(sf[i]);
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F16: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, dst, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                return true;
+            }
+            case DenseSrcKind::GGUF_BF16: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, dst, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(bf16_to_f32(dst[i]));
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F32: {
+                float* tmp = f32_scratch ? f32_scratch : reinterpret_cast<float*>(dst);
+                uint8_t* tmp_bytes = reinterpret_cast<uint8_t*>(tmp);
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 4, tmp_bytes, count * 4)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(dst);
+                for (size_t i = 0; i < count; ++i) {
+                    float v = 0.0f;
+                    std::memcpy(&v, tmp_bytes + i * 4, 4);
+                    const uint16_t h = f32_to_f16(v);
+                    std::memcpy(dst_bytes + i * 2, &h, 2);
+                }
+                return true;
+            }
+            default: err = "unsupported source for f16 matrix " + key; return false;
+        }
+    }
+
+    bool upload_f32_tensor(const SafetensorsStore& st, const std::string& key,
+                           float*& d_ptr, size_t expected_elems, std::string& err) {
+        DenseSrc src;
+        if (!resolve_f32_src(st, key, expected_elems, src, err)) return false;
         if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
-        M5_CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), expected_elems * sizeof(float), cudaMemcpyHostToDevice));
+        if (!dense_loader) { err = "dense loader not initialized"; return false; }
+        const int dev = stages[active_stage].gpu_id;
+        const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            DenseStageRing::Slot* slot = dense_loader->acquire(dev, err);
+            if (!slot) return false;
+            if (!fill_f32_from_src(src, off, count, reinterpret_cast<float*>(slot->host), key, err)) return false;
+            if (!dense_loader->copy_to_device(*slot, d_ptr + off, count * sizeof(float), stream, err)) return false;
+        }
         stats.vram_dense_bytes += expected_elems * sizeof(float);
         return true;
     }
@@ -1336,80 +1736,57 @@ struct Mistral5Engine::Impl {
     bool upload_f16_matrix(const SafetensorsStore& st, const std::string& key,
                            __half*& d_ptr, size_t expected_elems,
                            UninitHostBuffer<uint16_t>& host_scratch, std::string& err) {
-        host_scratch.ensure(expected_elems);
-        if (use_gguf) {
-            const GgufTensorEntry* ge = gguf_reader.find(key);
-            if (!ge) { err = "missing GGUF tensor: " + key; return false; }
-            if (ge->ggml_type == 1) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-            } else if (ge->ggml_type == 0) {
-                if (ge->nbytes != expected_elems * 4) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                UninitHostBuffer<float> tmp;
-                tmp.ensure(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(tmp[i]);
-            } else if (ge->ggml_type == 30) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(host_scratch[i]));
-            } else {
-                err = "unsupported GGUF type for f16 matrix " + key; return false;
-            }
-        } else {
-            const TensorEntry* te = st.find(key);
-            if (!te) { err = "missing tensor: " + key; return false; }
-            if (!tensor_shape_elems(*te, expected_elems)) {
-                err = "tensor shape mismatch for " + key;
-                return false;
-            }
-            const uint8_t* src = st.ptr(*te);
-            if (te->dtype == "BF16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-                const int nth = (expected_elems >= 262144 && cpu_pool) ? std::max(1, cpu_pool->num_threads()) : 1;
-                if (nth == 1) {
-                    for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(s16[i]));
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve((size_t)nth);
-                    size_t chunk = (expected_elems + (size_t)nth - 1) / (size_t)nth;
-                    for (int tid = 0; tid < nth; ++tid) {
-                        size_t i0 = (size_t)tid * chunk;
-                        size_t i1 = std::min(expected_elems, i0 + chunk);
-                        ths.emplace_back([&, i0, i1]() {
-                            for (size_t i = i0; i < i1; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(s16[i]));
-                        });
-                    }
-                    for (auto& th : ths) th.join();
-                }
-            } else if (te->dtype == "F16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                std::memcpy(host_scratch.data(), src, expected_elems * 2);
-            } else if (te->dtype == "F32") {
-                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
-                const float* sf = reinterpret_cast<const float*>(src);
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(sf[i]);
-            } else {
-                err = "unsupported dtype " + te->dtype + " for f16 matrix " + key;
-                return false;
-            }
-        }
+        (void)host_scratch;
+        DenseSrc src;
+        if (!resolve_f16_src(st, key, expected_elems, src, err)) return false;
         if (!d_ptr) {
             if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
         }
-        M5_CUDA_CHECK(cudaMemcpy(d_ptr, host_scratch.data(), expected_elems * sizeof(__half), cudaMemcpyHostToDevice));
+        if (!dense_loader) { err = "dense loader not initialized"; return false; }
+        const int dev = stages[active_stage].gpu_id;
+        const size_t chunk_elems = (src.kind == DenseSrcKind::GGUF_F32)
+            ? (DenseStageRing::kSlotBytes / 4) : (DenseStageRing::kSlotBytes / 2);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            DenseStageRing::Slot* slot = dense_loader->acquire(dev, err);
+            if (!slot) return false;
+            uint16_t* dst = reinterpret_cast<uint16_t*>(slot->host);
+            float* f32_scratch = (src.kind == DenseSrcKind::GGUF_F32) ? reinterpret_cast<float*>(slot->host) : nullptr;
+            if (!fill_f16_from_src(src, off, count, dst, f32_scratch, key, err)) return false;
+            if (!dense_loader->copy_to_device(*slot, reinterpret_cast<uint8_t*>(d_ptr) + off * 2,
+                                              count * 2, stream, err)) return false;
+        }
         stats.vram_dense_bytes += expected_elems * sizeof(__half);
         return true;
+    }
+
+    // Direct host conversions used by --vision-ondemand (no GPU round trip).
+    bool upload_f32_tensor_to_host(const SafetensorsStore& st, const std::string& key,
+                                   float* dst, size_t expected_elems, std::string& err) {
+        DenseSrc src;
+        if (!resolve_f32_src(st, key, expected_elems, src, err)) return false;
+        const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            if (!fill_f32_from_src(src, off, count, dst + off, key, err)) return false;
+        }
+        return true;
+    }
+
+    bool upload_f16_matrix_to_host(const SafetensorsStore& st, const std::string& key,
+                                   uint16_t* dst, size_t expected_elems, std::string& err) {
+        DenseSrc src;
+        if (!resolve_f16_src(st, key, expected_elems, src, err)) return false;
+        if (src.kind == DenseSrcKind::GGUF_F32) {
+            const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+            std::unique_ptr<float[]> tmp(new float[chunk_elems]);
+            for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+                const size_t count = std::min(chunk_elems, expected_elems - off);
+                if (!fill_f16_from_src(src, off, count, dst + off, tmp.get(), key, err)) return false;
+            }
+            return true;
+        }
+        return fill_f16_from_src(src, 0, expected_elems, dst, nullptr, key, err);
     }
 
     bool linear_fp16(float* d_out, const __half* d_W, const float* d_in,
@@ -2244,6 +2621,8 @@ struct Mistral5Engine::Impl {
         }
 
         // 2. Upload top-level + per-block Dense weights to Stage 0 / Stage 1 in FP16/FP32.
+        dense_loader = std::make_unique<DenseStageRing>();
+        if (!dense_loader->init(cpu_pool->num_threads(), err)) return false;
         UninitHostBuffer<uint16_t> f16_scratch;
         if (!switch_stage(n_stages - 1, err)) return false;
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
@@ -2398,6 +2777,7 @@ struct Mistral5Engine::Impl {
             if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
             if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
             if (opts.vision_ondemand) {
+                if (!dense_loader->drain(err)) return false;
                 // Issue #37: Pack all Vision weights into a single contiguous pinned Host RAM slab and free VRAM!
                 auto add_slot = [&](auto*& p, size_t cnt) {
                     size_t nb = cnt * sizeof(*p);
@@ -2453,6 +2833,7 @@ struct Mistral5Engine::Impl {
                 vision_in_vram = true;
             }
         }
+        if (!dense_loader->drain(err)) return false;
         // 3. Allocate FP16 or Q8_0 KV Cache + DSA Indexer K Cache + GDP states on their owning stage.
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
         if (opts.kv_q8) {
