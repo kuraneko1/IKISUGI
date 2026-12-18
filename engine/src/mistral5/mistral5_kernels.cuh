@@ -4001,30 +4001,39 @@ mxfp4_moe_grouped_wmma_kernel(
                 #pragma unroll
                 for (int ri = 0; ri < 16; ++ri) {
                     const int r = warp * 16 + ri;
+                    const bool row_ok = (n0 + r < N);
                     const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
                     if (lane < n_sub * 4) {
-                        smem.ab.sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
+                        smem.ab.sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
                     }
                     if (lane < n_sub) {
-                        reinterpret_cast<uint8_t*>(&smem.ab.sRaw[r][32])[lane] = __ldg(sc_base + blk_off + (uint64_t)lane);
+                        reinterpret_cast<uint8_t*>(&smem.ab.sRaw[r][32])[lane] =
+                            row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
                     }
                 }
             } else {
                 #pragma unroll
                 for (int ri = 0; ri < 16; ++ri) {
                     const int r = warp * 16 + ri;
-                    const uint8_t* src = w_base + (uint64_t)(n0 + r) * (uint64_t)row_bytes + (uint64_t)kb0 * 17u;
-                    const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
-                    const uint32_t off = (uint32_t)(addr & 3u);
-                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3u));
-                    const uint32_t n_words = (uint32_t)((n_sub * 17 + (int)off + 3) >> 2);
-                    if ((uint32_t)lane < n_words) {
-                        smem.ab.sRaw[r][lane] = __ldg(p32 + lane);
+                    const bool row_ok = (n0 + r < N);
+                    if (row_ok) {
+                        const uint8_t* src = w_base + (uint64_t)(n0 + r) * (uint64_t)row_bytes + (uint64_t)kb0 * 17u;
+                        const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+                        const uint32_t off = (uint32_t)(addr & 3u);
+                        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(addr & ~uintptr_t(3u));
+                        const uint32_t n_words = (uint32_t)((n_sub * 17 + (int)off + 3) >> 2);
+                        if ((uint32_t)lane < n_words) {
+                            smem.ab.sRaw[r][lane] = __ldg(p32 + lane);
+                        }
+                        if (lane < 3 && (uint32_t)(32 + lane) < n_words) {
+                            smem.ab.sRaw[r][32 + lane] = __ldg(p32 + 32 + lane);
+                        }
+                        if (lane == 0) smem.ab.sOff[r] = (uint8_t)off;
+                    } else {
+                        if (lane < 32) smem.ab.sRaw[r][lane] = 0u;
+                        if (lane < 3) smem.ab.sRaw[r][32 + lane] = 0u;
+                        if (lane == 0) smem.ab.sOff[r] = 0u;
                     }
-                    if (lane < 3 && (uint32_t)(32 + lane) < n_words) {
-                        smem.ab.sRaw[r][32 + lane] = __ldg(p32 + 32 + lane);
-                    }
-                    if (lane == 0) smem.ab.sOff[r] = (uint8_t)off;
                 }
             }
             __syncthreads();
@@ -4122,6 +4131,7 @@ mxfp4_moe_grouped_wmma_kernel(
         for (int idx = tid; idx < m_valid * 128; idx += 256) {
             int r = idx >> 7;
             int c = idx & 127;
+            if (n0 + c >= N) continue;
             float v = smem.sC[r][c];
             if (row_exp_in) {
                 const int shift = (int)((uint32_t)(uint16_t)row_exp_in[in_row0 + r] & 0x0fffu) - 512;
@@ -4211,9 +4221,10 @@ mxfp4_moe_grouped_m8n8k4_kernel(
             #pragma unroll
             for (int ri = 0; ri < 16; ++ri) {
                 const int r = warp * 16 + ri;
+                const bool row_ok = (n0 + r < N);
                 const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (lane < n_sub * 4) sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
-                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = __ldg(sc_base + blk_off + (uint64_t)lane);
+                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
+                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
             }
             if (ar < m_valid) {
                 const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K + (uint64_t)(kb0 << 5) + ac4;
@@ -4278,7 +4289,7 @@ mxfp4_moe_grouped_m8n8k4_kernel(
             for (int e_i = 0; e_i < 8; ++e_i) {
                 const int m_loc = wm * 16 + mi * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
-                if (m_loc < m_valid) {
+                if (m_loc < m_valid && n0 + n_loc < N) {
                     if constexpr (IS_W1) {
                         __half* ho = static_cast<__half*>(out_ptr);
                         ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
@@ -4344,9 +4355,10 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
             #pragma unroll
             for (int ri = 0; ri < 16; ++ri) {
                 const int r = warp * 32 + ri * 2 + l_row;
+                const bool row_ok = (n0 + r < N);
                 const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (l_col < n_sub * 4) sRaw[r][l_col] = __ldg(q32_base + blk_off * 4ull + (uint64_t)l_col);
-                if (l_col < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][16])[l_col] = __ldg(sc_base + blk_off + (uint64_t)l_col);
+                if (l_col < n_sub * 4) sRaw[r][l_col] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)l_col) : 0u;
+                if (l_col < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][16])[l_col] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)l_col) : 0u;
             }
             if (ar < m_valid) {
                 const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K + (uint64_t)(kb0 << 5) + ac4;
@@ -4410,7 +4422,7 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
             for (int e_i = 0; e_i < 8; ++e_i) {
                 const int m_loc = mi * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = warp * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
-                if (m_loc < m_valid) {
+                if (m_loc < m_valid && n0 + n_loc < N) {
                     if constexpr (IS_W1) {
                         __half* ho = static_cast<__half*>(out_ptr);
                         ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
@@ -4479,10 +4491,11 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
             #pragma unroll
             for (int ri = 0; ri < 32; ++ri) {
                 const int r = warp * 32 + ri;
+                const bool row_ok = (n0 + r < N);
                 const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (lane < n_sub * 4) sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
+                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
                 if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
-                    __ldg(sc_base + blk_off + (uint64_t)lane);
+                    row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
             }
             #pragma unroll
             for (int g = 0; g < MG; ++g) {
@@ -4551,7 +4564,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
             for (int e_i = 0; e_i < 8; ++e_i) {
                 const int m_loc = g * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
-                if (m_loc < m_valid) {
+                if (m_loc < m_valid && n0 + n_loc < N) {
                     if constexpr (IS_W1) {
                         __half* ho = static_cast<__half*>(out_ptr);
                         ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =

@@ -3714,8 +3714,8 @@ struct Mistral5Engine::Impl {
             // that could exceed a fixed d_moe_tiles array cannot be split mid-plan. Bound
             // the worst-case tile counts from (n_pairs, NE, n_tiles) and fall back to the
             // host-staged batcher below when the bound does not fit.
-            const int n_tiles_w1_chk = FE / 128;
-            const int n_tiles_w2_chk = LD / 128;
+            const int n_tiles_w1_chk = (FE + 127) / 128;
+            const int n_tiles_w2_chk = (LD + 127) / 128;
             const int64_t m16_w1_ub = (int64_t)NE * n_tiles_w1_chk;
             const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
             const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
@@ -3920,8 +3920,8 @@ struct Mistral5Engine::Impl {
         // V100 Fused MXFP4 -> FP16 WMMA Grouped GEMM (M=32, N=128, K=256 coalesced + PTX prmt.b32; or --moe-qgemm-ref 64x64x32)
         const bool qref = opts.use_qgemm4_tc_ref;
         const int m_step = qref ? 64 : 32;
-        const int n_tiles_w1 = qref ? ((FE + 63) / 64) : (FE / 128);
-        const int n_tiles_w2 = qref ? ((LD + 63) / 64) : (LD / 128);
+        const int n_tiles_w1 = qref ? ((FE + 63) / 64) : ((FE + 127) / 128);
+        const int n_tiles_w2 = qref ? ((LD + 63) / 64) : ((LD + 127) / 128);
         const int16_t* exp_x_ptr = (opts.use_scaled_f16 && d_moe_x_exp != nullptr) ? d_moe_x_exp : nullptr;
         auto run_expert_batch_wmma = [&](const uint8_t* blob_base, const ExpGrp* grps, int n_grps, bool is_staged, int tile_slot) -> bool {
             kernels::MoETile* h_tl = h_moe_tiles_pin[tile_slot];
