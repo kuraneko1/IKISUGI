@@ -3665,6 +3665,30 @@ struct MoETile {
     int32_t  n_tile;   // N tile index (multiple of 64)
 };
 
+// Issue #142: shared output epilogue for grouped MXFP4 GEMMs.
+//   IS_W1: H_f16[row, col] = half(clamp_f16_range(clamp_sqreluf(v, clamp_scale)))
+//   W2 with tok_idx: routed_out[tok_idx[row], col] += v * tok_w[row]  (weighted atomic scatter fusion)
+//   W2 without tok_idx: Y_f32[row, col] = v  (legacy staging path)
+template <bool IS_W1>
+__device__ __forceinline__ void moe_grouped_write_out(void* __restrict__ out_ptr,
+                                                      int out_row0, int m_loc, int N, int n_abs,
+                                                      float v, float clamp_scale,
+                                                      const int32_t* __restrict__ tok_idx,
+                                                      const float* __restrict__ tok_w) {
+    const uint64_t row = (uint64_t)(out_row0 + m_loc);
+    if constexpr (IS_W1) {
+        __half* ho = static_cast<__half*>(out_ptr);
+        ho[row * (uint64_t)N + (uint64_t)n_abs] =
+            __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
+    } else if (tok_idx != nullptr) {
+        const int32_t t = __ldg(tok_idx + row);
+        const float w = __ldg(tok_w + row);
+        atomicAdd(static_cast<float*>(out_ptr) + (uint64_t)t * (uint64_t)N + (uint64_t)n_abs, v * w);
+    } else {
+        static_cast<float*>(out_ptr)[row * (uint64_t)N + (uint64_t)n_abs] = v;
+    }
+}
+
 // Persistent Grouped Fused MXFP4 -> FP16 WMMA GEMM for V100 (sm_70):
 //   M_TILE = 32, N_TILE = 128 (2x4 warps, 2 WMMA tiles/warp), K_TILE = 256 (8 MXFP4 blocks = 136 B/row)
 //   100% COALESCED 32-lane warp-per-row HBM2 load into sRaw[128][35] (odd stride = zero bank conflict!)
@@ -3685,7 +3709,9 @@ mxfp4_moe_grouped_wmma_kernel(
     float clamp_scale,
     bool split_half,
     bool use_soa = false,
-    const int16_t* __restrict__ row_exp_in = nullptr)
+    const int16_t* __restrict__ row_exp_in = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     using namespace nvcuda;
     __shared__ union {
@@ -3863,14 +3889,7 @@ mxfp4_moe_grouped_wmma_kernel(
                 const int shift = (int)((uint32_t)(uint16_t)row_exp_in[in_row0 + r] & 0x0fffu) - 512;
                 v = ldexpf(v, shift);
             }
-            if constexpr (IS_W1) {
-                __half* ho = static_cast<__half*>(out_ptr);
-                ho[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] =
-                    __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
-            } else {
-                float* yo = static_cast<float*>(out_ptr);
-                yo[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] = v;
-            }
+            moe_grouped_write_out<IS_W1>(out_ptr, out_row0, r, N, n0 + c, v, clamp_scale, tok_idx, tok_w);
         }
         __syncthreads();
     }
@@ -3908,7 +3927,9 @@ mxfp4_moe_grouped_m8n8k4_kernel(
     int N, int K,
     uint64_t w_byte_offset,
     float clamp_scale,
-    const int* __restrict__ n_tiles_ptr = nullptr)
+    const int* __restrict__ n_tiles_ptr = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     __shared__ uint32_t sRaw[128][35]; // 17.92 KiB: [0..31]=128B quants, [32..33]=8B scales (odd stride = 0 bank conflict)
     __shared__ __half   sA[2][32][40]; //  5.12 KiB double-buffered -> Total = 23.04 KiB (4 blocks/SM on Volta 96 KiB SMEM!)
@@ -4026,14 +4047,8 @@ mxfp4_moe_grouped_m8n8k4_kernel(
                 const int m_loc = wm * 16 + mi * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
                 if (m_loc < m_valid && n0 + n_loc < N) {
-                    if constexpr (IS_W1) {
-                        __half* ho = static_cast<__half*>(out_ptr);
-                        ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
-                            __float2half_rn(clamp_f16_range(clamp_sqreluf(ac[e_i], clamp_scale)));
-                    } else {
-                        float* yo = static_cast<float*>(out_ptr);
-                        yo[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] = ac[e_i];
-                    }
+                    moe_grouped_write_out<IS_W1>(out_ptr, out_row0, m_loc, N, n0 + n_loc,
+                                                 ac[e_i], clamp_scale, tok_idx, tok_w);
                 }
             }
         }
@@ -4053,7 +4068,9 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
     int N, int K,
     uint64_t w_byte_offset,
     float clamp_scale,
-    const int* __restrict__ n_tiles_ptr = nullptr)
+    const int* __restrict__ n_tiles_ptr = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     __shared__ uint32_t sRaw[128][19]; //  9.73 KiB: [0..15]=64B quants (4 SOA blocks), [16]=4B scales (odd stride = 0 bank conflict)
     __shared__ __half   sA[2][16][40]; //  2.56 KiB double-buffered -> Total = 12.29 KiB (7 blocks/SM on Volta 96 KiB!)
@@ -4169,14 +4186,8 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
                 const int m_loc = mi * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = warp * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
                 if (m_loc < m_valid && n0 + n_loc < N) {
-                    if constexpr (IS_W1) {
-                        __half* ho = static_cast<__half*>(out_ptr);
-                        ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
-                            __float2half_rn(clamp_f16_range(clamp_sqreluf(ac[e_i], clamp_scale)));
-                    } else {
-                        float* yo = static_cast<float*>(out_ptr);
-                        yo[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] = ac[e_i];
-                    }
+                    moe_grouped_write_out<IS_W1>(out_ptr, out_row0, m_loc, N, n0 + n_loc,
+                                                 ac[e_i], clamp_scale, tok_idx, tok_w);
                 }
             }
         }
@@ -4222,7 +4233,9 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
     int N, int K,
     uint64_t w_byte_offset,
     float clamp_scale,
-    const int* __restrict__ n_tiles_ptr = nullptr)
+    const int* __restrict__ n_tiles_ptr = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     constexpr int M_TILE = MG * 8;
     __shared__ uint32_t sRaw[128][35]; // [0..31]=8 blocks*4 words (128B), [32..33]=8 scale bytes
@@ -4349,7 +4362,9 @@ mxfp4_moe_grouped_m8n8k4_8w8b_kernel(
     int N, int K,
     uint64_t w_byte_offset,
     float clamp_scale,
-    const int* __restrict__ n_tiles_ptr = nullptr)
+    const int* __restrict__ n_tiles_ptr = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     constexpr int M_TILE = MG * 8;
     constexpr int N_TILE = 256;
@@ -4383,14 +4398,25 @@ mxfp4_moe_grouped_m8n8k4_8w8b_kernel(
         }
         for (int kb0 = 0; kb0 < nb_k; kb0 += 8) {
             const int n_sub = (nb_k - kb0 < 8) ? (nb_k - kb0) : 8;
-            #pragma unroll
-            for (int ri = 0; ri < 32; ++ri) {
-                const int r = warp * 32 + ri;
-                const bool row_ok = (n0 + r < N);
-                const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
-                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
-                    row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+            if (n0 + N_TILE <= N) {
+                #pragma unroll
+                for (int ri = 0; ri < 32; ++ri) {
+                    const int r = warp * 32 + ri;
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
+                        __ldg(sc_base + blk_off + (uint64_t)lane);
+                }
+            } else {
+                #pragma unroll
+                for (int ri = 0; ri < 32; ++ri) {
+                    const int r = warp * 32 + ri;
+                    const bool row_ok = (n0 + r < N);
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
+                        row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+                }
             }
             moe_load_sA_u4<M_TILE, 256>(&sA[0][0][0], in_ptr, in_row0, K, kb0, m_valid, tid);
             __syncthreads();
@@ -4436,14 +4462,8 @@ mxfp4_moe_grouped_m8n8k4_8w8b_kernel(
                 const int m_loc = g * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
                 if (m_loc < m_valid && n0 + n_loc < N) {
-                    if constexpr (IS_W1) {
-                        __half* ho = static_cast<__half*>(out_ptr);
-                        ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
-                            __float2half_rn(clamp_f16_range(clamp_sqreluf(acc[g][e_i], clamp_scale)));
-                    } else {
-                        float* yo = static_cast<float*>(out_ptr);
-                        yo[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] = acc[g][e_i];
-                    }
+                    moe_grouped_write_out<IS_W1>(out_ptr, out_row0, m_loc, N, n0 + n_loc,
+                                                 acc[g][e_i], clamp_scale, tok_idx, tok_w);
                 }
             }
         }
@@ -5393,7 +5413,9 @@ mxfp4_qgemm4_tc_ref_kernel(
     uint64_t w_byte_offset,
     float clamp_scale,
     bool split_half,
-    const int16_t* __restrict__ row_exp_in = nullptr)
+    const int16_t* __restrict__ row_exp_in = nullptr,
+    const int32_t* __restrict__ tok_idx = nullptr,
+    const float* __restrict__ tok_w = nullptr)
 {
     using namespace nvcuda;
     __shared__ union {
@@ -5490,14 +5512,7 @@ mxfp4_qgemm4_tc_ref_kernel(
                 const int shift = decode_row_shift(row_exp_in[in_row0 + r]);
                 v = ldexpf(v, shift);
             }
-            if constexpr (IS_W1) {
-                __half* ho = static_cast<__half*>(out_ptr);
-                ho[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] =
-                    __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
-            } else {
-                float* yo = static_cast<float*>(out_ptr);
-                yo[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] = v;
-            }
+            moe_grouped_write_out<IS_W1>(out_ptr, out_row0, r, N, n0 + c, v, clamp_scale, tok_idx, tok_w);
         }
         __syncthreads();
     }
