@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::mistral5::kernels {
 
@@ -1176,27 +1177,108 @@ __global__ void gdp_scan_kernel(float* __restrict__ o_out,
     for (uint32_t dk = 0; dk < qk_d; ++dk) Sh[(uint64_t)dk * v_d + dv] = s_col[dk];
 }
 
-// Column-split single-warp GDP scan (V100 96-block 2-thread/col + 4-way unroll, bit-exact FP32):
-// Grid (v_heads=24, 4) = 96 blocks across all 80 V100 SMs, blockDim = 32 (16 cols x 2 threads/col -> 2.46x faster!).
+// Column-split warp GDP scan (V100 2-thread/col + 4-way unroll, bit-exact FP32):
+// COLS columns per block (2 lane threads/column: dk 0..63 and 64..127).
+// COLS=8 (default): grid (v_heads=24, 8) = 192 blocks, blockDim = 16 (32B row = one DRAM sector).
+// COLS=16:          grid (v_heads=24, 4) = 96 blocks, blockDim = 32 (legacy path).
+// COLS=4:           grid (v_heads=24, 16) = 384 blocks, blockDim = 8 (slower; A/B only).
+// The 32-lane K/Q norm reduction tree is reproduced exactly with fewer active lanes so the
+// per-column FP32 state update (and every stored value) is bit-identical to the legacy layout.
+// HAS_SNAP=false compiles out the MTP rollback state snapshots (avoids local-stack spill).
+template <uint32_t COLS, bool SCALE>
+__device__ __forceinline__ void gdp_cols_load_norm(float* __restrict__ sh,
+                                                   const float* __restrict__ src,
+                                                   uint32_t lane, uint32_t mask,
+                                                   float post_scale) {
+    if constexpr (COLS == 16u) {
+        float v = 0.0f;
+        for (uint32_t dk = lane; dk < 128u; dk += 32u) {
+            float x = src[dk];
+            sh[dk] = x;
+            v = fmaf(x, x, v);
+        }
+        float s = warp_sum(v);
+        s = __shfl_sync(mask, s, 0);
+        const float inv = SCALE ? (rsqrtf(s + 1e-6f) * post_scale) : rsqrtf(s + 1e-6f);
+        for (uint32_t dk = lane; dk < 128u; dk += 32u) sh[dk] *= inv;
+    } else if constexpr (COLS == 8u) {
+        const uint32_t i = lane; // 0..15: emulates legacy lanes i and i+16
+        float vals[8];
+        float pa = 0.0f, pb = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t dk = i + j * 32u;
+            vals[j] = src[dk];
+            pa = fmaf(vals[j], vals[j], pa);
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t dk = i + 16u + j * 32u;
+            vals[4u + j] = src[dk];
+            pb = fmaf(vals[4u + j], vals[4u + j], pb);
+        }
+        float s = pa + pb; // legacy shfl_down(16): p_i + p_{i+16}
+        #pragma unroll
+        for (uint32_t off = 8u; off > 0u; off >>= 1) s += __shfl_down_sync(mask, s, off);
+        s = __shfl_sync(mask, s, 0);
+        const float inv = SCALE ? (rsqrtf(s + 1e-6f) * post_scale) : rsqrtf(s + 1e-6f);
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) sh[i + j * 32u] = vals[j] * inv;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) sh[i + 16u + j * 32u] = vals[4u + j] * inv;
+    } else { // COLS == 4: 8 active lanes, each emulates legacy lanes i, i+8, i+16, i+24
+        const uint32_t i = lane; // 0..7
+        float vals[16];
+        float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const uint32_t base[4] = {0u, 16u, 8u, 24u};
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t dk = i + base[g] + j * 32u;
+                vals[g * 4u + j] = src[dk];
+                p[g] = fmaf(vals[g * 4u + j], vals[g * 4u + j], p[g]);
+            }
+        }
+        const float q0 = p[0] + p[1];
+        const float q1 = p[2] + p[3];
+        float s = q0 + q1; // legacy shfl_down(16) then shfl_down(8)
+        #pragma unroll
+        for (uint32_t off = 4u; off > 0u; off >>= 1) s += __shfl_down_sync(mask, s, off);
+        s = __shfl_sync(mask, s, 0);
+        const float inv = SCALE ? (rsqrtf(s + 1e-6f) * post_scale) : rsqrtf(s + 1e-6f);
+        #pragma unroll
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                sh[i + base[g] + j * 32u] = vals[g * 4u + j] * inv;
+            }
+        }
+    }
+}
+
+template <uint32_t COLS, bool HAS_SNAP>
 __global__ void __launch_bounds__(32, 4)
-gdp_scan_cols_kernel(float* __restrict__ o_out,
-                     float* __restrict__ S_buf,
-                     const float* __restrict__ q,
-                     const float* __restrict__ k,
-                     const float* __restrict__ v,
-                     const float* __restrict__ dec_raw,
-                     const float* __restrict__ beta_raw,
-                     const float* __restrict__ a_log,
-                     const float* __restrict__ dt_bias,
-                     uint32_t T, uint32_t qk_heads, uint32_t v_heads,
-                     uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb,
-                     float* __restrict__ snap_S = nullptr,
-                     uint64_t snap_t_stride = 0) {
+gdp_scan_cols_kernel_t(float* __restrict__ o_out,
+                       float* __restrict__ S_buf,
+                       const float* __restrict__ q,
+                       const float* __restrict__ k,
+                       const float* __restrict__ v,
+                       const float* __restrict__ dec_raw,
+                       const float* __restrict__ beta_raw,
+                       const float* __restrict__ a_log,
+                       const float* __restrict__ dt_bias,
+                       uint32_t T, uint32_t qk_heads, uint32_t v_heads,
+                       uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb,
+                       float* __restrict__ snap_S = nullptr,
+                       uint64_t snap_t_stride = 0) {
+    constexpr uint32_t kBlockThreads = 2u * COLS;
+    constexpr uint32_t kMask = (kBlockThreads == 32u) ? 0xffffffffu : ((1u << kBlockThreads) - 1u);
     const uint32_t hv = blockIdx.x;
-    const uint32_t lane = threadIdx.x;        // 0..31
-    const uint32_t col_in_blk = lane >> 1;    // 0..15
+    const uint32_t lane = threadIdx.x;        // 0..2*COLS-1
+    const uint32_t col_in_blk = lane >> 1;    // 0..COLS-1
     const uint32_t half_dk = lane & 1u;       // 0: dk=0..63, 1: dk=64..127
-    const uint32_t dv = blockIdx.y * 16u + col_in_blk;
+    const uint32_t dv = blockIdx.y * COLS + col_in_blk;
     if (hv >= v_heads || dv >= v_d) return;
 
     const uint32_t hqk = hv / (v_heads / qk_heads);
@@ -1225,17 +1307,8 @@ gdp_scan_cols_kernel(float* __restrict__ o_out,
 
         for (uint32_t step = 0; step < nh; ++step) {
             const float* kt = k + (uint64_t)t * nh * qk_dim + (uint64_t)(hqk * nh + step) * qk_d;
-            float kn2 = 0.0f;
-            for (uint32_t dk = lane; dk < 128u; dk += 32u) {
-                float kv = kt[dk];
-                k_sh[dk] = kv;
-                kn2 = fmaf(kv, kv, kn2);
-            }
-            float ksum = warp_sum(kn2);
-            ksum = __shfl_sync(0xffffffffu, ksum, 0);
-            const float kinv = rsqrtf(ksum + 1e-6f);
-            for (uint32_t dk = lane; dk < 128u; dk += 32u) k_sh[dk] *= kinv;
-            __syncwarp();
+            gdp_cols_load_norm<COLS, false>(k_sh, kt, lane, kMask, 1.0f);
+            __syncwarp(kMask);
 
             const float beta = sigmoidf(beta_raw[(uint64_t)t * nh * v_heads + (uint64_t)hv * nh + step]);
             const float vt = v[(uint64_t)t * nh * v_dim + (uint64_t)(hv * nh + step) * v_d + dv];
@@ -1248,26 +1321,17 @@ gdp_scan_cols_kernel(float* __restrict__ o_out,
                 sk3 = fmaf(s_col[i + 3], k_sh[dk0 + i + 3], sk3);
             }
             float sk = (sk0 + sk1) + (sk2 + sk3);
-            sk += __shfl_xor_sync(0xffffffffu, sk, 1);
+            sk += __shfl_xor_sync(kMask, sk, 1);
 
             const float delta = beta * (vt - sk);
             #pragma unroll
             for (uint32_t i = 0; i < 64u; ++i) s_col[i] = fmaf(k_sh[dk0 + i], delta, s_col[i]);
-            __syncwarp();
+            __syncwarp(kMask);
         }
 
         const float* qt = q + ((uint64_t)t * qk_dim + (uint64_t)hqk * qk_d);
-        float qn2 = 0.0f;
-        for (uint32_t dk = lane; dk < 128u; dk += 32u) {
-            float qv = qt[dk];
-            q_sh[dk] = qv;
-            qn2 = fmaf(qv, qv, qn2);
-        }
-        float qsum = warp_sum(qn2);
-        qsum = __shfl_sync(0xffffffffu, qsum, 0);
-        const float qinv = rsqrtf(qsum + 1e-6f) * q_scale;
-        for (uint32_t dk = lane; dk < 128u; dk += 32u) q_sh[dk] *= qinv;
-        __syncwarp();
+        gdp_cols_load_norm<COLS, true>(q_sh, qt, lane, kMask, q_scale);
+        __syncwarp(kMask);
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         #pragma unroll
@@ -1278,19 +1342,71 @@ gdp_scan_cols_kernel(float* __restrict__ o_out,
             a3 = fmaf(s_col[i + 3], q_sh[dk0 + i + 3], a3);
         }
         float acc = (a0 + a1) + (a2 + a3);
-        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        acc += __shfl_xor_sync(kMask, acc, 1);
         if (half_dk == 0u) o_out[(uint64_t)t * v_dim + (uint64_t)hv * v_d + dv] = acc;
-        if (snap_S && t + 1u < T) {
-            const uint64_t base_t = (uint64_t)t * (snap_t_stride ? snap_t_stride : S_layer_el);
-            float* dst = snap_S + base_t + (uint64_t)hv * qk_d * v_d;
-            #pragma unroll 4
-            for (uint32_t i = 0; i < 64u; ++i) dst[(uint64_t)(dk0 + i) * v_d + dv] = s_col[i];
+        if constexpr (HAS_SNAP) {
+            if (snap_S && t + 1u < T) {
+                const uint64_t base_t = (uint64_t)t * (snap_t_stride ? snap_t_stride : S_layer_el);
+                float* dst = snap_S + base_t + (uint64_t)hv * qk_d * v_d;
+                #pragma unroll
+                for (uint32_t i = 0; i < 64u; ++i) dst[(uint64_t)(dk0 + i) * v_d + dv] = s_col[i];
+            }
         }
-        __syncwarp();
+        __syncwarp(kMask);
     }
 
     #pragma unroll
     for (uint32_t i = 0; i < 64u; ++i) Sh[(uint64_t)(dk0 + i) * v_d + dv] = s_col[i];
+}
+
+inline int gdp_scan_cols_env_cols() {
+    const char* e = std::getenv("STRATA_GDP_SCAN_COLS");
+    if (!e || !*e) return 8;
+    const int v = std::atoi(e);
+    if (v == 4 || v == 8 || v == 16) return v;
+    return 8;
+}
+
+inline void launch_gdp_scan_cols(float* o_out, float* S_buf, const float* q, const float* k,
+                                 const float* v, const float* dec_raw, const float* beta_raw,
+                                 const float* a_log, const float* dt_bias,
+                                 uint32_t T, uint32_t qk_heads, uint32_t v_heads,
+                                 uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb,
+                                 float* snap_S, uint64_t snap_t_stride, cudaStream_t stream) {
+    const bool has_snap = (snap_S != nullptr);
+    if (v_d == 64u && qk_d == 128u) {
+        const int cols = gdp_scan_cols_env_cols();
+        if (cols == 8) {
+            if (has_snap)
+                gdp_scan_cols_kernel_t<8, true><<<dim3(v_heads, 8u), 16u, 0, stream>>>(
+                    o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+                    qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
+            else
+                gdp_scan_cols_kernel_t<8, false><<<dim3(v_heads, 8u), 16u, 0, stream>>>(
+                    o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+                    qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
+            return;
+        }
+        if (cols == 4) {
+            if (has_snap)
+                gdp_scan_cols_kernel_t<4, true><<<dim3(v_heads, 16u), 8u, 0, stream>>>(
+                    o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+                    qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
+            else
+                gdp_scan_cols_kernel_t<4, false><<<dim3(v_heads, 16u), 8u, 0, stream>>>(
+                    o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+                    qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
+            return;
+        }
+    }
+    if (has_snap)
+        gdp_scan_cols_kernel_t<16, true><<<dim3(v_heads, 4u), 32u, 0, stream>>>(
+            o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+            qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
+    else
+        gdp_scan_cols_kernel_t<16, false><<<dim3(v_heads, 4u), 32u, 0, stream>>>(
+            o_out, S_buf, q, k, v, dec_raw, beta_raw, a_log, dt_bias, T, qk_heads, v_heads,
+            qk_d, v_d, nh, decay_lb, snap_S, snap_t_stride);
 }
 
 // Chunkwise WY FP16 Tensor Core GDP Prefill kernel for V100 (sm_70) (Issue #24):

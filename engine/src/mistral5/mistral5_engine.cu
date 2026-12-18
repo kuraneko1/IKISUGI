@@ -5988,13 +5988,12 @@ struct Mistral5Engine::Impl {
                         (uint32_t)T, (uint32_t)cfg.gdp_qk_heads, (uint32_t)cfg.gdp_v_heads,
                         cfg.gdp_decay_lower_bound);
                 } else if (cfg.gdp_v_head_dim == 64 && cfg.gdp_qk_head_dim == 128) {
-                    dim3 gdp_g((uint32_t)cfg.gdp_v_heads, 4u);
-                    kernels::gdp_scan_cols_kernel<<<gdp_g, 32u, 0, stream>>>(
+                    kernels::launch_gdp_scan_cols(
                         d_gdp_o, gdp_S[(size_t)gi], d_qc, d_kc, d_vc, d_dec, d_beta, g.a_log, g.dt_bias,
                         (uint32_t)T, (uint32_t)cfg.gdp_qk_heads, (uint32_t)cfg.gdp_v_heads,
                         (uint32_t)cfg.gdp_qk_head_dim, (uint32_t)cfg.gdp_v_head_dim, (uint32_t)NH,
                         cfg.gdp_decay_lower_bound, s_snap,
-                        (uint64_t)(save_gdp_snap ? gdp_live_total[gdp_stage[(size_t)gi]] : 0));
+                        (uint64_t)(save_gdp_snap ? gdp_live_total[gdp_stage[(size_t)gi]] : 0), stream);
                 } else {
                     kernels::gdp_scan_kernel<<<(uint32_t)cfg.gdp_v_heads, (uint32_t)cfg.gdp_v_head_dim, 0, stream>>>(
                         d_gdp_o, gdp_S[(size_t)gi], d_qc, d_kc, d_vc, d_dec, d_beta, g.a_log, g.dt_bias,
