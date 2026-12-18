@@ -479,6 +479,15 @@ inline bool parse_mistral5_config_str(const std::string& json_str, Mistral5Confi
     return parse_mistral5_config_json(root, cfg, err);
 }
 
+inline int safetensors_dtype_itemsize(const std::string& dtype) {
+    if (dtype == "BOOL" || dtype == "U8" || dtype == "I8" ||
+        dtype == "F8_E4M3" || dtype == "F8_E5M2") return 1;
+    if (dtype == "U16" || dtype == "I16" || dtype == "F16" || dtype == "BF16") return 2;
+    if (dtype == "U32" || dtype == "I32" || dtype == "F32") return 4;
+    if (dtype == "U64" || dtype == "I64" || dtype == "F64") return 8;
+    return 0;
+}
+
 struct TensorEntry {
     int shard_idx = -1;
     std::string dtype;
@@ -564,33 +573,52 @@ public:
                 te.shard_idx = (int)si;
                 te.dtype = info["dtype"].as_str();
                 if (te.dtype.empty()) { err = "missing dtype in " + files[si]; return false; }
+                const int itemsize = safetensors_dtype_itemsize(te.dtype);
+                if (itemsize <= 0) {
+                    err = "unsupported dtype " + te.dtype + " in " + files[si];
+                    return false;
+                }
                 const auto& sh = info["shape"];
                 if (sh.type != JsonVal::J_ARR) { err = "missing shape in " + files[si]; return false; }
+                uint64_t shape_elems = 1;
                 for (const auto& d : sh.arr) {
-                    int64_t dim = d.as_i64(-1);
-                    if (d.type != JsonVal::J_NUM || dim < 0) {
+                    int64_t dim = -1;
+                    if (!d.as_i64_exact(dim) || dim < 0) {
                         err = "invalid shape in " + files[si];
                         return false;
                     }
+                    if (dim != 0 && shape_elems > std::numeric_limits<uint64_t>::max() / (uint64_t)dim) {
+                        err = "tensor shape overflow in " + files[si];
+                        return false;
+                    }
+                    shape_elems *= (uint64_t)dim;
                     te.shape.push_back(dim);
                 }
+                if (shape_elems > std::numeric_limits<uint64_t>::max() / (uint64_t)itemsize) {
+                    err = "tensor shape overflow in " + files[si];
+                    return false;
+                }
+                const uint64_t expected_nbytes = shape_elems * (uint64_t)itemsize;
                 const auto& offs = info["data_offsets"];
                 if (offs.type != JsonVal::J_ARR || offs.arr.size() != 2) {
                     err = "invalid data_offsets in " + files[si];
                     return false;
                 }
-                if (offs.arr[0].type != JsonVal::J_NUM || offs.arr[1].type != JsonVal::J_NUM) {
+                int64_t o0s = -1, o1s = -1;
+                if (!offs.arr[0].as_i64_exact(o0s) || !offs.arr[1].as_i64_exact(o1s)) {
                     err = "invalid data_offsets in " + files[si];
                     return false;
                 }
-                int64_t o0s = offs.arr[0].as_i64(-1);
-                int64_t o1s = offs.arr[1].as_i64(-1);
                 if (o0s < 0 || o1s < o0s) {
                     err = "invalid data_offsets range in " + files[si];
                     return false;
                 }
                 uint64_t o0 = (uint64_t)o0s;
                 uint64_t o1 = (uint64_t)o1s;
+                if (o1 - o0 != expected_nbytes) {
+                    err = "tensor size does not match shape in " + files[si];
+                    return false;
+                }
                 if (base > file_size || o1 > file_size - base) {
                     err = "tensor data out of bounds in " + files[si];
                     return false;
