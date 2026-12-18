@@ -200,6 +200,9 @@ struct Tp2Runner {
     uint16_t* h_mtp_emb_pin = nullptr;           // pinned [kTpBatchT * E] dedicated to MTP H2D
     cudaEvent_t ev_emb_done[3][2] = {};          // [0/1=main micro-batches, 2=MTP][rank] H2D complete
     bool emb_buf_busy[3] = {false, false, false};
+    // Issue #178: reusable pinned logits staging for stochastic MTP/verify D2H (T tokens per rank).
+    float* h_logits_pin[2] = {nullptr, nullptr};
+    size_t h_logits_pin_toks = 0;
 
     // Derived TP=2 local dimensions
     int E = 0, WR = 0, NE = 0, K = 0, LD = 0, FE = 0, FE_loc = 0, FD = 0, FD_loc = 0;
@@ -235,8 +238,10 @@ struct Tp2Runner {
         for (int m = 0; m < 3; ++m) emb_buf_busy[m] = false;
         for (int i = 0; i < 2; ++i) {
             if (h_emb_pin[i]) { cudaFreeHost(h_emb_pin[i]); h_emb_pin[i] = nullptr; }
+            if (h_logits_pin[i]) { cudaFreeHost(h_logits_pin[i]); h_logits_pin[i] = nullptr; }
             r[i].destroy();
         }
+        h_logits_pin_toks = 0;
         if (h_mtp_emb_pin) { cudaFreeHost(h_mtp_emb_pin); h_mtp_emb_pin = nullptr; }
         initialized = false;
     }
@@ -517,6 +522,19 @@ struct Tp2Runner {
         r[0].v_offset = 0; r[0].v_loc = cfg.vocab_size / 2;
         r[1].v_offset = cfg.vocab_size / 2; r[1].v_loc = cfg.vocab_size - r[0].v_loc;
         if (!upload_f16_rows(gguf, "output.weight", r[0].d_lm_head, r[1].d_lm_head, cfg.vocab_size, E, f16_sc, err)) return false;
+        {
+            const size_t logits_pin_toks = (size_t)std::max(4, 1 + cfg.mtp_depth);
+            for (int rk = 0; rk < 2; ++rk) {
+                void* raw = nullptr;
+                cudaError_t ce = cudaHostAlloc(&raw, logits_pin_toks * (size_t)r[rk].v_loc * sizeof(float), cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    err = std::string("TP2 pinned logits alloc failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                h_logits_pin[rk] = static_cast<float*>(raw);
+            }
+            h_logits_pin_toks = logits_pin_toks;
+        }
 
         // 2. All blocks sharded 50:50
         r[0].blocks.resize((int)cfg.blocks.size());
@@ -2051,15 +2069,27 @@ struct Tp2Runner {
                     }
                 }
             } else {
-                std::vector<float> l0((size_t)T * r[0].v_loc), l1((size_t)T * r[1].v_loc);
-                cudaSetDevice(r[0].gpu_id); cudaMemcpyAsync(l0.data(), r[0].d_logits, l0.size() * 4, cudaMemcpyDeviceToHost, r[0].stream);
-                cudaSetDevice(r[1].gpu_id); cudaMemcpyAsync(l1.data(), r[1].d_logits, l1.size() * 4, cudaMemcpyDeviceToHost, r[1].stream);
+                const bool use_pin = (T <= (int)h_logits_pin_toks && h_logits_pin[0] && h_logits_pin[1]);
+                std::vector<float> l0_fb, l1_fb;
+                float* l0 = nullptr;
+                float* l1 = nullptr;
+                if (use_pin) {
+                    l0 = h_logits_pin[0];
+                    l1 = h_logits_pin[1];
+                } else {
+                    l0_fb.resize((size_t)T * r[0].v_loc);
+                    l1_fb.resize((size_t)T * r[1].v_loc);
+                    l0 = l0_fb.data();
+                    l1 = l1_fb.data();
+                }
+                cudaSetDevice(r[0].gpu_id); cudaMemcpyAsync(l0, r[0].d_logits, (size_t)T * r[0].v_loc * 4, cudaMemcpyDeviceToHost, r[0].stream);
+                cudaSetDevice(r[1].gpu_id); cudaMemcpyAsync(l1, r[1].d_logits, (size_t)T * r[1].v_loc * 4, cudaMemcpyDeviceToHost, r[1].stream);
                 for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
                 if (all_logits_out) {
                     all_logits_out->resize((size_t)T * cfg.vocab_size);
                     for (int t = 0; t < T; ++t) {
-                        std::memcpy(all_logits_out->data() + (size_t)t * cfg.vocab_size, l0.data() + (size_t)t * r[0].v_loc, (size_t)r[0].v_loc * 4);
-                        std::memcpy(all_logits_out->data() + (size_t)t * cfg.vocab_size + r[1].v_offset, l1.data() + (size_t)t * r[1].v_loc, (size_t)r[1].v_loc * 4);
+                        std::memcpy(all_logits_out->data() + (size_t)t * cfg.vocab_size, l0 + (size_t)t * r[0].v_loc, (size_t)r[0].v_loc * 4);
+                        std::memcpy(all_logits_out->data() + (size_t)t * cfg.vocab_size + r[1].v_offset, l1 + (size_t)t * r[1].v_loc, (size_t)r[1].v_loc * 4);
                     }
                 }
             }
@@ -2633,20 +2663,40 @@ struct Tp2Runner {
                     *out_conf_prob = (float)(1.0 / sum_tot);
                 }
             } else {
-                std::vector<float> full_l(cfg.vocab_size);
-                cudaSetDevice(r[0].gpu_id); cudaMemcpyAsync(full_l.data(), r[0].d_logits, (size_t)r[0].v_loc * 4, cudaMemcpyDeviceToHost, r[0].stream);
-                cudaSetDevice(r[1].gpu_id); cudaMemcpyAsync(full_l.data() + r[1].v_offset, r[1].d_logits, (size_t)r[1].v_loc * 4, cudaMemcpyDeviceToHost, r[1].stream);
-                for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
-                if (draft_logits_out) *draft_logits_out = full_l;
+                const bool use_pin = (h_logits_pin[0] && h_logits_pin[1] && h_logits_pin_toks >= 1);
+                std::vector<float> full_l_fb;
+                float* full_l = nullptr;
+                if (use_pin) {
+                    cudaSetDevice(r[0].gpu_id); cudaMemcpyAsync(h_logits_pin[0], r[0].d_logits, (size_t)r[0].v_loc * 4, cudaMemcpyDeviceToHost, r[0].stream);
+                    cudaSetDevice(r[1].gpu_id); cudaMemcpyAsync(h_logits_pin[1], r[1].d_logits, (size_t)r[1].v_loc * 4, cudaMemcpyDeviceToHost, r[1].stream);
+                    for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
+                    if (draft_logits_out) {
+                        draft_logits_out->resize((size_t)cfg.vocab_size);
+                        std::memcpy(draft_logits_out->data(), h_logits_pin[0], (size_t)r[0].v_loc * 4);
+                        std::memcpy(draft_logits_out->data() + r[1].v_offset, h_logits_pin[1], (size_t)r[1].v_loc * 4);
+                    }
+                } else {
+                    full_l_fb.resize(cfg.vocab_size);
+                    full_l = full_l_fb.data();
+                    cudaSetDevice(r[0].gpu_id); cudaMemcpyAsync(full_l, r[0].d_logits, (size_t)r[0].v_loc * 4, cudaMemcpyDeviceToHost, r[0].stream);
+                    cudaSetDevice(r[1].gpu_id); cudaMemcpyAsync(full_l + r[1].v_offset, r[1].d_logits, (size_t)r[1].v_loc * 4, cudaMemcpyDeviceToHost, r[1].stream);
+                    for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
+                    if (draft_logits_out) *draft_logits_out = full_l_fb;
+                }
                 if (next_tok_out || out_conf_prob) {
+                    auto logit_at = [&](int i) -> float {
+                        if (!use_pin) return full_l[i];
+                        return (i >= r[1].v_offset) ? h_logits_pin[1][i - r[1].v_offset] : h_logits_pin[0][i];
+                    };
                     int best_i = 0; float best_v = -3.4e38f;
                     for (int i = 0; i < cfg.vocab_size; ++i) {
-                        if (full_l[i] > best_v) { best_v = full_l[i]; best_i = i; }
+                        const float v = logit_at(i);
+                        if (v > best_v) { best_v = v; best_i = i; }
                     }
                     if (next_tok_out) *next_tok_out = best_i;
                     if (out_conf_prob) {
                         double sum_e = 0.0;
-                        for (int i = 0; i < cfg.vocab_size; ++i) sum_e += std::exp((double)(full_l[i] - best_v));
+                        for (int i = 0; i < cfg.vocab_size; ++i) sum_e += std::exp((double)(logit_at(i) - best_v));
                         *out_conf_prob = (float)(1.0 / sum_e);
                     }
                 }
