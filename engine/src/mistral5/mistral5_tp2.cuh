@@ -356,7 +356,15 @@ struct Tp2Runner {
             err = "--gpu-verify is not supported with --tp 2";
             return false;
         }
+        if (opts.mxfp4_split_half) {
+            err = "--split-half is not supported with --tp 2 (TP2 requires OCP interleaved MXFP4 experts)";
+            return false;
+        }
         if (!validate_config(err)) return false;
+        if (opts.verbose) {
+            std::fprintf(stderr, "[mistral5-tp2] KV cache: Q8_0%s (FP16 KV is not implemented for --tp 2)\n",
+                         opts.kv_q8 ? "" : " [--kv-q8 implied]");
+        }
         h_tok_embd = &emb_table;
         tok_embd_is_f16 = emb_is_f16;
 
