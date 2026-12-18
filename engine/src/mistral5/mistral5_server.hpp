@@ -21,12 +21,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::mistral5 {
@@ -115,15 +117,37 @@ inline bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-inline void send_http_response(int fd, int code, const char* status, const char* ctype, const std::string& body) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << " " << status << "\r\n"
-        << "Content-Type: " << ctype << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "X-Content-Type-Options: nosniff\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    send_str(fd, oss.str());
+inline void send_http_response(int fd, int code, const char* status, const char* ctype,
+                               const char* body, size_t body_len) {
+    char hdr[512];
+    int n = std::snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Connection: close\r\n\r\n",
+        code, status, ctype, body_len);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(hdr)) {
+        std::string hbuf((size_t)n + 1, '\0');
+        std::snprintf(hbuf.data(), hbuf.size(),
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Connection: close\r\n\r\n",
+            code, status, ctype, body_len);
+        hbuf.resize((size_t)n);
+        if (!send_str(fd, hbuf)) return;
+    } else {
+        if (!send_all(fd, hdr, (size_t)n)) return;
+    }
+    if (body_len > 0 && !send_all(fd, body, body_len)) return;
+}
+
+inline void send_http_response(int fd, int code, const char* status, const char* ctype,
+                               std::string_view body) {
+    send_http_response(fd, code, status, ctype, body.data(), body.size());
 }
 
 inline const char* guess_mime_type(const std::string& path) {
@@ -145,7 +169,109 @@ inline const char* guess_mime_type(const std::string& path) {
     return "application/octet-stream";
 }
 
-inline bool serve_static_file(int fd, const std::string& webui_dir, const std::string& req_path) {
+// Bounded content cache for static WebUI files. Entries are keyed by the
+// canonical path and revalidated against stat() metadata on every request, so
+// an updated file is re-read. Extra path containment checks still run per
+// request in serve_static_file().
+struct StaticFileCache {
+    static constexpr size_t kMaxEntryBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxTotalBytes = 32u * 1024u * 1024u;
+    static constexpr size_t kMaxEntries = 256;
+
+    struct Entry {
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+        int64_t ctime_sec = 0;
+        int64_t ctime_nsec = 0;
+        int64_t size = 0;
+        std::shared_ptr<const std::string> body;
+    };
+
+    std::mutex mu;
+    std::string cached_root_dir;
+    std::string cached_root_real;
+    bool root_ok = false;
+    std::unordered_map<std::string, Entry> entries;
+    size_t total_bytes = 0;
+
+    // Returns false if the directory cannot be resolved. Only successful
+    // resolutions are cached.
+    bool canonical_root(const std::string& webui_dir, std::string& out) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (root_ok && cached_root_dir == webui_dir) {
+                out = cached_root_real;
+                return true;
+            }
+        }
+        char real_web[4096];
+        if (!::realpath(webui_dir.c_str(), real_web)) return false;
+        std::string root(real_web);
+        if (!root.empty() && root.back() == '/') root.pop_back();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cached_root_dir = webui_dir;
+            cached_root_real = root;
+            root_ok = true;
+        }
+        out = std::move(root);
+        return true;
+    }
+
+    static bool matches(const Entry& e, const struct stat& st) {
+        return e.dev == (uint64_t)st.st_dev &&
+               e.ino == (uint64_t)st.st_ino &&
+               e.mtime_sec == (int64_t)st.st_mtim.tv_sec &&
+               e.mtime_nsec == (int64_t)st.st_mtim.tv_nsec &&
+               e.ctime_sec == (int64_t)st.st_ctim.tv_sec &&
+               e.ctime_nsec == (int64_t)st.st_ctim.tv_nsec &&
+               e.size == (int64_t)st.st_size;
+    }
+
+    std::shared_ptr<const std::string> lookup(const std::string& key, const struct stat& st) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(key);
+        if (it == entries.end() || !matches(it->second, st)) return nullptr;
+        return it->second.body;
+    }
+
+    void store(const std::string& key, const struct stat& st,
+               std::shared_ptr<const std::string> body) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(key);
+        if (it != entries.end()) {
+            total_bytes -= it->second.body ? it->second.body->size() : 0;
+            entries.erase(it);
+        }
+        Entry e;
+        e.dev = (uint64_t)st.st_dev;
+        e.ino = (uint64_t)st.st_ino;
+        e.mtime_sec = (int64_t)st.st_mtim.tv_sec;
+        e.mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        e.ctime_sec = (int64_t)st.st_ctim.tv_sec;
+        e.ctime_nsec = (int64_t)st.st_ctim.tv_nsec;
+        e.size = (int64_t)st.st_size;
+        e.body = std::move(body);
+        total_bytes += e.body->size();
+        entries.emplace(key, std::move(e));
+        if (entries.size() > kMaxEntries || total_bytes > kMaxTotalBytes) {
+            for (auto it2 = entries.begin(); it2 != entries.end();) {
+                if (it2->first != key &&
+                    (entries.size() > kMaxEntries || total_bytes > kMaxTotalBytes)) {
+                    total_bytes -= it2->second.body ? it2->second.body->size() : 0;
+                    it2 = entries.erase(it2);
+                } else {
+                    ++it2;
+                }
+            }
+        }
+    }
+};
+
+inline bool serve_static_file(int fd, const std::string& webui_dir, const std::string& req_path,
+                              StaticFileCache* cache = nullptr) {
     if (webui_dir.empty()) return false;
     std::string rel = req_path;
     auto qpos = rel.find('?');
@@ -155,22 +281,45 @@ inline bool serve_static_file(int fd, const std::string& webui_dir, const std::s
     if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
         rel.find('\0') != std::string::npos) return false;
     std::string full = webui_dir + rel;
-    char real_web[4096], real_full[4096];
-    if (!::realpath(webui_dir.c_str(), real_web) || !::realpath(full.c_str(), real_full)) return false;
-    std::string web_root(real_web);
-    if (!web_root.empty() && web_root.back() == '/') web_root.pop_back();
+    char real_full[4096];
+    if (!::realpath(full.c_str(), real_full)) return false;
+    std::string web_root;
+    if (cache) {
+        if (!cache->canonical_root(webui_dir, web_root)) return false;
+    } else {
+        char real_web[4096];
+        if (!::realpath(webui_dir.c_str(), real_web)) return false;
+        web_root.assign(real_web);
+        if (!web_root.empty() && web_root.back() == '/') web_root.pop_back();
+    }
     std::string full_real(real_full);
     if (full_real.compare(0, web_root.size(), web_root) != 0 ||
         (full_real.size() > web_root.size() && full_real[web_root.size()] != '/')) {
         return false;
     }
     struct stat st{};
-    if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    std::ifstream ifs(full, std::ios::binary);
+    if (::stat(full_real.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    const char* mime = guess_mime_type(full);
+    std::shared_ptr<const std::string> cached;
+    if (cache) cached = cache->lookup(full_real, st);
+    if (cached) {
+        send_http_response(fd, 200, "OK", mime, *cached);
+        return true;
+    }
+    std::ifstream ifs(full_real, std::ios::binary);
     if (!ifs) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    send_http_response(fd, 200, "OK", guess_mime_type(full), ss.str());
+    std::string content;
+    if (st.st_size > 0) {
+        content.resize((size_t)st.st_size);
+        if (!ifs.read(content.data(), (std::streamsize)content.size())) return false;
+    }
+    if (cache && content.size() <= StaticFileCache::kMaxEntryBytes) {
+        auto sp = std::make_shared<const std::string>(std::move(content));
+        cache->store(full_real, st, sp);
+        send_http_response(fd, 200, "OK", mime, *sp);
+    } else {
+        send_http_response(fd, 200, "OK", mime, content);
+    }
     return true;
 }
 
@@ -737,6 +886,7 @@ inline int run_http_server(Mistral5Engine& engine,
     std::mutex eng_mu;
     std::mutex settings_mu;
     std::mutex image_decode_mu;
+    StaticFileCache static_file_cache;
     std::string saved_settings = "{}";
     std::atomic<bool> is_generating{false};
     std::atomic<int> active_conns{0};
@@ -1188,7 +1338,7 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
 
-        if (method == "GET" && serve_static_file(fd, webui_dir, raw_path)) {
+        if (method == "GET" && serve_static_file(fd, webui_dir, raw_path, &static_file_cache)) {
             close_fd();
             return;
         }
