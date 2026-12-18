@@ -324,6 +324,10 @@ struct Tp2Runner {
         destroy();
         cfg = c;
         opts = o;
+        if (opts.enable_gpu_verify) {
+            err = "--gpu-verify is not supported with --tp 2";
+            return false;
+        }
         h_tok_embd = &emb_table;
         tok_embd_is_f16 = emb_is_f16;
 
