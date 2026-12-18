@@ -5823,9 +5823,10 @@ struct Mistral5Engine::Impl {
                       int& out_hm, int& out_wm, std::string& err) {
         if (!ensure_vision_in_vram(err)) return false;
         if (!switch_stage(0, err)) return false;
-        std::vector<float> patches;
-        int gh = 0, gw = 0;
-        if (!pixtral_preprocess_image(image_path, cfg, patches, gh, gw, err)) return false;
+        PixtralPatchesF32 patches;
+        if (!pixtral_preprocess_image_f32(image_path, cfg, patches, err, opts.cpu_threads)) return false;
+        const int gh = patches.gh;
+        const int gw = patches.gw;
 
         const int N = gh * gw;
         const int hm = gh / cfg.vis_spatial_merge;
@@ -5907,7 +5908,7 @@ struct Mistral5Engine::Impl {
         };
 
         auto run_vis = [&]() -> bool {
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data(), (size_t)N * PD * sizeof(float), cudaMemcpyHostToDevice, stream));
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data.get(), (size_t)N * PD * sizeof(float), cudaMemcpyHostToDevice, stream));
             if (!vis_gemm(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
             kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.ln_pre), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
 
