@@ -2125,11 +2125,25 @@ struct Mistral5Engine::Impl {
         }
         stages[0].gpu_allocs.push_back(w_hi);
 
-        // Copy tail rows from Stage 1 to Stage 0 through a pinned staging buffer.
-        bool ok = true;
+        // Copy tail rows from Stage 1 to Stage 0. Prefer direct P2P D2D (both directions already verified);
+        // fall back to the pinned-host bounce only if the peer copy itself fails.
+        bool ok = false;
         {
+            const size_t bytes = (size_t)hi_rows * (size_t)E * sizeof(__half);
+            cudaSetDevice(g1);
+            cudaError_t ce = cudaMemcpyPeerAsync(w_hi, g0, d_lm_head + (size_t)v_split * (size_t)E, g1,
+                                                 bytes, stages[1].copy_stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(stages[1].copy_stream);
+            if (ce == cudaSuccess) {
+                ok = true;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        if (!ok) {
             const size_t chunk_rows = std::max<size_t>(1, (32ull << 20) / ((size_t)E * sizeof(__half)));
             uint16_t* hstage = nullptr;
+            cudaSetDevice(g0);
             if (cudaHostAlloc(reinterpret_cast<void**>(&hstage), chunk_rows * (size_t)E * sizeof(__half), cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
                 ok = false;
