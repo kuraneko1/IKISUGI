@@ -1468,131 +1468,86 @@ struct Tp2Runner {
         return true;
     }
 
-    // Gather TP-sharded GDP states (12 heads/GPU) into standard 24-head layout for Prefix Cache
-    bool save_prefix_checkpoint(float* gdp_dst, float* mtp_h_dst, std::string& err) {
-        if (!gdp_dst) { err = "TP2 prefix checkpoint save: null destination"; return false; }
-        const int QK_FULL = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
-        const int V_FULL = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
-        const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
-        const size_t s_el_full = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
-        const size_t qh_el_full = (size_t)ht * QK_FULL;
-        const size_t kh_el_full = (size_t)ht * NH * QK_FULL;
-        const size_t vh_el_full = (size_t)ht * NH * V_FULL;
-        const size_t per_layer_full = s_el_full + qh_el_full + kh_el_full + vh_el_full;
-
-        const size_t s_el_loc = s_el_full / 2;
-        const size_t qh_row_loc = (size_t)QK_DIM_loc;
-        const size_t kh_row_loc = (size_t)NH * QK_DIM_loc;
-        const size_t vh_row_loc = (size_t)NH * V_DIM_loc;
-
-        cudaError_t first_err = cudaSuccess;
-        auto record = [&](cudaError_t ce) {
-            if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
+    // Rank-contiguous prefix checkpoint save (#133): each rank's live GDP state is already one
+    // contiguous blob in gdp_live_base, so copy rank 0 then rank 1 with two large D2H copies on
+    // copy_stream and defer completion to the engine's pending-checkpoint flush via events.
+    bool save_prefix_checkpoint(float* gdp_dst, float* mtp_h_dst,
+                                cudaEvent_t ev_ready[2], cudaEvent_t ev_done[2],
+                                std::string& err) {
+        if (!gdp_dst || !ev_ready || !ev_done) {
+            err = "TP2 prefix checkpoint save: null destination";
+            return false;
+        }
+        if (r[0].gdp_live_total != r[1].gdp_live_total) {
+            err = "TP2 prefix checkpoint save: rank state size mismatch";
+            return false;
+        }
+        for (int rk = 0; rk < 2; ++rk) { ev_ready[rk] = nullptr; ev_done[rk] = nullptr; }
+        auto fail = [&](cudaError_t ce, const char* what) {
+            for (int rk = 0; rk < 2; ++rk) {
+                cudaSetDevice(r[rk].gpu_id);
+                if (ev_done[rk]) { cudaEventDestroy(ev_done[rk]); ev_done[rk] = nullptr; }
+                if (ev_ready[rk]) { cudaEventDestroy(ev_ready[rk]); ev_ready[rk] = nullptr; }
+            }
+            err = std::string("TP2 prefix checkpoint save failed (") + what + "): " + cudaGetErrorString(ce);
+            return false;
         };
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
-            cudaError_t dev_ce = cudaSetDevice(x.gpu_id);
-            record(dev_ce);
-            if (dev_ce != cudaSuccess) continue;
-            auto d2h = [&](void* dst, const void* src, size_t bytes) {
-                record(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, x.stream));
-            };
-            for (int i = 0; i < cfg.n_gdp_layers; ++i) {
-                float* base = gdp_dst + (size_t)i * per_layer_full;
-                // S: [VH, QKD, VD] -> contiguous 50:50 split along VH!
-                d2h(base + rk * s_el_loc, x.gdp_S[i], s_el_loc * 4);
-                float* qh_base = base + s_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    d2h(qh_base + (size_t)t * QK_FULL + rk * qh_row_loc,
-                        x.gdp_q_hist[i] + (size_t)t * qh_row_loc, qh_row_loc * 4);
-                }
-                float* kh_base = qh_base + qh_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    d2h(kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc,
-                        x.gdp_k_hist[i] + (size_t)t * kh_row_loc, kh_row_loc * 4);
-                }
-                float* vh_base = kh_base + kh_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    d2h(vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc,
-                        x.gdp_v_hist[i] + (size_t)t * vh_row_loc, vh_row_loc * 4);
-                }
-            }
+            cudaError_t ce = cudaSetDevice(x.gpu_id);
+            if (ce != cudaSuccess) return fail(ce, "cudaSetDevice");
+            ce = cudaEventCreateWithFlags(&ev_ready[rk], cudaEventDisableTiming);
+            if (ce != cudaSuccess) return fail(ce, "cudaEventCreate ready");
+            ce = cudaEventCreateWithFlags(&ev_done[rk], cudaEventDisableTiming);
+            if (ce != cudaSuccess) return fail(ce, "cudaEventCreate done");
+            ce = cudaEventRecord(ev_ready[rk], x.stream);
+            if (ce != cudaSuccess) return fail(ce, "cudaEventRecord ready");
+            ce = cudaStreamWaitEvent(x.copy_stream, ev_ready[rk], 0);
+            if (ce != cudaSuccess) return fail(ce, "cudaStreamWaitEvent ready");
+            ce = cudaMemcpyAsync(gdp_dst + (size_t)rk * x.gdp_live_total, x.gdp_live_base,
+                                 x.gdp_live_total * sizeof(float), cudaMemcpyDeviceToHost, x.copy_stream);
+            if (ce != cudaSuccess) return fail(ce, "cudaMemcpyAsync gdp");
             if (rk == 0 && mtp_h_dst && x.mtp.loaded) {
-                d2h(mtp_h_dst, x.d_mtp_h, (size_t)E * 4);
+                ce = cudaMemcpyAsync(mtp_h_dst, x.d_mtp_h, (size_t)E * sizeof(float),
+                                     cudaMemcpyDeviceToHost, x.copy_stream);
+                if (ce != cudaSuccess) return fail(ce, "cudaMemcpyAsync mtp_h");
             }
-        }
-        for (int rk = 0; rk < 2; ++rk) {
-            cudaError_t dev_ce = cudaSetDevice(r[rk].gpu_id);
-            record(dev_ce);
-            if (dev_ce == cudaSuccess) record(cudaStreamSynchronize(r[rk].stream));
-        }
-        if (first_err != cudaSuccess) {
-            err = std::string("TP2 prefix checkpoint save failed: ") + cudaGetErrorString(first_err);
-            return false;
+            ce = cudaEventRecord(ev_done[rk], x.copy_stream);
+            if (ce != cudaSuccess) return fail(ce, "cudaEventRecord done");
+            // Next compute on this rank must not overwrite the live GDP state before the D2H finishes.
+            ce = cudaStreamWaitEvent(x.stream, ev_done[rk], 0);
+            if (ce != cudaSuccess) return fail(ce, "cudaStreamWaitEvent done");
         }
         return true;
     }
 
-    // Scatter standard 24-head layout back to TP-sharded GDP states (12 heads/GPU)
+    // Rank-contiguous prefix checkpoint restore (#133): two large H2D copies on each rank's compute
+    // stream (stream-ordered; no host stream synchronization). The source checkpoint blob stays owned
+    // by the engine's prefix_ckpts vector across the restore.
     bool restore_prefix_checkpoint(const float* gdp_src, const float* mtp_h_src, std::string& err) {
         if (!gdp_src) { err = "TP2 prefix checkpoint restore: null source"; return false; }
-        const int QK_FULL = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
-        const int V_FULL = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
-        const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
-        const size_t s_el_full = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
-        const size_t qh_el_full = (size_t)ht * QK_FULL;
-        const size_t kh_el_full = (size_t)ht * NH * QK_FULL;
-        const size_t vh_el_full = (size_t)ht * NH * V_FULL;
-        const size_t per_layer_full = s_el_full + qh_el_full + kh_el_full + vh_el_full;
-
-        const size_t s_el_loc = s_el_full / 2;
-        const size_t qh_row_loc = (size_t)QK_DIM_loc;
-        const size_t kh_row_loc = (size_t)NH * QK_DIM_loc;
-        const size_t vh_row_loc = (size_t)NH * V_DIM_loc;
-
-        cudaError_t first_err = cudaSuccess;
-        auto record = [&](cudaError_t ce) {
-            if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
-        };
+        if (r[0].gdp_live_total != r[1].gdp_live_total) {
+            err = "TP2 prefix checkpoint restore: rank state size mismatch";
+            return false;
+        }
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
-            cudaError_t dev_ce = cudaSetDevice(x.gpu_id);
-            record(dev_ce);
-            if (dev_ce != cudaSuccess) continue;
-            auto h2d = [&](void* dst, const void* src, size_t bytes) {
-                record(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, x.stream));
-            };
-            for (int i = 0; i < cfg.n_gdp_layers; ++i) {
-                const float* base = gdp_src + (size_t)i * per_layer_full;
-                h2d(x.gdp_S[i], base + rk * s_el_loc, s_el_loc * 4);
-                const float* qh_base = base + s_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    h2d(x.gdp_q_hist[i] + (size_t)t * qh_row_loc,
-                        qh_base + (size_t)t * QK_FULL + rk * qh_row_loc, qh_row_loc * 4);
-                }
-                const float* kh_base = qh_base + qh_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    h2d(x.gdp_k_hist[i] + (size_t)t * kh_row_loc,
-                        kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc, kh_row_loc * 4);
-                }
-                const float* vh_base = kh_base + kh_el_full;
-                for (int t = 0; t < ht; ++t) {
-                    h2d(x.gdp_v_hist[i] + (size_t)t * vh_row_loc,
-                        vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc, vh_row_loc * 4);
-                }
+            cudaSetDevice(x.gpu_id);
+            cudaError_t ce = cudaMemcpyAsync(x.gdp_live_base, gdp_src + (size_t)rk * x.gdp_live_total,
+                                             x.gdp_live_total * sizeof(float),
+                                             cudaMemcpyHostToDevice, x.stream);
+            if (ce != cudaSuccess) {
+                err = std::string("TP2 prefix checkpoint restore failed: ") + cudaGetErrorString(ce);
+                return false;
             }
             if (mtp_h_src && x.mtp.loaded) {
-                h2d(x.d_mtp_h, mtp_h_src, (size_t)E * 4);
+                ce = cudaMemcpyAsync(x.d_mtp_h, mtp_h_src, (size_t)E * sizeof(float),
+                                     cudaMemcpyHostToDevice, x.stream);
+                if (ce != cudaSuccess) {
+                    err = std::string("TP2 prefix checkpoint restore failed (mtp_h): ") + cudaGetErrorString(ce);
+                    return false;
+                }
             }
-        }
-        for (int rk = 0; rk < 2; ++rk) {
-            cudaError_t dev_ce = cudaSetDevice(r[rk].gpu_id);
-            record(dev_ce);
-            if (dev_ce == cudaSuccess) record(cudaStreamSynchronize(r[rk].stream));
-        }
-        if (first_err != cudaSuccess) {
-            err = std::string("TP2 prefix checkpoint restore failed: ") + cudaGetErrorString(first_err);
-            return false;
         }
         return true;
     }

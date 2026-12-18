@@ -3641,6 +3641,29 @@ struct Mistral5Engine::Impl {
 
     bool flush_pending_checkpoint(bool materialize, std::string& err) {
         if (pending_ckpts.empty()) return true;
+        if (tp2) {
+            int prev_dev = 0;
+            M5_CUDA_CHECK(cudaGetDevice(&prev_dev));
+            for (auto& cp : pending_ckpts) {
+                for (int rk = 0; rk < 2; ++rk) {
+                    if (cp.ev_done[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventSynchronize(cp.ev_done[rk]));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_done[rk]));
+                        cp.ev_done[rk] = nullptr;
+                    }
+                    if (cp.ev_ready[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_ready[rk]));
+                        cp.ev_ready[rk] = nullptr;
+                    }
+                }
+                if (materialize) store_prefix_checkpoint(std::move(cp));
+            }
+            pending_ckpts.clear();
+            M5_CUDA_CHECK(cudaSetDevice(prev_dev));
+            return true;
+        }
         const int prev_stage = active_stage;
         for (auto& cp : pending_ckpts) {
             for (int s = 0; s < n_stages; ++s) {
@@ -3683,9 +3706,14 @@ struct Mistral5Engine::Impl {
         if (!cp.gdp_blob.alloc(total_gdp_floats, err)) return false;
         if (mtp.loaded && !cp.mtp_h.alloc((size_t)cfg.dim, err)) return false;
         if (tp2) {
-            if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr, err)) return false;
-            store_prefix_checkpoint(std::move(cp));
+            if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr,
+                                             cp.ev_ready, cp.ev_done, err)) return false;
+            pending_ckpts.push_back(std::move(cp));
             last_ckpt_pos = pos;
+            // Keep the async pinned checkpoint ring bounded during long prompts (matches kMaxPrefixCkpts).
+            if (pending_ckpts.size() >= 8) {
+                if (!flush_pending_checkpoint(true, err)) return false;
+            }
             return true;
         }
         for (int s = 0; s < n_stages; ++s) {
