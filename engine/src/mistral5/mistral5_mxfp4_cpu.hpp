@@ -29,7 +29,14 @@ alignas(32) inline constexpr int8_t kMxfp4Lut2xI8[16] = {
 };
 
 inline float ue8m0_to_f32(uint8_t e) {
-    if (e == 0) return 0.0f;
+    // OCP/ggml E8M0: byte 0 encodes 2^-127 (subnormal 0x00400000), not zero.
+    if (e == 0) {
+        uint32_t u = 0x00400000u;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+    if (e == 255) return 0.0f; // match GPU safety guard for invalid scale byte
     uint32_t u = (uint32_t)e << 23;
     float f;
     std::memcpy(&f, &u, 4);
@@ -83,7 +90,7 @@ inline float mxfp4_dot_row_q8_cpu(const uint8_t* __restrict__ row,
     if (!split_half) {
         for (int b = 0; b < nb; ++b) {
             const uint8_t e = row[0];
-            const float dw = (e == 0) ? 0.0f : (ue8m0_to_f32(e) * 0.5f);
+            const float dw = ue8m0_to_f32(e) * 0.5f;
             const float d = dw * xq[b].scale;
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 1));
             const __m128i lo_v = _mm_shuffle_epi8(lut128, _mm_and_si128(raw, mask0f));
@@ -103,7 +110,7 @@ inline float mxfp4_dot_row_q8_cpu(const uint8_t* __restrict__ row,
     } else {
         for (int b = 0; b < nb; ++b) {
             const uint8_t e = row[0];
-            const float dw = (e == 0) ? 0.0f : (ue8m0_to_f32(e) * 0.5f);
+            const float dw = ue8m0_to_f32(e) * 0.5f;
             const float d = dw * xq[b].scale;
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 1));
             const __m128i lo_v = _mm_shuffle_epi8(lut128, _mm_and_si128(raw, mask0f));
@@ -168,7 +175,7 @@ inline float mxfp4_dot_row_cpu(const uint8_t* __restrict__ row,
         // OCP interleaved packing: byte j holds lo = elem[2*j], hi = elem[2*j+1].
         for (int b = 0; b < nb; ++b) {
             const uint8_t e = row[0];
-            const float d = (e == 0) ? 0.0f : (ue8m0_to_f32(e) * 0.5f);
+            const float d = ue8m0_to_f32(e) * 0.5f;
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 1));
             const __m128i lo_n = _mm_and_si128(raw, mask0f);
             const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f);
@@ -197,7 +204,7 @@ inline float mxfp4_dot_row_cpu(const uint8_t* __restrict__ row,
         // GGML split-half packing: byte j holds lo = elem[j], hi = elem[j+16].
         for (int b = 0; b < nb; ++b) {
             const uint8_t e = row[0];
-            const float d = (e == 0) ? 0.0f : (ue8m0_to_f32(e) * 0.5f);
+            const float d = ue8m0_to_f32(e) * 0.5f;
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + 1));
             const __m128i lo_v = _mm_shuffle_epi8(lut128, _mm_and_si128(raw, mask0f));
             const __m128i hi_v = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f));
@@ -278,7 +285,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
 
     std::vector<Job> sorted_jobs_;
     std::vector<Group> groups_;
@@ -334,12 +341,12 @@ private:
                 }
                 if (!woke) {
                     std::unique_lock<std::mutex> lk(mu_);
-                    cv_work_.wait(lk, [&]() { return stop_ || epoch_.load(std::memory_order_acquire) != seen_epoch; });
-                    if (stop_) return;
+                    cv_work_.wait(lk, [&]() { return stop_.load(std::memory_order_acquire) || epoch_.load(std::memory_order_acquire) != seen_epoch; });
+                    if (stop_.load(std::memory_order_acquire)) return;
                     cur = epoch_.load(std::memory_order_acquire);
                 }
             }
-            if (stop_) return;
+            if (stop_.load(std::memory_order_acquire)) return;
             seen_epoch = cur;
 
             const size_t w1_row_bytes = (size_t)(LD_ / 32) * 17;
@@ -447,7 +454,7 @@ public:
         wait();
         {
             std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
+            stop_.store(true, std::memory_order_release);
             epoch_.fetch_add(1, std::memory_order_release);
         }
         cv_work_.notify_all();

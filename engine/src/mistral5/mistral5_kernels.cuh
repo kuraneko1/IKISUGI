@@ -36,7 +36,9 @@ __device__ __forceinline__ float clamp_sqreluf(float x, float clamp_scale) {
 }
 
 __device__ __forceinline__ float ue8m0_f32(uint8_t e) {
-    return (e == 0u || e == 255u) ? 0.0f : __uint_as_float((uint32_t)e << 23);
+    // OCP/ggml E8M0: byte 0 encodes 2^-127 (subnormal 0x00400000), not zero.
+    if (e == 0u) return __uint_as_float(0x00400000u);
+    return (e == 255u) ? 0.0f : __uint_as_float((uint32_t)e << 23);
 }
 
 __device__ __forceinline__ float clamp_f16_range(float v) {
@@ -51,6 +53,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float block_sum(float v, float* sh) {
+    // Order all reads of the previous reduction result before this call writes sh[].
+    __syncthreads();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t nwarps = blockDim.x >> 5;
@@ -2050,6 +2054,7 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
     }
 
     __shared__ float sh_sc[512];
+    __shared__ uint8_t picked_mask[512];
     __shared__ float sh_v[8];
     __shared__ uint32_t sh_i[8];
     __shared__ uint32_t picked[16];
@@ -2058,6 +2063,7 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
         float lv = lt[e];
         float s = (bias_logit ? lv : sigmoidf(lv)) + bias[e];
         sh_sc[e] = isfinite(s) ? s : -INFINITY;
+        picked_mask[e] = 0;
     }
     __syncthreads();
 
@@ -2065,6 +2071,7 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
         float best = -INFINITY;
         uint32_t best_e = 0xffffffffu;
         for (uint32_t e = tid; e < NE; e += blockDim.x) {
+            if (picked_mask[e]) continue;
             float s = sh_sc[e];
             if (s > best || (s == best && e < best_e)) { best = s; best_e = e; }
         }
@@ -2083,6 +2090,7 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
             }
             if (be >= NE) be = k % NE;
             picked[k] = be;
+            picked_mask[be] = 1;
             sh_sc[be] = -INFINITY;
         }
         __syncthreads();
@@ -2260,7 +2268,7 @@ __global__ void mxfp4_moe_up_sqrelu_kernel(__half* __restrict__ h_out,
     if (slot < 0) return; // CPU-offloaded miss: skip on GPU!
 
     // Cache latent[t, 0..LD-1] pre-converted to __half2 in __shared__ (only 1.5 KB for LD=768!)
-    __shared__ __half2 sh_xh[512];
+    __shared__ __align__(16) __half2 sh_xh[512];
     const uint32_t t = tk / K;
     const float2* lat2 = reinterpret_cast<const float2*>(latent + (uint64_t)t * LD);
     const uint32_t half_ld = LD >> 1;
