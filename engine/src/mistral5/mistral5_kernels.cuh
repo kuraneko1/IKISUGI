@@ -2667,6 +2667,10 @@ __global__ void attn_nope_mqa_splitkv_reduce_kernel(float* __restrict__ out,
     __syncthreads();
     float l_all = 0.0f;
     for (uint32_t s = 0; s < S && s < 64u; ++s) l_all += s_lw[s];
+    for (uint32_t s = 64u; s < S; ++s) {
+        const float ls = base[s * 258u + 257u];
+        if (ls > 0.0f) l_all += ls * expf(base[s * 258u + 256u] - m_all);
+    }
     float o_all = 0.0f;
     for (uint32_t s = 0; s < S; ++s) {
         const float ls = base[s * 258u + 257u];
