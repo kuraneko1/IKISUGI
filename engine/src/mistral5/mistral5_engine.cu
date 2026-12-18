@@ -1685,6 +1685,18 @@ struct Mistral5Engine::Impl {
             cudaFuncSetAttribute(kernels::gdp_chunkwise_wmma_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)sizeof(kernels::GdpChunkSmem));
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_kernel<true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_kernel<false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
             if (!gpu_alloc(d_R, (size_t)T * WR * E, err)) return false;
             if (!gpu_alloc(d_x, (size_t)T * E, err)) return false;
             if (!gpu_alloc(d_rx, (size_t)T * E, err)) return false;
@@ -2629,18 +2641,37 @@ struct Mistral5Engine::Impl {
                     t2_cnt += need_t2;
                     ++gi;
                 }
+                const bool use_soa_now = (mxfp4_soa_enabled && !is_staged);
+                const bool use_m8n8k4 = (!qref && use_soa_now && exp_x_ptr == nullptr);
+                int t1_16 = 0, t2_16 = 0;
+                if (use_m8n8k4) {
+                    for (int j = g_start; j < gi; ++j) {
+                        const int c = grps[j].cnt;
+                        for (int ml = 0; ml < c; ml += m_step) {
+                            if (c - ml <= 16) {
+                                t1_16 += n_tiles_w1;
+                                t2_16 += n_tiles_w2;
+                            }
+                        }
+                    }
+                }
                 int h_off = 0;
-                int idx1 = 0;
-                int idx2 = t1_cnt;
+                int idx1_16 = 0;
+                int idx1_32 = t1_16;
+                int idx2_16 = t1_cnt;
+                int idx2_32 = t1_cnt + t2_16;
                 for (int j = g_start; j < gi; ++j) {
                     const ExpGrp& g = grps[j];
                     uint64_t boff = (uint64_t)(is_staged ? (size_t)j : (size_t)g.slot) * expert_bytes;
                     for (int ml = 0; ml < g.cnt; ml += m_step) {
+                        const bool is16 = use_m8n8k4 && (g.cnt - ml <= 16);
+                        int& i1 = is16 ? idx1_16 : idx1_32;
+                        int& i2 = is16 ? idx2_16 : idx2_32;
                         for (int nt = 0; nt < n_tiles_w1; ++nt) {
-                            h_tl[idx1++] = {boff, g.off, h_off, g.cnt, ml, nt};
+                            h_tl[i1++] = {boff, g.off, h_off, g.cnt, ml, nt};
                         }
                         for (int nt = 0; nt < n_tiles_w2; ++nt) {
-                            h_tl[idx2++] = {boff, g.off, h_off, g.cnt, ml, nt};
+                            h_tl[i2++] = {boff, g.off, h_off, g.cnt, ml, nt};
                         }
                     }
                     h_off += g.cnt;
@@ -2648,7 +2679,6 @@ struct Mistral5Engine::Impl {
                 int tot_tiles = t1_cnt + t2_cnt;
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_tl, h_tl, (size_t)tot_tiles * sizeof(kernels::MoETile),
                                               cudaMemcpyHostToDevice, stream));
-                const bool use_soa_now = (mxfp4_soa_enabled && !is_staged);
                 if (qref) {
                     int grid1 = std::min(320, t1_cnt);
                     int grid2 = std::min(320, t2_cnt);
@@ -2658,15 +2688,33 @@ struct Mistral5Engine::Impl {
                     kernels::mxfp4_qgemm4_tc_ref_kernel<false><<<(uint32_t)grid2, 128u, 0, stream>>>(
                         d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
                         LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
-                } else if (use_soa_now && exp_x_ptr == nullptr) {
-                    int g1 = std::min(320, t1_cnt);
-                    int g2 = std::min(320, t2_cnt);
-                    kernels::mxfp4_moe_grouped_m8n8k4_kernel<true><<<(uint32_t)g1, 256u, 0, stream>>>(
-                        d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
-                        FE, LD, 0ull, cfg.sqrelu_clamp_scale);
-                    kernels::mxfp4_moe_grouped_m8n8k4_kernel<false><<<(uint32_t)g2, 256u, 0, stream>>>(
-                        d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
-                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                } else if (use_m8n8k4) {
+                    const int t1_32 = t1_cnt - t1_16;
+                    const int t2_32 = t2_cnt - t2_16;
+                    if (t1_16 > 0) {
+                        int g1 = std::min(560, t1_16);
+                        kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<(uint32_t)g1, 128u, 0, stream>>>(
+                            d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_16,
+                            FE, LD, 0ull, cfg.sqrelu_clamp_scale);
+                    }
+                    if (t1_32 > 0) {
+                        int g1 = std::min(320, t1_32);
+                        kernels::mxfp4_moe_grouped_m8n8k4_kernel<true><<<(uint32_t)g1, 256u, 0, stream>>>(
+                            d_moe_h_f16, d_moe_x_f16, blob_base, d_tl + t1_16, t1_32,
+                            FE, LD, 0ull, cfg.sqrelu_clamp_scale);
+                    }
+                    if (t2_16 > 0) {
+                        int g2 = std::min(560, t2_16);
+                        kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<(uint32_t)g2, 128u, 0, stream>>>(
+                            d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_16,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                    }
+                    if (t2_32 > 0) {
+                        int g2 = std::min(320, t2_32);
+                        kernels::mxfp4_moe_grouped_m8n8k4_kernel<false><<<(uint32_t)g2, 256u, 0, stream>>>(
+                            d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt + t2_16, t2_32,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                    }
                 } else {
                     int grid1 = std::min(240, t1_cnt);
                     int grid2 = std::min(240, t2_cnt);
