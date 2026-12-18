@@ -36,6 +36,7 @@ struct Mistral5Options {
     bool target_lmhead_mx = false;   // APPROXIMATE: use MXFP4 SOA LM head for the verified/final target path too (default false = exact)
     bool split_lm_draft_partial = false; // Issue #140: opt-in 2-GPU draft partial max/sum-exp merge (drops hi-logits P2P copy; confidence grouping differs)
     int dr_double_mode = 0;          // Issue #141: 0=default legacy (2-GPU P2P on unless STRATA_NO_DR_DOUBLE=1), 1=on, 2=off, 3=auto (free-VRAM aware)
+    bool moe_m64 = true;             // Issue #166: allow M64 (MG=8) MoE tier at T>=1024 (default true; --no-moe-m64 / STRATA_NO_MOE_M64=1)
     bool verbose = true;
 };
 

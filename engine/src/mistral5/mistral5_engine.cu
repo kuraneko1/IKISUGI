@@ -2731,6 +2731,15 @@ struct Mistral5Engine::Impl {
         if (const char* e = std::getenv("STRATA_SPLIT_LM_DRAFT_PARTIAL")) {
             if (e[0] == '1') opts.split_lm_draft_partial = true;
         }
+        if (const char* e = std::getenv("STRATA_NO_MOE_M64")) {
+            if (e[0] == '1') opts.moe_m64 = false;
+        }
+        if (const char* e = std::getenv("STRATA_MOE_M64")) {
+            if (e[0] == '0' && e[1] == '\0') opts.moe_m64 = false;
+        }
+        if (opts.verbose && !opts.moe_m64) {
+            std::fprintf(stderr, "[mistral5] MoE M64 (MG=8) tier disabled by opt-in (#166); M16/M32 only.\n");
+        }
         // Issue #141: resolve d_R double-buffer mode (CLI > STRATA_DR_DOUBLE > legacy STRATA_NO_DR_DOUBLE > default).
         {
             int m = opts.dr_double_mode;
@@ -4908,7 +4917,7 @@ struct Mistral5Engine::Impl {
             const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
             const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
             const int64_t m64_ub = (int64_t)(n_pairs / 64) + NE; // sum_e floor(c_e/64)+[rem>32] <= n_pairs/64+NE
-            bool use_m64 = (T >= 1024);
+            bool use_m64 = opts.moe_m64 && (T >= 1024); // Issue #166: opt-in A/B toggle, default enabled
             if (use_m64) {
                 const bool m64_fits = m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
                     (int64_t)NE * n_tiles_w1_chk <= kMaxMoETiles / 2 &&

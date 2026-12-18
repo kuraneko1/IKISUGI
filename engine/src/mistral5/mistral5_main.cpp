@@ -46,6 +46,7 @@ static void print_usage(const char* prog) {
         "  --gpipe-chunk <N>       Opt-in 2-GPU P2P GPipe prefill chunk (64..2048 multiple of 64; default 2048) (#111)\n"
         "  --split-lm-draft-partial Opt-in 2-GPU draft partial max/sum-exp merge, drops logits P2P copy (#140)\n"
         "  --dr-double <m>         d_R double buffer mode: on|off|auto (default: on for 2-GPU P2P) (#141)\n"
+        "  --no-moe-m64            Disable M64 (MG=8) MoE tier at T>=1024 for A/B (default: enabled) (#166)\n"
         "  --draft-lmhead <m>      Draft-only MTP LMHead quantization: auto (default) | fp16 | int8 | mxfp4\n"
         "  --bench-runs <N>        Repeat full prefill+decode N times in one process (fresh state each)\n"
         "  --sweep-mtp-conf <csv>  Benchmark mtp_conf_threshold values in one loaded process\n"
@@ -239,6 +240,7 @@ int main(int argc, char** argv) {
             else if (v == "auto") opts.dr_double_mode = 3;
             else { std::fprintf(stderr, "invalid value for --dr-double: '%s' (on|off|auto)\n", v.c_str()); return 2; }
         }
+        else if (a == "--no-moe-m64") opts.moe_m64 = false;
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {
             double v = 1.5;
