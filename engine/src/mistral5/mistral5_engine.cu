@@ -312,6 +312,7 @@ struct P2PAllReduceCtx {
     uint32_t* d_seq[2] = {nullptr, nullptr};
     cudaEvent_t ev_ready[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_copied[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t ev_done[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
 
     bool init(int g0, int g1, size_t max_floats, std::string& err) {
         destroy();
@@ -327,6 +328,8 @@ struct P2PAllReduceCtx {
                 ce = cudaEventCreateWithFlags(&ev_ready[r][sl], cudaEventDisableTiming);
                 if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
                 ce = cudaEventCreateWithFlags(&ev_copied[r][sl], cudaEventDisableTiming);
+                if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+                ce = cudaEventCreateWithFlags(&ev_done[r][sl], cudaEventDisableTiming);
                 if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             }
             ce = cudaMalloc(&d_flag[r], sizeof(uint32_t));
@@ -358,23 +361,29 @@ struct P2PAllReduceCtx {
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaEventRecord(ev_ready[0][slot], st0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(cp0, ev_ready[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(cp0, ev_done[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaMemcpyPeerAsync(d_recv[1][slot], gpu[1], buf0, gpu[0], bytes, cp0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaEventRecord(ev_copied[0][slot], cp0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
 
         ce = cudaSetDevice(gpu[1]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaEventRecord(ev_ready[1][slot], st1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(cp1, ev_ready[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(cp1, ev_done[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaMemcpyPeerAsync(d_recv[0][slot], gpu[0], buf1, gpu[1], bytes, cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaEventRecord(ev_copied[1][slot], cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
 
         const uint32_t blk = (uint32_t)(((n_floats >> 2) + 255) / 256);
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(st0, ev_copied[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(st0, ev_copied[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         kernels::p2p_add_fp32_kernel<<<blk, 256u, 0, st0>>>(buf0, d_recv[0][slot], n_floats);
+        ce = cudaEventRecord(ev_done[0][slot], st0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
 
         ce = cudaSetDevice(gpu[1]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(st1, ev_copied[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(st1, ev_copied[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         kernels::p2p_add_fp32_kernel<<<blk, 256u, 0, st1>>>(buf1, d_recv[1][slot], n_floats);
+        ce = cudaEventRecord(ev_done[1][slot], st1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         return true;
     }
 
@@ -386,6 +395,7 @@ struct P2PAllReduceCtx {
                 if (d_recv[r][sl]) { cudaFree(d_recv[r][sl]); d_recv[r][sl] = nullptr; }
                 if (ev_ready[r][sl]) { cudaEventDestroy(ev_ready[r][sl]); ev_ready[r][sl] = nullptr; }
                 if (ev_copied[r][sl]) { cudaEventDestroy(ev_copied[r][sl]); ev_copied[r][sl] = nullptr; }
+                if (ev_done[r][sl]) { cudaEventDestroy(ev_done[r][sl]); ev_done[r][sl] = nullptr; }
             }
             if (d_flag[r]) { cudaFree(d_flag[r]); d_flag[r] = nullptr; }
             if (d_seq[r]) { cudaFree(d_seq[r]); d_seq[r] = nullptr; }
@@ -394,7 +404,12 @@ struct P2PAllReduceCtx {
     }
 };
 
+} // namespace strata::mistral5
+#include "mistral5_tp2.cuh"
+namespace strata::mistral5 {
+
 struct Mistral5Engine::Impl {
+    std::unique_ptr<Tp2Runner> tp2; // Active when opts.tp_size == 2 (#66-#70)
     Mistral5Config cfg;
     Mistral5Options opts;
     TekkenTokenizer tokenizer;
@@ -2111,6 +2126,24 @@ struct Mistral5Engine::Impl {
             }
         }
 
+        // Issue #67-#70: Exact 2-GPU Tensor Parallel (TP=2) + Split-KV fast path
+        if (opts.tp_size == 2) {
+            if (opts.gpu2_id < 0) { err = "--tp 2 requires --gpus <id0,id1> (or --gpu2)"; return false; }
+            if (!use_gguf) { err = "--tp 2 currently requires native GGUF model"; return false; }
+            tp2 = std::make_unique<Tp2Runner>();
+            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16, tok_embd_is_f16, err)) {
+                tp2.reset();
+                return false;
+            }
+            mtp.loaded = tp2->r[0].mtp.loaded;
+            max_batch_T = Tp2Runner::kTpBatchT;
+            n_stages = 1;
+            p2p_ok = true;
+            pos = 0;
+            mtp_pos = 0;
+            return true;
+        }
+
         // 2. Upload top-level + per-block Dense weights to Stage 0 / Stage 1 in FP16/FP32.
         std::vector<uint16_t> f16_scratch;
         if (!switch_stage(n_stages - 1, err)) return false;
@@ -3148,6 +3181,10 @@ struct Mistral5Engine::Impl {
         stage1_r_busy = false;
         for (int i = 0; i < kMainEmbRing; ++i) emb_buf_busy[i] = false;
         for (int i = 0; i < kMtpEmbRing; ++i) mtp_emb_busy[i] = false;
+        if (tp2) {
+            tp2->reset();
+            return;
+        }
         // KV / DSA indexer caches need no clearing: every position [0, pos) is written by the current
         // prefill/decode before causal attention can read it (positions >= seq_len are never read).
         for (int s = 0; s < n_stages; ++s) {
@@ -3189,6 +3226,7 @@ struct Mistral5Engine::Impl {
     }
 
     bool restore_gdp_snapshot(int snap_idx, std::string& err) {
+        if (tp2) return tp2->restore_gdp_snapshot(snap_idx, err);
         for (int s = 0; s < n_stages; ++s) {
             if (gdp_live_total[s] == 0 || gdp_live_base[s] == nullptr || gdp_snap_base[s] == nullptr) continue;
             if (!switch_stage(s, err)) return false;
@@ -3473,6 +3511,12 @@ struct Mistral5Engine::Impl {
         cp.mtp_pos = mtp_pos;
         if (!cp.gdp_blob.alloc(total_gdp_floats, err)) return false;
         if (mtp.loaded && !cp.mtp_h.alloc((size_t)cfg.dim, err)) return false;
+        if (tp2) {
+            if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr, err)) return false;
+            store_prefix_checkpoint(std::move(cp));
+            last_ckpt_pos = pos;
+            return true;
+        }
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
             M5_CUDA_CHECK(cudaEventCreateWithFlags(&cp.ev_ready[s], cudaEventDisableTiming));
@@ -3510,6 +3554,14 @@ struct Mistral5Engine::Impl {
 
 
     bool restore_prefix_checkpoint(const PrefixCheckpoint& cp, std::string& err) {
+        if (tp2) {
+            const float* mh = (mtp.loaded && cp.mtp_h.size() == (size_t)cfg.dim) ? cp.mtp_h.data() : nullptr;
+            if (!tp2->restore_prefix_checkpoint(cp.gdp_blob.data(), mh, err)) return false;
+            pos = cp.pos;
+            pos_pub.store(pos, std::memory_order_relaxed);
+            mtp_pos = cp.mtp_pos;
+            return true;
+        }
         const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int NH = cfg.gdp_num_householder;
@@ -3916,6 +3968,16 @@ struct Mistral5Engine::Impl {
         if (pos + T > opts.max_ctx) {
             err = "context overflow: pos=" + std::to_string(pos) + " + T=" + std::to_string(T) + " > " + std::to_string(opts.max_ctx);
             return false;
+        }
+        if (tp2) {
+            if (!tp2->forward_chunk(pos, toks, T, compute_logits, logits_out, err,
+                                    save_gdp_snap, all_logits_argmax, out_argmax_toks,
+                                    save_mtp_h, all_logits_out, out_gpu_verify, gpu_verify_draft_toks)) {
+                return false;
+            }
+            pos += T;
+            pos_pub.store(pos, std::memory_order_relaxed);
+            return true;
         }
         const bool async_handoff_chunk = (n_stages == 2 && p2p_ok && dR_double && T >= 16);
         dR_async_chunk = async_handoff_chunk;
@@ -4909,6 +4971,11 @@ struct Mistral5Engine::Impl {
                      float stoch_temp = 0.0f, float stoch_min_p = 0.0f, uint64_t stoch_seed = 0) {
         if (!mtp.loaded) { err = "MTP not loaded"; return false; }
         if (start_mtp_pos + T > opts.max_ctx) { err = "MTP context overflow"; return false; }
+        if (tp2) {
+            return tp2->mtp_forward(toks, T, start_mtp_pos, compute_next_tok,
+                                    (compute_next_tok || draft_logits_out != nullptr),
+                                    next_tok_out, draft_logits_out, out_conf_prob, err);
+        }
         if (!switch_stage(n_stages - 1, err)) return false;
 
         const int E = cfg.dim;
@@ -5779,12 +5846,16 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
                     impl_->mtp_pos += mtp_n;
                 }
                 if (chunk > 1) {
-                    cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
-                                                           (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
-                    if (copy_err != cudaSuccess) {
-                        err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
-                        ok = false;
-                        break;
+                    if (impl_->tp2) {
+                        if (!impl_->tp2->copy_mtp_h_slice(chunk - 1, err)) { ok = false; break; }
+                    } else {
+                        cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                                               (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                        if (copy_err != cudaSuccess) {
+                            err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 std::string snap_err;
@@ -5806,12 +5877,16 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
                     impl_->mtp_pos += mtp_n;
                 }
                 if (last && chunk > 1) {
-                    cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
-                                                           (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
-                    if (copy_err != cudaSuccess) {
-                        err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
-                        ok = false;
-                        break;
+                    if (impl_->tp2) {
+                        if (!impl_->tp2->copy_mtp_h_slice(chunk - 1, err)) { ok = false; break; }
+                    } else {
+                        cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                                               (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                        if (copy_err != cudaSuccess) {
+                            err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -6147,8 +6222,12 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                     ++impl->stats.mtp_early_exits;
                     break;
                 }
-                cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
-                                cudaMemcpyDeviceToDevice, impl->stream);
+                if (impl->tp2) {
+                    if (!impl->tp2->copy_mtp_h_next_to_h(err)) return false;
+                } else {
+                    cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, impl->stream);
+                }
                 d_in_tok = draft_toks[(size_t)d];
             }
         }
@@ -6270,8 +6349,12 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
             if (prof_on) impl->prof.restore_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
         }
         if (!used_gpu_verify && n_accept > 0) {
-            M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h + (size_t)n_accept * E,
-                                          (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl->stream));
+            if (impl->tp2) {
+                if (!impl->tp2->copy_mtp_h_slice(n_accept, err)) return false;
+            } else {
+                M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h + (size_t)n_accept * E,
+                                              (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl->stream));
+            }
         }
 
         auto t1 = std::chrono::steady_clock::now();
