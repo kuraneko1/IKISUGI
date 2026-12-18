@@ -219,7 +219,10 @@ struct Mistral5Engine::Impl {
     // Top-level GPU weights
     float* d_wr_readout = nullptr;  // [3]
     float* d_out_norm = nullptr;    // [3072]
-    __half* d_lm_head = nullptr;    // [262144, 3072]
+    __half* d_lm_head = nullptr;    // [vocab_size, 3072]
+    int8_t* d_lm_head_i8 = nullptr; // [vocab_size, 3072] INT8 draft-only LMHead (Issue #46, 2x faster MTP draft!)
+    float* d_lm_head_scale = nullptr; // [vocab_size]
+    bool mxfp4_soa_enabled = false; // Load-time 16B-aligned SOA MXFP4 layout (Issue #45, +0B VRAM!)
 
     // Per-block dense weights
     std::vector<BlockWeights> blocks;
@@ -357,7 +360,7 @@ struct Mistral5Engine::Impl {
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
     static constexpr int kPpStageBufs = 3;   // 3-buffer ring eliminates MoE_Wait_StageSlot bubbles!
     static constexpr int kPpStageSlots = 32; // 32 experts/wave = 102 MiB per staging buffer
-    static constexpr int kMaxHBatchRows = 16384; // 128 MiB d_moe_h_f16 -> 1 single launch/layer at 1K prefill (0 sync drains!)
+    static constexpr int kMaxHBatchRows = 12288; // 96 MiB d_moe_h_f16 -> 1 single launch/layer at 1K prefill (0 sync drains!)
     static constexpr int kMaxMoETiles = 65536;   // 2 MiB tile table for fused WMMA grouped GEMM
     uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
     uint8_t* h_pp_stage_pin[kPpStageBufs] = {nullptr, nullptr, nullptr};
@@ -784,6 +787,20 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
+    template <int NM>
+    void linear_fp16_fused(const kernels::FusedGemvSpec<NM>& spec, const float* d_in, int T, int in_dim) {
+        const uint32_t total_blks = spec.blk_end[NM - 1];
+        if (T == 1) {
+            kernels::fp16_gemv_batch_fused_kernel<1, NM><<<total_blks, 128, 0, stream>>>(spec, d_in, (uint32_t)in_dim);
+        } else if (T == 2) {
+            kernels::fp16_gemv_batch_fused_kernel<2, NM><<<total_blks, 128, 0, stream>>>(spec, d_in, (uint32_t)in_dim);
+        } else if (T == 3) {
+            kernels::fp16_gemv_batch_fused_kernel<3, NM><<<total_blks, 128, 0, stream>>>(spec, d_in, (uint32_t)in_dim);
+        } else {
+            kernels::fp16_gemv_batch_fused_kernel<4, NM><<<total_blks, 128, 0, stream>>>(spec, d_in, (uint32_t)in_dim);
+        }
+    }
+
     bool load(const std::string& model_dir, const Mistral5Options& opt, std::string& err) {
         opts = opt;
         auto t0 = std::chrono::steady_clock::now();
@@ -961,6 +978,20 @@ struct Mistral5Engine::Impl {
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
         if (!upload_f32_tensor(st, "norm.weight", d_out_norm, (size_t)E, err)) return false;
         if (!upload_f16_matrix(st, "output.weight", d_lm_head, (size_t)cfg.vocab_size * E, f16_scratch, err)) return false;
+        // Build INT8 Draft-only LMHead copy on Stage 1 when VRAM headroom allows (2x faster MTP Draft, 100% lossless via FP16 Verify!)
+        {
+            size_t lm_i8_bytes = (size_t)cfg.vocab_size * (size_t)E * sizeof(int8_t);
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            if (free_b > lm_i8_bytes + (size_t)26 * 1024 * 1024 * 1024ull) {
+                if (gpu_alloc(d_lm_head_i8, (size_t)cfg.vocab_size * E, err) &&
+                    gpu_alloc(d_lm_head_scale, (size_t)cfg.vocab_size, err)) {
+                    kernels::fp16_to_int8_rowwise_kernel<<<(uint32_t)cfg.vocab_size, 256, 0, stream>>>(
+                        d_lm_head_i8, d_lm_head_scale, d_lm_head, (uint32_t)cfg.vocab_size, (uint32_t)E);
+                    M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+            }
+        }
 
         blocks.resize(cfg.blocks.size());
         for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
@@ -1221,8 +1252,11 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_moe_u_slots, 64, err, true)) return false;
             if (!gpu_alloc(d_moe_u_tmask, 64, err, true)) return false;
             if (!gpu_alloc(d_moe_u_tk, 256, err, true)) return false;
+            const int n_pp_bufs = (n_stages == 2) ? 1 : kPpStageBufs;
             for (int b = 0; b < kPpStageBufs; ++b) {
-                if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+                if (b < n_pp_bufs) {
+                    if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+                }
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_copy[b], cudaEventDisableTiming));
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_used[b], cudaEventDisableTiming));
                 pp_slot_used[b] = false;
@@ -1467,6 +1501,33 @@ struct Mistral5Engine::Impl {
             if (!load_moe_layer_experts(mtp.moe_idx, "mtp_layers.0")) return false;
         }
         st.advise_dontneed();
+
+        // Load-time GPU SOA repack (Issue #45): converts 17B AOS -> 16B-aligned uint4 quants + uint8_t scales (+0B VRAM, ~55ms!)
+        mxfp4_soa_enabled = (ram_slots == 0 && !opts.mxfp4_split_half);
+        if (mxfp4_soa_enabled) {
+            const uint64_t w1_blks = (uint64_t)FE * (uint64_t)(LD >> 5);
+            const uint64_t w2_blks = (uint64_t)LD * (uint64_t)(FE >> 5);
+            for (int s = 0; s < n_stages; ++s) {
+                if (!switch_stage(s, err)) return false;
+                const int n_slots = stages[s].vram_slots;
+                for (int sl = 0; sl < n_slots; sl += kPpStageSlots) {
+                    const int cnt = std::min(kPpStageSlots, n_slots - sl);
+                    for (int i = 0; i < cnt; ++i) {
+                        const uint8_t* src_e = d_expert_cache + (size_t)(sl + i) * expert_bytes;
+                        uint8_t* dst_e = d_pp_stage[0] + (size_t)i * expert_bytes;
+                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w1_blks + 255ull) / 256ull), 256u, 0, stream>>>(
+                            dst_e, src_e, w1_blks);
+                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w2_blks + 255ull) / 256ull), 256u, 0, stream>>>(
+                            dst_e + w1_bytes, src_e + w1_bytes, w2_blks);
+                    }
+                    M5_CUDA_CHECK(cudaMemcpyAsync(
+                        d_expert_cache + (size_t)sl * expert_bytes, d_pp_stage[0],
+                        (size_t)cnt * expert_bytes, cudaMemcpyDeviceToDevice, stream));
+                }
+                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (!switch_stage(0, err)) return false;
+        }
 
         // Upload residency table d_slot_of [n_moe_total * NE] to each stage.
         std::vector<int32_t> flat_slots((size_t)total_experts);
@@ -2052,12 +2113,13 @@ struct Mistral5Engine::Impl {
                                               cudaMemcpyHostToDevice, stream));
                 int grid1 = std::min(240, t1_cnt);
                 int grid2 = std::min(240, t2_cnt);
+                const bool use_soa_now = (mxfp4_soa_enabled && !is_staged);
                 kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
                     d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
-                    FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                    FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now);
                 kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
                     d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
-                    LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                    LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now);
                 if (gi < n_grps) M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
             return true;
@@ -2202,12 +2264,25 @@ struct Mistral5Engine::Impl {
                 const int gi = spec.gdp_idx;
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
-                if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err)) return false;
-                if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/true)) return false;
-                if (!linear_fp16(d_v, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
-                if (!linear_fp16(d_dec, g.w_decay, d_x, T, cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
-                if (!linear_fp16(d_beta, g.w_beta, d_x, T, NH * cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
-                if (!linear_fp16(d_gate, g.wo_gate, d_x, T, V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                if (T <= 4 && (E & 7) == 0) {
+                    kernels::FusedGemvSpec<6> sp{};
+                    const uint32_t d0 = (uint32_t)QK_DIM, d1 = (uint32_t)(NH * QK_DIM), d2 = (uint32_t)(NH * V_DIM);
+                    const uint32_t d3 = (uint32_t)cfg.gdp_v_heads, d4 = (uint32_t)(NH * cfg.gdp_v_heads), d5 = (uint32_t)V_DIM;
+                    sp.W[0] = g.wq; sp.out[0] = d_q; sp.out_dim[0] = d0; sp.blk_end[0] = (d0 + 7u) / 8u;
+                    sp.W[1] = g.wk; sp.out[1] = d_k; sp.out_dim[1] = d1; sp.blk_end[1] = sp.blk_end[0] + (d1 + 7u) / 8u;
+                    sp.W[2] = g.wv; sp.out[2] = d_v; sp.out_dim[2] = d2; sp.blk_end[2] = sp.blk_end[1] + (d2 + 7u) / 8u;
+                    sp.W[3] = g.w_decay; sp.out[3] = d_dec; sp.out_dim[3] = d3; sp.blk_end[3] = sp.blk_end[2] + (d3 + 7u) / 8u;
+                    sp.W[4] = g.w_beta; sp.out[4] = d_beta; sp.out_dim[4] = d4; sp.blk_end[4] = sp.blk_end[3] + (d4 + 7u) / 8u;
+                    sp.W[5] = g.wo_gate; sp.out[5] = d_gate; sp.out_dim[5] = d5; sp.blk_end[5] = sp.blk_end[4] + (d5 + 7u) / 8u;
+                    linear_fp16_fused(sp, d_x, T, E);
+                } else {
+                    if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err)) return false;
+                    if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (!linear_fp16(d_v, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (!linear_fp16(d_dec, g.w_decay, d_x, T, cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (!linear_fp16(d_beta, g.w_beta, d_x, T, NH * cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (!linear_fp16(d_gate, g.wo_gate, d_x, T, V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                }
 
                 float* qh_snap = save_gdp_snap ? gdp_q_hist_snap[(size_t)gi] : nullptr;
                 float* kh_snap = save_gdp_snap ? gdp_k_hist_snap[(size_t)gi] : nullptr;
@@ -2273,15 +2348,25 @@ struct Mistral5Engine::Impl {
                 const int ai = spec.attn_idx;
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
-                if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
-                if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
-                if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
-
-                dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
-                kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
-                    kv_k[(size_t)ai], kv_v[(size_t)ai], d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)pos, pos_dev);
-
-                if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
+                if (T <= 4 && (E & 7) == 0) {
+                    kernels::FusedGemvSpec<4> sp{};
+                    sp.W[0] = a.wq; sp.out[0] = d_q; sp.out_dim[0] = (uint32_t)Q_DIM; sp.blk_end[0] = ((uint32_t)Q_DIM + 7u) / 8u;
+                    sp.W[1] = a.wk; sp.out[1] = d_k; sp.out_dim[1] = (uint32_t)KV_DIM; sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)KV_DIM + 7u) / 8u;
+                    sp.W[2] = a.wv; sp.out[2] = d_v; sp.out_dim[2] = (uint32_t)KV_DIM; sp.blk_end[2] = sp.blk_end[1] + ((uint32_t)KV_DIM + 7u) / 8u;
+                    sp.W[3] = a.idx_wk; sp.out[3] = d_idx_k_tmp; sp.out_dim[3] = (uint32_t)ID; sp.blk_end[3] = sp.blk_end[2] + ((uint32_t)ID + 7u) / 8u;
+                    linear_fp16_fused(sp, d_x, T, E);
+                    dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
+                    kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
+                        kv_k[(size_t)ai], kv_v[(size_t)ai], d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)pos, pos_dev);
+                } else {
+                    if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
+                    if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                    dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
+                    kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
+                        kv_k[(size_t)ai], kv_v[(size_t)ai], d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)pos, pos_dev);
+                    if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
+                }
                 kernels::layernorm_to_fp16_cache_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                     idx_k[(size_t)ai], d_idx_k_tmp, a.idx_k_norm_w, a.idx_k_norm_b,
                     (uint32_t)T, (uint32_t)ID, (uint32_t)pos, pos_dev, cfg.dsa_norm_eps);
@@ -2505,15 +2590,29 @@ struct Mistral5Engine::Impl {
                 auto run_moe_route = [&]() -> bool {
                     kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                         d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
-                    if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err)) return false;
-                    kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                        d_top_idx, d_top_slot, d_top_w,
-                        d_hits + (size_t)mi * NE,
-                        d_slot_of + (size_t)mi * NE,
-                        d_router_logits, m.router_bias,
-                        (uint32_t)T, (uint32_t)NE, (uint32_t)K,
-                        cfg.router_bias_logit, cfg.routed_scale);
-                    if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
+                    if (T <= 4 && (E & 7) == 0) {
+                        kernels::FusedGemvSpec<2> sp{};
+                        sp.W[0] = m.gate; sp.out[0] = d_router_logits; sp.out_dim[0] = (uint32_t)NE; sp.blk_end[0] = ((uint32_t)NE + 7u) / 8u;
+                        sp.W[1] = m.down_proj; sp.out[1] = d_latent; sp.out_dim[1] = (uint32_t)LD; sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)LD + 7u) / 8u;
+                        linear_fp16_fused(sp, d_rx, T, E);
+                        kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                            d_top_idx, d_top_slot, d_top_w,
+                            d_hits + (size_t)mi * NE,
+                            d_slot_of + (size_t)mi * NE,
+                            d_router_logits, m.router_bias,
+                            (uint32_t)T, (uint32_t)NE, (uint32_t)K,
+                            cfg.router_bias_logit, cfg.routed_scale);
+                    } else {
+                        if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err)) return false;
+                        kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                            d_top_idx, d_top_slot, d_top_w,
+                            d_hits + (size_t)mi * NE,
+                            d_slot_of + (size_t)mi * NE,
+                            d_router_logits, m.router_bias,
+                            (uint32_t)T, (uint32_t)NE, (uint32_t)K,
+                            cfg.router_bias_logit, cfg.routed_scale);
+                        if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
+                    }
                     if (need_cpu_moe) {
                         M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                         M5_CUDA_CHECK(cudaMemcpyAsync(h_top_slot_pin, d_top_slot, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
@@ -2574,12 +2673,12 @@ struct Mistral5Engine::Impl {
                         kernels::mxfp4_moe_up_sqrelu_kernel<<<ug, 128, 0, stream>>>(
                             reinterpret_cast<__half*>(d_moe_h), d_latent, d_top_slot, d_expert_cache,
                             (uint32_t)T, (uint32_t)K, (uint32_t)LD, (uint32_t)FE,
-                            w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                            w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, mxfp4_soa_enabled);
                         dim3 dg((uint32_t)((LD + 3) / 4), (uint32_t)T);
                         kernels::mxfp4_moe_down_accum_kernel<<<dg, 320, 0, stream>>>(
                             d_routed_lat, reinterpret_cast<const __half*>(d_moe_h), d_top_slot, d_top_w, d_expert_cache,
                             (uint32_t)T, (uint32_t)K, (uint32_t)FE, (uint32_t)LD,
-                            w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half);
+                            w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half, mxfp4_soa_enabled);
                     }
                     if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err)) return false;
                     kernels::sqrelu_kernel<<<(uint32_t)(((size_t)T * FE + 255) / 256), 256, 0, stream>>>(
@@ -2941,12 +3040,12 @@ struct Mistral5Engine::Impl {
                 kernels::mxfp4_moe_up_sqrelu_kernel<<<ug, 128, 0, stream>>>(
                     reinterpret_cast<__half*>(d_moe_h), d_latent, d_top_slot, d_expert_cache,
                     (uint32_t)T, (uint32_t)K, (uint32_t)LD, (uint32_t)FE,
-                    w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                    w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, mxfp4_soa_enabled);
                 dim3 dg((uint32_t)((LD + 3) / 4), (uint32_t)T);
                 kernels::mxfp4_moe_down_accum_kernel<<<dg, 320, 0, stream>>>(
                     d_routed_lat, reinterpret_cast<const __half*>(d_moe_h), d_top_slot, d_top_w, d_expert_cache,
                     (uint32_t)T, (uint32_t)K, (uint32_t)FE, (uint32_t)LD,
-                    w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half);
+                    w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half, mxfp4_soa_enabled);
             }
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                 d_sx, d_mtp_res, mtp.ffn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
@@ -2989,7 +3088,12 @@ struct Mistral5Engine::Impl {
         }
 
         if (draft_logits_out) {
-            if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            if (d_lm_head_i8 && (E & 15) == 0) {
+                kernels::int8_gemv_kernel<<<(uint32_t)((cfg.vocab_size + 7) / 8), 128, 0, stream>>>(
+                    d_logits, d_lm_head_i8, d_lm_head_scale, d_x, (uint32_t)cfg.vocab_size, (uint32_t)E);
+            } else {
+                if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            }
             if (use_mtp_graph) {
                 cudaGraph_t mg = nullptr;
                 M5_CUDA_CHECK(cudaStreamEndCapture(stream, &mg));
@@ -3004,7 +3108,12 @@ struct Mistral5Engine::Impl {
                                           (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
             M5_CUDA_CHECK(cudaStreamSynchronize(stream));
         } else if (compute_next_tok && next_tok_out) {
-            if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            if (d_lm_head_i8 && (E & 15) == 0) {
+                kernels::int8_gemv_kernel<<<(uint32_t)((cfg.vocab_size + 7) / 8), 128, 0, stream>>>(
+                    d_logits, d_lm_head_i8, d_lm_head_scale, d_x, (uint32_t)cfg.vocab_size, (uint32_t)E);
+            } else {
+                if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            }
             kernels::argmax_f32_kernel<<<1u, 1024, 0, stream>>>(d_argmax, d_logits, 1u, (uint32_t)cfg.vocab_size);
             M5_CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             if (use_mtp_graph) {
