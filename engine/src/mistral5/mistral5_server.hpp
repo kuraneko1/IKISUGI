@@ -333,7 +333,8 @@ inline int run_http_server(Mistral5Engine& engine,
                            bool vision_enabled,
                            bool mtp_enabled,
                            int max_ctx,
-                           const std::string& webui_dir) {
+                           const std::string& webui_dir,
+                           float default_mtp_conf = 0.0f) {
     ::signal(SIGPIPE, SIG_IGN);
 
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -507,6 +508,7 @@ inline int run_http_server(Mistral5Engine& engine,
             gp.seed = j.has("seed") ? (uint64_t)j["seed"].as_int(42)
                                     : (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
             gp.mtp_depth = default_mtp_depth;
+            gp.mtp_conf_threshold = j.has("mtp_conf") ? j["mtp_conf"].as_float(default_mtp_conf) : default_mtp_conf;
             gp.use_mtp = mtp_enabled;
             bool stream = j.has("stream") ? j["stream"].as_bool(false) : false;
             std::string reasoning_effort = j.has("reasoning_effort") ? j["reasoning_effort"].as_str("low") : "low";

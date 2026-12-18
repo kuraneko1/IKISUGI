@@ -133,6 +133,7 @@ struct Mistral5Stats {
     int decode_tokens = 0;
     uint64_t mtp_proposed = 0;
     uint64_t mtp_accepted = 0;
+    uint64_t mtp_early_exits = 0;
     Mistral5VerifyState verify_state{};
     float verify_max_abs = 0.0f;
 };
@@ -146,6 +147,7 @@ struct GenerateParams {
     uint64_t seed = 42;
     bool use_mtp = true;
     int mtp_depth = 3;        // 1..3 speculative draft depth when use_mtp=true
+    float mtp_conf_threshold = 0.0f; // Confidence early-exit threshold in (0,1); 0 = disabled
     bool stop_on_eos = true;
 };
 

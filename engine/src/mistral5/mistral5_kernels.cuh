@@ -3814,4 +3814,507 @@ __global__ void argmax_f32_chunk_kernel(int32_t* __restrict__ out_tok,
     }
 }
 
+// ============================================================================
+// MTP Draft Confidence Early-Exit & GPU-Resident Verify (Greedy & Stochastic)
+// ============================================================================
+struct MtpDraftSample {
+    int32_t tok;
+    float prob;
+};
+
+struct MtpVerifyResult {
+    int32_t n_accept;
+    int32_t bonus;
+};
+
+__device__ __forceinline__ float splitmix64_f01(uint64_t z) {
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return (float)((z >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+// Single-CTA (1024 threads) greedy argmax + exact top-1 softmax probability for MTP confidence early-exit.
+__global__ void argmax_conf_f32_kernel(MtpDraftSample* __restrict__ out_sample,
+                                       const float* __restrict__ logits,
+                                       uint32_t V) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    if ((V & 3u) == 0u) {
+        const uint32_t V4 = V >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(logits);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            const uint32_t base = i4 << 2;
+            if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
+            if (v.y > best_v || (v.y == best_v && base + 1u < best_i)) { best_v = v.y; best_i = base + 1u; }
+            if (v.z > best_v || (v.z == best_v && base + 2u < best_i)) { best_v = v.z; best_i = base + 2u; }
+            if (v.w > best_v || (v.w == best_v && base + 3u < best_i)) { best_v = v.w; best_i = base + 3u; }
+        }
+    } else {
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            float v = __ldg(logits + i);
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sh_v[32];
+    __shared__ uint32_t sh_i[32];
+    __shared__ float sh_max;
+    __shared__ uint32_t sh_tok;
+    if (lane == 0u) { sh_v[warp] = best_v; sh_i[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sh_v[0];
+        uint32_t bi = sh_i[0];
+        for (uint32_t w = 1; w < nwarps; ++w) {
+            if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) { bv = sh_v[w]; bi = sh_i[w]; }
+        }
+        sh_max = bv;
+        sh_tok = bi;
+    }
+    __syncthreads();
+    const float max_v = sh_max;
+
+    // Pass 2: sum_exp(x - max_v)
+    float s = 0.0f;
+    if ((V & 3u) == 0u) {
+        const uint32_t V4 = V >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(logits);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            s += __expf(v.x - max_v) + __expf(v.y - max_v) + __expf(v.z - max_v) + __expf(v.w - max_v);
+        }
+    } else {
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            s += __expf(__ldg(logits + i) - max_v);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0u) sh_v[warp] = s;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) tot += sh_v[w];
+        out_sample->tok = (int32_t)sh_tok;
+        out_sample->prob = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
+    }
+}
+
+// Single-CTA (1024 threads) GPU-resident temperature + min_p sampling (top_p >= 1.0, top_k == 0).
+// Optionally saves logits to out_logits_save (coalesced float4) for exact GPU residual verify!
+__global__ void sample_minp_f32_kernel(MtpDraftSample* __restrict__ out_sample,
+                                       float* __restrict__ out_logits_save,
+                                       const float* __restrict__ logits,
+                                       const uint64_t* __restrict__ d_seed,
+                                       float temp, float min_p, uint32_t V) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    if ((V & 3u) == 0u) {
+        const uint32_t V4 = V >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(logits);
+        float4* sv4 = reinterpret_cast<float4*>(out_logits_save);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            if (sv4) sv4[i4] = v;
+            const uint32_t base = i4 << 2;
+            if (v.x > best_v) { best_v = v.x; best_i = base; }
+            if (v.y > best_v) { best_v = v.y; best_i = base + 1u; }
+            if (v.z > best_v) { best_v = v.z; best_i = base + 2u; }
+            if (v.w > best_v) { best_v = v.w; best_i = base + 3u; }
+        }
+    } else {
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            float v = __ldg(logits + i);
+            if (out_logits_save) out_logits_save[i] = v;
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sh_w[32];
+    __shared__ uint32_t sh_wi[32];
+    __shared__ float sh_t[1024];
+    __shared__ float sh_max;
+    __shared__ uint32_t sh_argmax;
+    __shared__ float sh_tot;
+    __shared__ uint32_t sh_win_tid;
+    __shared__ float sh_rem;
+    if (lane == 0u) { sh_w[warp] = best_v; sh_wi[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sh_w[0];
+        uint32_t bi = sh_wi[0];
+        for (uint32_t w = 1; w < nwarps; ++w) {
+            if (sh_w[w] > bv || (sh_w[w] == bv && sh_wi[w] < bi)) { bv = sh_w[w]; bi = sh_wi[w]; }
+        }
+        sh_max = bv;
+        sh_argmax = bi;
+    }
+    __syncthreads();
+
+    const float max_v = sh_max;
+    const float inv_t = 1.0f / temp;
+    const float thresh = (min_p > 0.0f) ? (max_v + temp * logf(min_p)) : -3.402823466e+38f;
+
+    float t_sum = 0.0f;
+    for (uint32_t i = tid; i < V; i += blockDim.x) {
+        float v = __ldg(logits + i);
+        if (v >= thresh) t_sum += __expf((v - max_v) * inv_t);
+    }
+    sh_t[tid] = t_sum;
+    float w_sum = t_sum;
+    for (int off = 16; off > 0; off >>= 1) w_sum += __shfl_down_sync(0xffffffffu, w_sum, off);
+    if (lane == 0u) sh_w[warp] = w_sum;
+    __syncthreads();
+
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) tot += sh_w[w];
+        sh_tot = tot;
+        float u = splitmix64_f01(*d_seed);
+        float target = u * tot;
+        float acc = 0.0f;
+        uint32_t win_w = nwarps - 1u;
+        for (uint32_t w = 0; w < nwarps; ++w) {
+            if (acc + sh_w[w] >= target) { win_w = w; break; }
+            acc += sh_w[w];
+        }
+        uint32_t win_t = win_w * 32u + 31u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+            uint32_t idx = win_w * 32u + l;
+            if (acc + sh_t[idx] >= target) { win_t = idx; break; }
+            acc += sh_t[idx];
+        }
+        sh_win_tid = win_t;
+        sh_rem = target - acc;
+    }
+    __syncthreads();
+
+    if (tid == sh_win_tid) {
+        float tot = sh_tot;
+        if (tot <= 0.0f) {
+            out_sample->tok = (int32_t)sh_argmax;
+            out_sample->prob = 1.0f;
+        } else {
+            float acc = 0.0f;
+            float rem = sh_rem;
+            int32_t chosen = (int32_t)sh_argmax;
+            float chosen_w = 0.0f;
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                float v = __ldg(logits + i);
+                if (v >= thresh) {
+                    float w = __expf((v - max_v) * inv_t);
+                    chosen = (int32_t)i;
+                    chosen_w = w;
+                    acc += w;
+                    if (acc >= rem) break;
+                }
+            }
+            out_sample->tok = chosen;
+            out_sample->prob = (chosen_w > 0.0f) ? (chosen_w / tot) : 0.0f;
+        }
+    }
+}
+
+// GPU-resident Greedy MTP Verify + d_mtp_h[n_accept] -> d_mtp_h[0] shift (+ optional 32B FNV-1a verify state hash).
+// Grid: 1 CTA of 256 threads. Runs inside Verify CUDA Graph!
+__global__ void mtp_verify_greedy_gpu_kernel(MtpVerifyResult* __restrict__ out_res,
+                                             float* __restrict__ d_mtp_h,
+                                             const int32_t* __restrict__ d_draft_toks,
+                                             const int32_t* __restrict__ d_argmax,
+                                             Mistral5VerifyState* __restrict__ d_verify_state,
+                                             uint32_t D, uint32_t E) {
+    __shared__ int32_t sh_n;
+    if (threadIdx.x == 0u) {
+        int32_t n = 0;
+        while (n < (int32_t)D && d_draft_toks[n] == d_argmax[n]) ++n;
+        int32_t bonus = d_argmax[n];
+        out_res->n_accept = n;
+        out_res->bonus = bonus;
+        sh_n = n;
+        if (d_verify_state != nullptr) {
+            uint32_t h = d_verify_state->token_fnv1a;
+            for (int32_t i = 0; i < n; ++i) {
+                h ^= (uint32_t)d_draft_toks[i];
+                h *= 16777619u;
+            }
+            h ^= (uint32_t)bonus;
+            h *= 16777619u;
+            d_verify_state->token_fnv1a = h;
+            d_verify_state->step_count += (uint32_t)(n + 1);
+        }
+    }
+    __syncthreads();
+    const int32_t n = sh_n;
+    if (n > 0 && d_mtp_h != nullptr) {
+        const float* src = d_mtp_h + (uint64_t)n * E;
+        for (uint32_t i = threadIdx.x; i < E; i += blockDim.x) {
+            d_mtp_h[i] = src[i];
+        }
+    }
+}
+
+// GPU-resident Stochastic Speculative Rejection Sampling Verify (temp > 0, min_p, top_p >= 1.0, top_k == 0).
+// Exact lossless rejection sampling + exact residual norm(max(0, p - q)) sampling on GPU + d_mtp_h shift!
+// Grid: 1 CTA of 1024 threads. Runs inside Verify CUDA Graph!
+__global__ void mtp_verify_stochastic_minp_gpu_kernel(MtpVerifyResult* __restrict__ out_res,
+                                                      float* __restrict__ d_mtp_h,
+                                                      const float* __restrict__ d_logits,
+                                                      const float* __restrict__ d_draft_logits_save,
+                                                      const int32_t* __restrict__ d_draft_toks,
+                                                      const float* __restrict__ d_draft_probs,
+                                                      const uint64_t* __restrict__ d_seed,
+                                                      float temp, float min_p,
+                                                      uint32_t D, uint32_t V, uint32_t E) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    const float inv_t = 1.0f / temp;
+
+    __shared__ float sh_w[32];
+    __shared__ uint32_t sh_wi[32];
+    __shared__ float sh_t[1024];
+    __shared__ float sh_pmax, sh_psum, sh_qmax, sh_qsum;
+    __shared__ uint32_t sh_parg;
+    __shared__ int32_t sh_n_accept, sh_bonus, sh_rejected;
+    __shared__ uint32_t sh_win_tid;
+    __shared__ float sh_rem, sh_rtot;
+
+    if (tid == 0u) { sh_n_accept = 0; sh_bonus = 0; sh_rejected = 0; }
+    __syncthreads();
+
+    auto row_max_sum = [&](const float* row, float& out_max, uint32_t& out_arg, float& out_sum) {
+        float bv = -3.402823466e+38f;
+        uint32_t bi = 0u;
+        if ((V & 3u) == 0u) {
+            const uint32_t V4 = V >> 2;
+            const float4* r4 = reinterpret_cast<const float4*>(row);
+            for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+                const float4 v = __ldg(r4 + i4);
+                const uint32_t b = i4 << 2;
+                if (v.x > bv) { bv = v.x; bi = b; }
+                if (v.y > bv) { bv = v.y; bi = b + 1u; }
+                if (v.z > bv) { bv = v.z; bi = b + 2u; }
+                if (v.w > bv) { bv = v.w; bi = b + 3u; }
+            }
+        } else {
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                float v = __ldg(row + i);
+                if (v > bv) { bv = v; bi = i; }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            uint32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { sh_w[warp] = bv; sh_wi[warp] = bi; }
+        __syncthreads();
+        if (tid == 0u) {
+            float mv = sh_w[0]; uint32_t mi = sh_wi[0];
+            for (uint32_t w = 1; w < nwarps; ++w) {
+                if (sh_w[w] > mv || (sh_w[w] == mv && sh_wi[w] < mi)) { mv = sh_w[w]; mi = sh_wi[w]; }
+            }
+            out_max = mv; out_arg = mi;
+        }
+        __syncthreads();
+        const float mv = out_max;
+        const float thr = (min_p > 0.0f) ? (mv + temp * logf(min_p)) : -3.402823466e+38f;
+        float ts = 0.0f;
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            float v = __ldg(row + i);
+            if (v >= thr) ts += __expf((v - mv) * inv_t);
+        }
+        sh_t[tid] = ts;
+        float ws = ts;
+        for (int off = 16; off > 0; off >>= 1) ws += __shfl_down_sync(0xffffffffu, ws, off);
+        if (lane == 0u) sh_w[warp] = ws;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t w = 0; w < nwarps; ++w) tot += sh_w[w];
+            out_sum = tot;
+        }
+        __syncthreads();
+    };
+
+    for (uint32_t d = 0; d < D; ++d) {
+        const float* p_row = d_logits + (uint64_t)d * V;
+        row_max_sum(p_row, sh_pmax, sh_parg, sh_psum);
+
+        if (tid == 0u) {
+            const float pmax = sh_pmax;
+            const float psum = sh_psum;
+            const float pthr = (min_p > 0.0f) ? (pmax + temp * logf(min_p)) : -3.402823466e+38f;
+            const int32_t x = d_draft_toks[d];
+            const float lx = (x >= 0 && (uint32_t)x < V) ? p_row[x] : -3.402823466e+38f;
+            const float px = (psum > 0.0f && lx >= pthr) ? (__expf((lx - pmax) * inv_t) / psum) : 0.0f;
+            const float qx = d_draft_probs[d];
+            const float u = splitmix64_f01(*d_seed + (uint64_t)d * 0x9e3779b97f4a7c15ULL);
+            if (qx > 0.0f && u * qx <= px) {
+                sh_n_accept = (int32_t)(d + 1u);
+            } else {
+                sh_rejected = 1;
+            }
+        }
+        __syncthreads();
+        if (sh_rejected) {
+            // Sample bonus from exact residual norm(max(0, p - q))!
+            const float* q_row = d_draft_logits_save + (uint64_t)d * V;
+            uint32_t qarg_unused = 0u;
+            row_max_sum(q_row, sh_qmax, qarg_unused, sh_qsum);
+            const float pmax = sh_pmax, psum = sh_psum;
+            const float qmax = sh_qmax, qsum = sh_qsum;
+            const float pthr = (min_p > 0.0f) ? (pmax + temp * logf(min_p)) : -3.402823466e+38f;
+            const float qthr = (min_p > 0.0f) ? (qmax + temp * logf(min_p)) : -3.402823466e+38f;
+            const float inv_psum = (psum > 0.0f) ? (1.0f / psum) : 0.0f;
+            const float inv_qsum = (qsum > 0.0f) ? (1.0f / qsum) : 0.0f;
+
+            float ts = 0.0f;
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                float pv = __ldg(p_row + i);
+                float pi = (pv >= pthr) ? (__expf((pv - pmax) * inv_t) * inv_psum) : 0.0f;
+                if (pi > 0.0f) {
+                    float qv = __ldg(q_row + i);
+                    float qi = (qv >= qthr) ? (__expf((qv - qmax) * inv_t) * inv_qsum) : 0.0f;
+                    float r = pi - qi;
+                    if (r > 0.0f) ts += r;
+                }
+            }
+            sh_t[tid] = ts;
+            float ws = ts;
+            for (int off = 16; off > 0; off >>= 1) ws += __shfl_down_sync(0xffffffffu, ws, off);
+            if (lane == 0u) sh_w[warp] = ws;
+            __syncthreads();
+            if (tid == 0u) {
+                float rtot = 0.0f;
+                for (uint32_t w = 0; w < nwarps; ++w) rtot += sh_w[w];
+                sh_rtot = rtot;
+                float u = splitmix64_f01(*d_seed + 0x517cc1b727220a95ULL + (uint64_t)d);
+                float target = u * rtot;
+                float acc = 0.0f;
+                uint32_t win_w = nwarps - 1u;
+                for (uint32_t w = 0; w < nwarps; ++w) {
+                    if (acc + sh_w[w] >= target) { win_w = w; break; }
+                    acc += sh_w[w];
+                }
+                uint32_t win_t = win_w * 32u + 31u;
+                for (uint32_t l = 0; l < 32u; ++l) {
+                    uint32_t idx = win_w * 32u + l;
+                    if (acc + sh_t[idx] >= target) { win_t = idx; break; }
+                    acc += sh_t[idx];
+                }
+                sh_win_tid = win_t;
+                sh_rem = target - acc;
+            }
+            __syncthreads();
+            if (tid == sh_win_tid) {
+                if (sh_rtot <= 1e-12f) {
+                    sh_bonus = (int32_t)sh_parg;
+                } else {
+                    float acc = 0.0f;
+                    float rem = sh_rem;
+                    int32_t chosen = (int32_t)sh_parg;
+                    for (uint32_t i = tid; i < V; i += blockDim.x) {
+                        float pv = __ldg(p_row + i);
+                        float pi = (pv >= pthr) ? (__expf((pv - pmax) * inv_t) * inv_psum) : 0.0f;
+                        if (pi > 0.0f) {
+                            float qv = __ldg(q_row + i);
+                            float qi = (qv >= qthr) ? (__expf((qv - qmax) * inv_t) * inv_qsum) : 0.0f;
+                            float r = pi - qi;
+                            if (r > 0.0f) {
+                                chosen = (int32_t)i;
+                                acc += r;
+                                if (acc >= rem) break;
+                            }
+                        }
+                    }
+                    sh_bonus = chosen;
+                }
+            }
+            __syncthreads();
+            break;
+        }
+    }
+
+    if (!sh_rejected) {
+        // All D draft tokens accepted -> sample bonus from d_logits + D * V!
+        const float* b_row = d_logits + (uint64_t)D * V;
+        row_max_sum(b_row, sh_pmax, sh_parg, sh_psum);
+        const float pmax = sh_pmax, psum = sh_psum;
+        const float pthr = (min_p > 0.0f) ? (pmax + temp * logf(min_p)) : -3.402823466e+38f;
+        if (tid == 0u) {
+            float u = splitmix64_f01(*d_seed + (uint64_t)D * 0x9e3779b97f4a7c15ULL);
+            float target = u * psum;
+            float acc = 0.0f;
+            uint32_t win_w = nwarps - 1u;
+            for (uint32_t w = 0; w < nwarps; ++w) {
+                if (acc + sh_w[w] >= target) { win_w = w; break; }
+                acc += sh_w[w];
+            }
+            uint32_t win_t = win_w * 32u + 31u;
+            for (uint32_t l = 0; l < 32u; ++l) {
+                uint32_t idx = win_w * 32u + l;
+                if (acc + sh_t[idx] >= target) { win_t = idx; break; }
+                acc += sh_t[idx];
+            }
+            sh_win_tid = win_t;
+            sh_rem = target - acc;
+        }
+        __syncthreads();
+        if (tid == sh_win_tid) {
+            if (psum <= 0.0f) {
+                sh_bonus = (int32_t)sh_parg;
+            } else {
+                float acc = 0.0f;
+                float rem = sh_rem;
+                int32_t chosen = (int32_t)sh_parg;
+                for (uint32_t i = tid; i < V; i += blockDim.x) {
+                    float v = __ldg(b_row + i);
+                    if (v >= pthr) {
+                        float w = __expf((v - pmax) * inv_t);
+                        chosen = (int32_t)i;
+                        acc += w;
+                        if (acc >= rem) break;
+                    }
+                }
+                sh_bonus = chosen;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        out_res->n_accept = sh_n_accept;
+        out_res->bonus = sh_bonus;
+    }
+    const int32_t n = sh_n_accept;
+    if (n > 0 && d_mtp_h != nullptr) {
+        const float* src = d_mtp_h + (uint64_t)n * E;
+        for (uint32_t i = tid; i < E; i += blockDim.x) {
+            d_mtp_h[i] = src[i];
+        }
+    }
+}
+
 } // namespace strata::mistral5::kernels

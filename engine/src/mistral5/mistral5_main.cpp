@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") gen.top_k = std::atoi(need("--top-k"));
         else if (a == "--no-mtp") { opts.enable_mtp = false; gen.use_mtp = false; }
         else if (a == "--mtp-depth") gen.mtp_depth = std::atoi(need("--mtp-depth"));
+        else if (a == "--mtp-conf") gen.mtp_conf_threshold = (float)std::atof(need("--mtp-conf"));
         else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
         else if (a == "--split-half") opts.mxfp4_split_half = true;
         else if (a == "--scaled-f16") opts.use_scaled_f16 = true;
@@ -113,7 +114,7 @@ int main(int argc, char** argv) {
         float default_temp = temp_set ? gen.temperature : 1.0f;
         return strata::mistral5::run_http_server(
             engine, serve_port, default_temp, gen.top_p, gen.min_p, gen.top_k,
-            gen.mtp_depth, opts.enable_vision, opts.enable_mtp, opts.max_ctx, webui_dir);
+            gen.mtp_depth, opts.enable_vision, opts.enable_mtp, opts.max_ctx, webui_dir, gen.mtp_conf_threshold);
     }
 
     auto run_once = [&](const char* label) -> bool {
@@ -141,11 +142,12 @@ int main(int argc, char** argv) {
             double acc_pct = 100.0 * (double)s.mtp_accepted / (double)s.mtp_proposed;
             std::fprintf(stderr,
                 "[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "
-                "expert hit: %.1f%% (%llu/%llu) | mtp accept: %.1f%% (%llu/%llu)\n",
+                "expert hit: %.1f%% (%llu/%llu) | mtp accept: %.1f%% (%llu/%llu, early_exit=%llu)\n",
                 s.prefill_tokens, s.prefill_ms, pf_tps,
                 s.decode_tokens, s.decode_ms, dc_tps,
                 hit_pct, (unsigned long long)s.expert_hits, (unsigned long long)total_exp,
-                acc_pct, (unsigned long long)s.mtp_accepted, (unsigned long long)s.mtp_proposed);
+                acc_pct, (unsigned long long)s.mtp_accepted, (unsigned long long)s.mtp_proposed,
+                (unsigned long long)s.mtp_early_exits);
         } else {
             std::fprintf(stderr,
                 "[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "

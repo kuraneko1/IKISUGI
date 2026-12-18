@@ -148,25 +148,38 @@ struct DecodeGraphs {
     std::vector<cudaGraphExec_t> moe_fin_nocpu_exec;
     cudaGraphExec_t lm_head_exec = nullptr;
     cudaGraphExec_t lm_head_greedy_exec = nullptr;
-    // Full-stage CUDA Graphs for T>1 MTP Verify when ram_slots == 0 (1 launch per GPU stage!)
-    int verify_T = 0;
-    bool verify_for_dsa = false;
-    bool verify_stochastic = false;
-    cudaGraphExec_t verify_stage_exec[2] = {nullptr, nullptr};
-    // Full CUDA Graph for T=1 MTP Draft when ram_slots == 0 (Issue #22)
+    // Per-T full-stage CUDA Graphs for T>1 MTP Verify when ram_slots == 0 (supports dynamic T from confidence early-exit!)
+    static constexpr int kMaxVerifyT = 4;
+    bool verify_for_dsa[kMaxVerifyT + 1] = {};
+    int verify_mode[kMaxVerifyT + 1] = {}; // 0=none, 1=greedy_gpu, 2=stoch_gpu, 3=stoch_cpu
+    float verify_temp[kMaxVerifyT + 1] = {};
+    float verify_min_p[kMaxVerifyT + 1] = {};
+    cudaGraphExec_t verify_stage_exec[kMaxVerifyT + 1][2] = {};
+    // Full CUDA Graph for T=1 MTP Draft when ram_slots == 0 (Issue #22 + confidence early-exit + GPU stochastic draft)
     bool mtp_for_dsa = false;
-    bool mtp_stochastic = false;
+    int mtp_mode = 0; // 0=none, 1=greedy_conf, 2=stoch_gpu, 3=stoch_cpu
+    float mtp_temp = 0.0f;
+    float mtp_min_p = 0.0f;
     cudaGraphExec_t mtp_draft_exec = nullptr;
+    cudaGraphExec_t mtp_draft_stoch_exec[3] = {nullptr, nullptr, nullptr};
+
+    void destroy_verify_slot(int t) {
+        if (t < 0 || t > kMaxVerifyT) return;
+        auto kill = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+        kill(verify_stage_exec[t][0]);
+        kill(verify_stage_exec[t][1]);
+        verify_mode[t] = 0;
+    }
 
     void destroy_verify() {
-        auto kill = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
-        kill(verify_stage_exec[0]);
-        kill(verify_stage_exec[1]);
-        verify_T = 0;
+        for (int t = 0; t <= kMaxVerifyT; ++t) destroy_verify_slot(t);
     }
 
     void destroy_mtp() {
-        if (mtp_draft_exec) { cudaGraphExecDestroy(mtp_draft_exec); mtp_draft_exec = nullptr; }
+        auto kill = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+        kill(mtp_draft_exec);
+        for (int d = 0; d < 3; ++d) kill(mtp_draft_stoch_exec[d]);
+        mtp_mode = 0;
     }
 
     void destroy() {
@@ -602,6 +615,13 @@ struct Mistral5Engine::Impl {
     float* d_mtp_emb = nullptr;             // [max_batch_T, E]
     float* d_mtp_cat = nullptr;             // [max_batch_T, 2 * E]
     float* d_mtp_res = nullptr;             // [max_batch_T, E]
+    // GPU-resident MTP Draft/Verify state buffers (Stage n_stages-1)
+    kernels::MtpDraftSample* d_draft_sample = nullptr;   // [1] {tok, prob}
+    kernels::MtpVerifyResult* d_mtp_verify_res = nullptr; // [1] {n_accept, bonus}
+    int32_t* d_verify_draft_toks = nullptr; // [mtp_max_verify]
+    float* d_draft_q_probs = nullptr;       // [mtp_max_verify]
+    float* d_draft_logits_save = nullptr;   // [max_D * vocab_size] for exact GPU residual sampling
+    uint64_t* d_rng_seed = nullptr;         // [1] per-step RNG seed for CUDA Graph safe GPU sampling
 
     // Pinned host staging buffers for sub-microsecond Shortcut MoE CPU/GPU handoff
     float* h_emb_pin = nullptr;             // [T, E]
@@ -611,6 +631,8 @@ struct Mistral5Engine::Impl {
     float* h_latent_pin = nullptr;          // [T, 768]
     float* h_cpu_lat_sum_pin = nullptr;     // [T, 768]
     int32_t* h_argmax_pin = nullptr;        // [mtp_max_verify]
+    kernels::MtpDraftSample* h_draft_sample_pin = nullptr;   // [1]
+    kernels::MtpVerifyResult* h_mtp_verify_res_pin = nullptr; // [1]
     std::vector<float> h_cpu_job_outs;      // [T * 10 * 768]
     std::vector<Mxfp4CpuPool::Job> cpu_jobs;
 
@@ -1313,6 +1335,8 @@ struct Mistral5Engine::Impl {
         if (!pin_alloc(h_latent_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_cpu_lat_sum_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_argmax_pin, (size_t)mtp_max_verify, err)) return false;
+        if (!pin_alloc(h_draft_sample_pin, 1, err)) return false;
+        if (!pin_alloc(h_mtp_verify_res_pin, 1, err)) return false;
         if (!pin_alloc(h_moe_tok_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         if (!pin_alloc(h_moe_tok_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         for (int b = 0; b < kPpStageBufs; ++b) {
@@ -1409,6 +1433,14 @@ struct Mistral5Engine::Impl {
                     if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
                     if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
                     if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
+                    if (!gpu_alloc(d_draft_sample, 1, err, true)) return false;
+                    if (!gpu_alloc(d_mtp_verify_res, 1, err, true)) return false;
+                    if (!gpu_alloc(d_verify_draft_toks, (size_t)mtp_max_verify, err, true)) return false;
+                    if (!gpu_alloc(d_draft_q_probs, (size_t)mtp_max_verify, err, true)) return false;
+                    if (!gpu_alloc(d_rng_seed, 1, err, true)) return false;
+                    if (logits_alloc_V == cfg.vocab_size) {
+                        if (!gpu_alloc(d_draft_logits_save, (size_t)std::max(1, cfg.mtp_depth) * (size_t)cfg.vocab_size, err)) return false;
+                    }
                 }
             }
             save_stage_state(s);
@@ -2324,7 +2356,13 @@ struct Mistral5Engine::Impl {
                        std::string& err,
                        const float* img_embeds = nullptr, int img_embed_count = 0, int* img_cursor = nullptr,
                        bool save_gdp_snap = false, bool all_logits_argmax = false, int32_t* out_argmax_toks = nullptr,
-                       bool save_mtp_h = false, std::vector<float>* all_logits_out = nullptr) {
+                       bool save_mtp_h = false, std::vector<float>* all_logits_out = nullptr,
+                       kernels::MtpVerifyResult* out_gpu_verify = nullptr,
+                       const int32_t* gpu_verify_draft_toks = nullptr,
+                       const float* gpu_verify_draft_probs = nullptr,
+                       bool gpu_verify_stochastic = false,
+                       float gpu_verify_temp = 0.0f, float gpu_verify_min_p = 0.0f,
+                       uint64_t gpu_verify_seed = 0) {
         if (T <= 0 || T > max_batch_T) {
             err = "forward_chunk invalid T=" + std::to_string(T) + " (max_batch_T=" + std::to_string(max_batch_T) + ")";
             return false;
@@ -2357,10 +2395,12 @@ struct Mistral5Engine::Impl {
         const bool use_graph = (T == 1 && opts.use_cuda_graph && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
         const bool chunked_vocab = (logits_alloc_V > 0 && logits_alloc_V < cfg.vocab_size);
-        const bool use_verify_graph = (T >= 2 && T <= mtp_max_verify && opts.use_cuda_graph &&
-                                       ram_slots == 0 && save_gdp_snap && img_embeds == nullptr &&
-                                       ((all_logits_argmax && out_argmax_toks) ||
-                                        (all_logits_out != nullptr && !chunked_vocab)));
+        const int v_mode = (out_gpu_verify != nullptr) ? (gpu_verify_stochastic ? 2 : 1)
+                         : ((all_logits_argmax && out_argmax_toks) ? 1
+                         : ((all_logits_out != nullptr && !chunked_vocab) ? 3 : 0));
+        const bool use_verify_graph = (T >= 2 && T <= DecodeGraphs::kMaxVerifyT && T <= mtp_max_verify &&
+                                       opts.use_cuda_graph && ram_slots == 0 && save_gdp_snap &&
+                                       img_embeds == nullptr && v_mode != 0);
         if (use_graph) {
             if (decode_graphs.initialized && decode_graphs.for_dsa != need_dsa) {
                 decode_graphs.destroy();
@@ -2377,10 +2417,9 @@ struct Mistral5Engine::Impl {
             }
             M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         } else if (use_verify_graph) {
-            const bool is_stoch = (all_logits_out != nullptr);
-            if (decode_graphs.verify_T != T || decode_graphs.verify_for_dsa != need_dsa ||
-                decode_graphs.verify_stochastic != is_stoch) {
-                decode_graphs.destroy_verify();
+            if (decode_graphs.verify_mode[T] != v_mode || decode_graphs.verify_for_dsa[T] != need_dsa ||
+                (v_mode == 2 && (decode_graphs.verify_temp[T] != gpu_verify_temp || decode_graphs.verify_min_p[T] != gpu_verify_min_p))) {
+                decode_graphs.destroy_verify_slot(T);
             }
             M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
@@ -2614,17 +2653,37 @@ struct Mistral5Engine::Impl {
             return true;
         };
 
-        // Fast replay path for full-stage MTP Verify CUDA Graphs (1 launch per GPU stage!)
-        if (use_verify_graph && decode_graphs.verify_stage_exec[0] != nullptr) {
-            M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[0], stream));
+        // Helper to upload tiny GPU-resident verify inputs on Stage n_stages-1 before graph replay/capture
+        auto upload_gpu_verify_inputs = [&]() -> bool {
+            if (!out_gpu_verify || !gpu_verify_draft_toks) return true;
+            const int D_v = T - 1;
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_verify_draft_toks, gpu_verify_draft_toks,
+                                          (size_t)D_v * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            if (gpu_verify_stochastic) {
+                M5_CUDA_CHECK(cudaMemcpyAsync(d_draft_q_probs, gpu_verify_draft_probs,
+                                              (size_t)D_v * sizeof(float), cudaMemcpyHostToDevice, stream));
+                M5_CUDA_CHECK(cudaMemcpyAsync(d_rng_seed, &gpu_verify_seed,
+                                              sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            }
+            return true;
+        };
+
+        // Fast replay path for per-T full-stage MTP Verify CUDA Graphs (1 launch per GPU stage!)
+        if (use_verify_graph && decode_graphs.verify_stage_exec[T][0] != nullptr) {
+            if (n_stages == 1 && !upload_gpu_verify_inputs()) return false;
+            M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][0], stream));
             if (n_stages == 2) {
                 if (!handoff_R_0_to_1(T, err)) return false;
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[1], stream));
+                if (!upload_gpu_verify_inputs()) return false;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][1], stream));
             }
             stats.expert_hits += (uint64_t)T * (uint64_t)K * (uint64_t)cfg.n_moe_layers;
             pos += T;
-            if (all_logits_out) {
+            if (out_gpu_verify) {
+                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                *out_gpu_verify = *h_mtp_verify_res_pin;
+            } else if (all_logits_out) {
                 all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
                 M5_CUDA_CHECK(cudaMemcpyAsync(all_logits_out->data(), d_logits,
                                               (size_t)T * (size_t)cfg.vocab_size * sizeof(float),
@@ -2637,8 +2696,9 @@ struct Mistral5Engine::Impl {
             return true;
         }
 
-        const bool capturing_verify = (use_verify_graph && decode_graphs.verify_stage_exec[0] == nullptr);
+        const bool capturing_verify = (use_verify_graph && decode_graphs.verify_stage_exec[T][0] == nullptr);
         if (capturing_verify) {
+            if (n_stages == 1 && !upload_gpu_verify_inputs()) return false;
             M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
             kernels::embed_replicate_f32_kernel<<<grid, 256, 0, stream>>>(d_R, d_x, (uint32_t)T, (uint32_t)E, (uint32_t)WR);
@@ -2650,9 +2710,9 @@ struct Mistral5Engine::Impl {
                 if (capturing_verify) {
                     cudaGraph_t g0 = nullptr;
                     M5_CUDA_CHECK(cudaStreamEndCapture(stream, &g0));
-                    M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[0], g0, nullptr, nullptr, 0));
+                    M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[T][0], g0, nullptr, nullptr, 0));
                     cudaGraphDestroy(g0);
-                    M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[0], stream));
+                    M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][0], stream));
                 }
                 if (!handoff_R_0_to_1(T, err)) return false;
                 if (use_graph || use_verify_graph) {
@@ -2660,6 +2720,7 @@ struct Mistral5Engine::Impl {
                     M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 }
                 if (capturing_verify) {
+                    if (!upload_gpu_verify_inputs()) return false;
                     M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
                 }
             }
@@ -2907,7 +2968,45 @@ struct Mistral5Engine::Impl {
                 d_mtp_h, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
         }
 
-        if (all_logits_out) {
+        if (out_gpu_verify) {
+            NvtxScope _nv_lm("LM_Head_GPU_Verify");
+            if (!capturing_verify && !upload_gpu_verify_inputs()) return false;
+            kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
+                d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+            if (gpu_verify_stochastic) {
+                if (!linear_fp16(d_logits, d_lm_head, d_x, T, cfg.vocab_size, E, err)) return false;
+                kernels::mtp_verify_stochastic_minp_gpu_kernel<<<1u, 1024u, 0, stream>>>(
+                    d_mtp_verify_res, d_mtp_h, d_logits, d_draft_logits_save,
+                    d_verify_draft_toks, d_draft_q_probs, d_rng_seed,
+                    gpu_verify_temp, gpu_verify_min_p,
+                    (uint32_t)(T - 1), (uint32_t)cfg.vocab_size, (uint32_t)E);
+            } else {
+                if (!emit_lm_head_argmax_gpu(d_x, T, err)) return false;
+                if (opts.enable_gpu_verify && d_verify_state != nullptr) {
+                    kernels::verify_inspect_and_hash_kernel<<<1, 256, 0, stream>>>(
+                        d_verify_state, d_x, (uint32_t)(T * E), nullptr, 0u, nullptr, 0u);
+                }
+                kernels::mtp_verify_greedy_gpu_kernel<<<1u, 256u, 0, stream>>>(
+                    d_mtp_verify_res, d_mtp_h, d_verify_draft_toks, d_argmax,
+                    (opts.enable_gpu_verify ? d_verify_state : nullptr),
+                    (uint32_t)(T - 1), (uint32_t)E);
+            }
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_mtp_verify_res_pin, d_mtp_verify_res,
+                                          sizeof(kernels::MtpVerifyResult), cudaMemcpyDeviceToHost, stream));
+            if (capturing_verify) {
+                cudaGraph_t gf = nullptr;
+                M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
+                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[T][n_stages - 1], gf, nullptr, nullptr, 0));
+                cudaGraphDestroy(gf);
+                decode_graphs.verify_for_dsa[T] = need_dsa;
+                decode_graphs.verify_mode[T] = v_mode;
+                decode_graphs.verify_temp[T] = gpu_verify_temp;
+                decode_graphs.verify_min_p[T] = gpu_verify_min_p;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
+            }
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            *out_gpu_verify = *h_mtp_verify_res_pin;
+        } else if (all_logits_out) {
             NvtxScope _nv_lm("LM_Head_AllLogits");
             kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                 d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
@@ -2918,12 +3017,11 @@ struct Mistral5Engine::Impl {
                 if (capturing_verify) {
                     cudaGraph_t gf = nullptr;
                     M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
-                    M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[n_stages - 1], gf, nullptr, nullptr, 0));
+                    M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[T][n_stages - 1], gf, nullptr, nullptr, 0));
                     cudaGraphDestroy(gf);
-                    decode_graphs.verify_T = T;
-                    decode_graphs.verify_for_dsa = need_dsa;
-                    decode_graphs.verify_stochastic = true;
-                    M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[n_stages - 1], stream));
+                    decode_graphs.verify_for_dsa[T] = need_dsa;
+                    decode_graphs.verify_mode[T] = v_mode;
+                    M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
                 }
                 all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
                 M5_CUDA_CHECK(cudaMemcpyAsync(all_logits_out->data(), d_logits,
@@ -2950,12 +3048,11 @@ struct Mistral5Engine::Impl {
                 if (!run_lm_greedy()) return false;
                 cudaGraph_t gf = nullptr;
                 M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
-                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[n_stages - 1], gf, nullptr, nullptr, 0));
+                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[T][n_stages - 1], gf, nullptr, nullptr, 0));
                 cudaGraphDestroy(gf);
-                decode_graphs.verify_T = T;
-                decode_graphs.verify_for_dsa = need_dsa;
-                decode_graphs.verify_stochastic = false;
-                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[n_stages - 1], stream));
+                decode_graphs.verify_for_dsa[T] = need_dsa;
+                decode_graphs.verify_mode[T] = v_mode;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
             } else if (use_graph) {
                 if (decode_graphs.lm_head_greedy_exec) {
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.lm_head_greedy_exec, stream));
@@ -3010,7 +3107,10 @@ struct Mistral5Engine::Impl {
     // MTP forward pass for T tokens (T=1 for autoregressive drafting; T>=1 for MTP KV prefill sync).
     bool mtp_forward(const int32_t* toks, const float* d_h_in, int T, int start_mtp_pos,
                      bool compute_next_tok, float* d_h_out, int32_t* next_tok_out, std::string& err,
-                     std::vector<float>* draft_logits_out = nullptr) {
+                     std::vector<float>* draft_logits_out = nullptr,
+                     float* out_conf_prob = nullptr,
+                     int gpu_stoch_slot = -1,
+                     float stoch_temp = 0.0f, float stoch_min_p = 0.0f, uint64_t stoch_seed = 0) {
         if (!mtp.loaded) { err = "MTP not loaded"; return false; }
         if (start_mtp_pos + T > opts.max_ctx) { err = "MTP context overflow"; return false; }
         if (!switch_stage(n_stages - 1, err)) return false;
@@ -3041,31 +3141,47 @@ struct Mistral5Engine::Impl {
         M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, h_emb_pin, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
 
         const bool mtp_need_dsa = (start_mtp_pos + T > cfg.dsa_top_k);
-        const bool mtp_is_stoch = (draft_logits_out != nullptr);
         const bool chunked_vocab = (logits_alloc_V > 0 && logits_alloc_V < cfg.vocab_size);
+        const bool use_gpu_stoch = (gpu_stoch_slot >= 0 && gpu_stoch_slot < 3 && !chunked_vocab &&
+                                    d_draft_logits_save != nullptr && next_tok_out != nullptr);
+        const bool mtp_is_stoch_cpu = (!use_gpu_stoch && draft_logits_out != nullptr);
+        const int m_mode = use_gpu_stoch ? 2
+                         : (mtp_is_stoch_cpu ? 3
+                         : ((compute_next_tok && next_tok_out != nullptr) ? 1 : 0));
         const bool use_mtp_graph = (T == 1 && opts.use_cuda_graph && ram_slots == 0 &&
                                     d_h_in == d_mtp_h && d_h_out == d_mtp_h_next &&
-                                    ((mtp_is_stoch && !chunked_vocab) || (compute_next_tok && next_tok_out != nullptr)));
+                                    ((m_mode == 1) || (m_mode == 2) || (m_mode == 3 && !chunked_vocab)));
         int32_t mpos_val = start_mtp_pos;
         const int32_t* mpos_dev = nullptr;
+        if (use_gpu_stoch) {
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_rng_seed, &stoch_seed, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        }
         if (use_mtp_graph) {
-            if (decode_graphs.mtp_draft_exec &&
-                (decode_graphs.mtp_for_dsa != mtp_need_dsa || decode_graphs.mtp_stochastic != mtp_is_stoch)) {
+            if (decode_graphs.mtp_mode != 0 &&
+                (decode_graphs.mtp_for_dsa != mtp_need_dsa || decode_graphs.mtp_mode != m_mode ||
+                 (m_mode == 2 && (decode_graphs.mtp_temp != stoch_temp || decode_graphs.mtp_min_p != stoch_min_p)))) {
                 decode_graphs.destroy_mtp();
             }
-            M5_CUDA_CHECK(cudaMemcpy(d_pos, &mpos_val, sizeof(int32_t), cudaMemcpyHostToDevice));
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &mpos_val, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
             mpos_dev = d_pos;
-            if (decode_graphs.mtp_draft_exec) {
-                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.mtp_draft_exec, stream));
+            cudaGraphExec_t& gexec = (m_mode == 2) ? decode_graphs.mtp_draft_stoch_exec[gpu_stoch_slot]
+                                                   : decode_graphs.mtp_draft_exec;
+            if (gexec) {
+                M5_CUDA_CHECK(cudaGraphLaunch(gexec, stream));
                 stats.expert_hits += (uint64_t)K;
-                if (mtp_is_stoch) {
+                if (m_mode == 3) {
                     draft_logits_out->resize((size_t)cfg.vocab_size);
                     M5_CUDA_CHECK(cudaMemcpyAsync(draft_logits_out->data(), d_logits,
                                                   (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
                     M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                } else if (m_mode == 2 || (m_mode == 1 && !chunked_vocab)) {
+                    M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    *next_tok_out = h_draft_sample_pin->tok;
+                    if (out_conf_prob) *out_conf_prob = h_draft_sample_pin->prob;
                 } else {
                     M5_CUDA_CHECK(cudaStreamSynchronize(stream));
                     *next_tok_out = h_argmax_pin[0];
+                    if (out_conf_prob) *out_conf_prob = 1.0f;
                 }
                 return true;
             }
@@ -3256,7 +3372,7 @@ struct Mistral5Engine::Impl {
             d_mtp_res, d_u, d_u2, (size_t)T * E);
 
         // Official MistralLarge5MTPModel.forward() applies mtp.norm_out to the output BEFORE both lm_head and chaining to next step!
-        const bool need_lm = (draft_logits_out != nullptr) || (compute_next_tok && next_tok_out != nullptr);
+        const bool need_lm = use_gpu_stoch || (draft_logits_out != nullptr) || (compute_next_tok && next_tok_out != nullptr);
         if (d_h_out || need_lm) {
             kernels::rmsnorm_kernel<<<1u, 256, 0, stream>>>(
                 d_x, d_mtp_res + (size_t)(T - 1) * E, mtp.norm_out, 1u, (uint32_t)E, cfg.norm_eps);
@@ -3265,7 +3381,33 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaMemcpyAsync(d_h_out, d_x, (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
 
-        if (draft_logits_out) {
+        if (use_gpu_stoch) {
+            if (d_lm_head_i8 && (E & 15) == 0) {
+                kernels::int8_gemv_kernel<<<(uint32_t)((cfg.vocab_size + 7) / 8), 128, 0, stream>>>(
+                    d_logits, d_lm_head_i8, d_lm_head_scale, d_x, (uint32_t)cfg.vocab_size, (uint32_t)E);
+            } else {
+                if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            }
+            float* save_dst = d_draft_logits_save + (size_t)gpu_stoch_slot * (size_t)cfg.vocab_size;
+            kernels::sample_minp_f32_kernel<<<1u, 1024u, 0, stream>>>(
+                d_draft_sample, save_dst, d_logits, d_rng_seed, stoch_temp, stoch_min_p, (uint32_t)cfg.vocab_size);
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_draft_sample_pin, d_draft_sample,
+                                          sizeof(kernels::MtpDraftSample), cudaMemcpyDeviceToHost, stream));
+            if (use_mtp_graph) {
+                cudaGraph_t mg = nullptr;
+                M5_CUDA_CHECK(cudaStreamEndCapture(stream, &mg));
+                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.mtp_draft_stoch_exec[gpu_stoch_slot], mg, nullptr, nullptr, 0));
+                cudaGraphDestroy(mg);
+                decode_graphs.mtp_for_dsa = mtp_need_dsa;
+                decode_graphs.mtp_mode = 2;
+                decode_graphs.mtp_temp = stoch_temp;
+                decode_graphs.mtp_min_p = stoch_min_p;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.mtp_draft_stoch_exec[gpu_stoch_slot], stream));
+            }
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            *next_tok_out = h_draft_sample_pin->tok;
+            if (out_conf_prob) *out_conf_prob = h_draft_sample_pin->prob;
+        } else if (draft_logits_out) {
             if (chunked_vocab) {
                 if (!compute_lm_head_host(d_x, 1, *draft_logits_out, false, err)) return false;
             } else {
@@ -3281,7 +3423,7 @@ struct Mistral5Engine::Impl {
                     M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.mtp_draft_exec, mg, nullptr, nullptr, 0));
                     cudaGraphDestroy(mg);
                     decode_graphs.mtp_for_dsa = mtp_need_dsa;
-                    decode_graphs.mtp_stochastic = true;
+                    decode_graphs.mtp_mode = 3;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.mtp_draft_exec, stream));
                 }
                 draft_logits_out->resize((size_t)cfg.vocab_size);
@@ -3290,25 +3432,38 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
         } else if (compute_next_tok && next_tok_out) {
-            if (!chunked_vocab && d_lm_head_i8 && (E & 15) == 0) {
-                kernels::int8_gemv_kernel<<<(uint32_t)((cfg.vocab_size + 7) / 8), 128, 0, stream>>>(
-                    d_logits, d_lm_head_i8, d_lm_head_scale, d_x, (uint32_t)cfg.vocab_size, (uint32_t)E);
-                kernels::argmax_f32_kernel<<<1u, 1024, 0, stream>>>(d_argmax, d_logits, 1u, (uint32_t)cfg.vocab_size);
+            if (!chunked_vocab) {
+                if (d_lm_head_i8 && (E & 15) == 0) {
+                    kernels::int8_gemv_kernel<<<(uint32_t)((cfg.vocab_size + 7) / 8), 128, 0, stream>>>(
+                        d_logits, d_lm_head_i8, d_lm_head_scale, d_x, (uint32_t)cfg.vocab_size, (uint32_t)E);
+                } else {
+                    if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+                }
+                kernels::argmax_conf_f32_kernel<<<1u, 1024u, 0, stream>>>(
+                    d_draft_sample, d_logits, (uint32_t)cfg.vocab_size);
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_draft_sample_pin, d_draft_sample,
+                                              sizeof(kernels::MtpDraftSample), cudaMemcpyDeviceToHost, stream));
             } else {
                 if (!emit_lm_head_argmax_gpu(d_x, 1, err)) return false;
+                M5_CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             }
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin, d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             if (use_mtp_graph) {
                 cudaGraph_t mg = nullptr;
                 M5_CUDA_CHECK(cudaStreamEndCapture(stream, &mg));
                 M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.mtp_draft_exec, mg, nullptr, nullptr, 0));
                 cudaGraphDestroy(mg);
                 decode_graphs.mtp_for_dsa = mtp_need_dsa;
-                decode_graphs.mtp_stochastic = false;
+                decode_graphs.mtp_mode = 1;
                 M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.mtp_draft_exec, stream));
             }
             M5_CUDA_CHECK(cudaStreamSynchronize(stream));
-            *next_tok_out = h_argmax_pin[0];
+            if (!chunked_vocab) {
+                *next_tok_out = h_draft_sample_pin->tok;
+                if (out_conf_prob) *out_conf_prob = h_draft_sample_pin->prob;
+            } else {
+                *next_tok_out = h_argmax_pin[0];
+                if (out_conf_prob) *out_conf_prob = 1.0f;
+            }
         }
         return true;
     }
@@ -3792,34 +3947,94 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
 
         auto t0 = std::chrono::steady_clock::now();
 
-        // 1. Autoregressively draft D tokens using MTP layer
+        // 1. Autoregressively draft up to D tokens using MTP layer (with optional confidence early-exit!)
+        const bool use_gpu_stoch = (mtp_stochastic && params.top_p >= 1.0f && params.top_k <= 0 &&
+                                    impl->d_draft_logits_save != nullptr);
+        const float conf_thresh = params.mtp_conf_threshold;
+        std::vector<float> draft_probs((size_t)D, 1.0f);
         int32_t d_in_tok = cur_tok;
+        int D_actual = 0;
         for (int d = 0; d < D; ++d) {
-            if (mtp_stochastic) {
+            float d_prob = 1.0f;
+            if (use_gpu_stoch) {
+                uint64_t d_seed = rng();
+                if (!impl->mtp_forward(&d_in_tok, impl->d_mtp_h, 1, impl->mtp_pos + d,
+                                       false, impl->d_mtp_h_next, &draft_toks[(size_t)d], err,
+                                       nullptr, &d_prob, d, params.temperature, params.min_p, d_seed)) {
+                    return false;
+                }
+            } else if (mtp_stochastic) {
                 if (!impl->mtp_forward(&d_in_tok, impl->d_mtp_h, 1, impl->mtp_pos + d,
                                        false, impl->d_mtp_h_next, nullptr, err, &draft_logits_tmp)) {
                     return false;
                 }
                 draft_dists[(size_t)d] = build_sampling_dist(draft_logits_tmp.data(), V, params);
                 draft_toks[(size_t)d] = sample_dist(draft_dists[(size_t)d], rng);
+                d_prob = draft_dists[(size_t)d].prob_of(draft_toks[(size_t)d]);
             } else {
                 if (!impl->mtp_forward(&d_in_tok, impl->d_mtp_h, 1, impl->mtp_pos + d,
-                                       true, impl->d_mtp_h_next, &draft_toks[(size_t)d], err)) {
+                                       true, impl->d_mtp_h_next, &draft_toks[(size_t)d], err,
+                                       nullptr, &d_prob)) {
                     return false;
                 }
             }
-            cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
-                            cudaMemcpyDeviceToDevice, impl->stream);
-            d_in_tok = draft_toks[(size_t)d];
+            draft_probs[(size_t)d] = d_prob;
+            D_actual = d + 1;
+            if (d + 1 < D) {
+                if (conf_thresh > 0.0f && d_prob < conf_thresh) {
+                    ++impl->stats.mtp_early_exits;
+                    break;
+                }
+                cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
+                                cudaMemcpyDeviceToDevice, impl->stream);
+                d_in_tok = draft_toks[(size_t)d];
+            }
         }
 
-        // 2. Verify [cur_tok, draft_0 .. draft_{D-1}] in 1 batched main-model pass with GDP snapshots
-        const int T = 1 + D;
+        // 2. Verify [cur_tok, draft_0 .. draft_{D_actual-1}] in 1 batched main-model pass with GDP snapshots
+        const int T = 1 + D_actual;
         verify_in[0] = cur_tok;
-        for (int d = 0; d < D; ++d) verify_in[(size_t)(1 + d)] = draft_toks[(size_t)d];
+        for (int d = 0; d < D_actual; ++d) verify_in[(size_t)(1 + d)] = draft_toks[(size_t)d];
         const int pos_before = impl->pos;
 
-        if (mtp_stochastic) {
+        int n_accept = 0;
+        int32_t bonus = 0;
+        bool used_gpu_verify = false;
+
+        if (!mtp_stochastic) {
+            // GPU-resident Greedy Verify (comparison + bonus + d_mtp_h shift inside Verify CUDA Graph!)
+            kernels::MtpVerifyResult vres{};
+            if (!impl->forward_chunk(verify_in.data(), T, false, nullptr, err,
+                                     nullptr, 0, nullptr,
+                                     /*save_gdp_snap=*/true,
+                                     /*all_logits_argmax=*/false, nullptr,
+                                     /*save_mtp_h=*/true,
+                                     /*all_logits_out=*/nullptr,
+                                     &vres, draft_toks.data(), nullptr, false)) {
+                return false;
+            }
+            n_accept = vres.n_accept;
+            bonus = vres.bonus;
+            used_gpu_verify = true;
+        } else if (use_gpu_stoch) {
+            // GPU-resident Stochastic Verify (exact min_p rejection + exact residual sampling + d_mtp_h shift on GPU!)
+            kernels::MtpVerifyResult vres{};
+            uint64_t v_seed = rng();
+            if (!impl->forward_chunk(verify_in.data(), T, false, nullptr, err,
+                                     nullptr, 0, nullptr,
+                                     /*save_gdp_snap=*/true,
+                                     /*all_logits_argmax=*/false, nullptr,
+                                     /*save_mtp_h=*/true,
+                                     /*all_logits_out=*/nullptr,
+                                     &vres, draft_toks.data(), draft_probs.data(), true,
+                                     params.temperature, params.min_p, v_seed)) {
+                return false;
+            }
+            n_accept = vres.n_accept;
+            bonus = vres.bonus;
+            used_gpu_verify = true;
+        } else {
+            // Exact CPU fallback for top_p < 1.0 or top_k > 0 or chunked vocab
             if (!impl->forward_chunk(verify_in.data(), T, false, nullptr, err,
                                      nullptr, 0, nullptr,
                                      /*save_gdp_snap=*/true,
@@ -3828,22 +4043,8 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                                      /*all_logits_out=*/&verify_all_logits)) {
                 return false;
             }
-        } else {
-            if (!impl->forward_chunk(verify_in.data(), T, false, nullptr, err,
-                                     nullptr, 0, nullptr,
-                                     /*save_gdp_snap=*/true,
-                                     /*all_logits_argmax=*/true, verify_out.data(),
-                                     /*save_mtp_h=*/true)) {
-                return false;
-            }
-        }
-
-        // 3. Exact acceptance check (greedy equality or lossless speculative rejection sampling)
-        int n_accept = 0;
-        int32_t bonus = 0;
-        if (mtp_stochastic) {
             bool rejected = false;
-            for (int d = 0; d < D; ++d) {
+            for (int d = 0; d < D_actual; ++d) {
                 SparseDist p_dist = build_sampling_dist(verify_all_logits.data() + (size_t)d * V, V, params);
                 int32_t x = draft_toks[(size_t)d];
                 float px = p_dist.prob_of(x);
@@ -3857,32 +4058,20 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                 }
             }
             if (!rejected) {
-                SparseDist p_bonus = build_sampling_dist(verify_all_logits.data() + (size_t)D * V, V, params);
+                SparseDist p_bonus = build_sampling_dist(verify_all_logits.data() + (size_t)D_actual * V, V, params);
                 bonus = sample_dist(p_bonus, rng);
             }
-        } else {
-            while (n_accept < D && draft_toks[(size_t)n_accept] == verify_out[(size_t)n_accept]) {
-                ++n_accept;
-            }
-            bonus = verify_out[(size_t)n_accept];
-            if (impl->opts.enable_gpu_verify && impl->d_verify_state != nullptr) {
-                const uint32_t n_hash = (uint32_t)std::min(n_accept + 1, params.max_tokens - emitted);
-                if (n_hash > 0u) {
-                    kernels::verify_inspect_and_hash_kernel<<<1, 32, 0, impl->stream>>>(
-                        impl->d_verify_state, nullptr, 0u, impl->d_argmax, n_hash, nullptr, 0u);
-                }
-            }
         }
-        impl->stats.mtp_proposed += (uint64_t)D;
+        impl->stats.mtp_proposed += (uint64_t)D_actual;
         impl->stats.mtp_accepted += (uint64_t)n_accept;
 
-        // 4. Rollback pos + GDP state if partial rejection, and set d_mtp_h to h_main[n_accept]
+        // 4. Rollback pos + GDP state if partial rejection, and set d_mtp_h to h_main[n_accept] (already done on GPU if used_gpu_verify!)
         impl->pos = pos_before + n_accept + 1;
         impl->mtp_pos = impl->pos - 1;
-        if (n_accept < D) {
+        if (n_accept < D_actual) {
             if (!impl->restore_gdp_snapshot(n_accept, err)) return false;
         }
-        if (n_accept > 0) {
+        if (!used_gpu_verify && n_accept > 0) {
             cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h + (size_t)n_accept * E,
                             (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl->stream);
         }
