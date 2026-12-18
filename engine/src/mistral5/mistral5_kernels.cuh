@@ -3373,17 +3373,38 @@ __global__ void mxfp4_moe_up_sqrelu_kernel(__half* __restrict__ h_out,
         return;
     }
 
-    const uint8_t* wb = expert_cache + (uint64_t)slot * expert_stride_bytes + (uint64_t)row0 * w1_row_bytes;
+    const uint8_t* exp_base = expert_cache + (uint64_t)slot * expert_stride_bytes;
+    const uint8_t* wb = exp_base + (uint64_t)row0 * w1_row_bytes;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint32_t b = lane; b < n_blocks; b += 32u) {
-        __half2 hx[16];
-        const uint4* x4 = reinterpret_cast<const uint4*>(sh_xh + b * 16u);
-        uint4* h4 = reinterpret_cast<uint4*>(hx);
-        h4[0] = x4[0]; h4[1] = x4[1]; h4[2] = x4[2]; h4[3] = x4[3];
-        #pragma unroll
-        for (uint32_t r = 0; r < 4; ++r) {
-            if (row0 + r < FE) {
-                acc[r] += mxfp4_dot1_blk_prmt_h2(wb + (uint64_t)r * w1_row_bytes + (uint64_t)b * 17u, hx, split_half);
+    if (use_soa) {
+        const uint64_t total_blks = (uint64_t)FE * (uint64_t)n_blocks;
+        const uint4* q_base = reinterpret_cast<const uint4*>(exp_base) + (uint64_t)row0 * (uint64_t)n_blocks;
+        const uint8_t* s_base = exp_base + total_blks * 16ull + (uint64_t)row0 * (uint64_t)n_blocks;
+        for (uint32_t b = lane; b < n_blocks; b += 32u) {
+            __half2 hx[16];
+            const uint4* x4 = reinterpret_cast<const uint4*>(sh_xh + b * 16u);
+            uint4* h4 = reinterpret_cast<uint4*>(hx);
+            h4[0] = x4[0]; h4[1] = x4[1]; h4[2] = x4[2]; h4[3] = x4[3];
+            #pragma unroll
+            for (uint32_t r = 0; r < 4; ++r) {
+                if (row0 + r < FE) {
+                    acc[r] += mxfp4_dot1_blk_soa_prmt_h2(
+                        q_base + (uint64_t)r * n_blocks + b,
+                        s_base + (uint64_t)r * n_blocks + b, hx);
+                }
+            }
+        }
+    } else {
+        for (uint32_t b = lane; b < n_blocks; b += 32u) {
+            __half2 hx[16];
+            const uint4* x4 = reinterpret_cast<const uint4*>(sh_xh + b * 16u);
+            uint4* h4 = reinterpret_cast<uint4*>(hx);
+            h4[0] = x4[0]; h4[1] = x4[1]; h4[2] = x4[2]; h4[3] = x4[3];
+            #pragma unroll
+            for (uint32_t r = 0; r < 4; ++r) {
+                if (row0 + r < FE) {
+                    acc[r] += mxfp4_dot1_blk_prmt_h2(wb + (uint64_t)r * w1_row_bytes + (uint64_t)b * 17u, hx, split_half);
+                }
             }
         }
     }
