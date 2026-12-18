@@ -104,6 +104,18 @@ defaults keep the existing path.
   increases by 54 MiB per GPU on the 2-GPU layer-split path (LMHead free 496 -> 550 MiB;
   Stage0/Stage1 Workspace 0.67/0.69 -> 0.62/0.64 GiB). The 1-GPU prefill slab also drops
   its 60/120/240 MiB `moe_y_f32` reservation at T=2048/4096/8192 (static).
+- **2-GPU MQA mixer overlap with routed MoE** (`STRATA_MOE_MIXER_OVERLAP=0` disables all
+  mixer/routed-MoE overlap and restores the pre-#95 aliased layout): default on. On the 2-GPU
+  layer-split path, `d_dsa_scores` and `d_q` are allocated separately from `d_moe_h_f16` so the
+  MQA mixer and shared expert run on the aux stream while routed-expert grouped GEMMs run on the
+  main stream. A load-time VRAM gate falls back to the aliased layout (MQA overlap off) when a
+  stage would not keep 100% of its experts plus the draft LMHead reserve. On 2x V100, prompt_9k
+  (9,801 tokens, max-tokens 64, 1M ctx), interleaved A/B: prefill median 1,966 -> 1,904 ms
+  (4,985 -> 5,147 tok/s), greedy output byte-identical to `baseline_9k.out`; decode with MTP off
+  445.0 vs 444.9 ms (identical) and with MTP on unchanged within run-to-run accept noise.
+  1M ctx free VRAM after expert cache 0.66/0.54 -> 0.59/0.47 GiB, LMHead MXFP4 free
+  550 -> 486 MiB, LMSplit 0.50 -> 0.43 GiB, 100% experts kept on both stages. 256K ctx also keeps
+  100% experts and the MXFP4 draft head (+96 MiB dedicated MQA scratch).
 - **2-GPU GPipe prefill chunk** (`--gpipe-chunk N` or `STRATA_GPIPE_CHUNK=N`): default 2048.
   Valid values are multiples of 64 in 64..2048 (for example 512/1024/1536/2048); invalid
   values fail at startup. Smaller chunks change cuBLAS GEMM shapes and may not be bit-identical.
