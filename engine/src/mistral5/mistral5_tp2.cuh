@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -118,7 +119,7 @@ struct Tp2Rank {
     float* d_moe_tok_w = nullptr;       // [T * K]
     int32_t* d_moe_pair_dst = nullptr;  // [T * K]
     int32_t* d_gpu_moe_cursors = nullptr;// [4 * NE]
-    int32_t* d_gpu_moe_tile_cnts = nullptr; // [4]
+    int32_t* d_gpu_moe_tile_cnts = nullptr; // [6]: w1_16, w1_32, w2_16, w2_32, w1_64, w2_64
     kernels::MoETile* d_moe_tiles[4] = {nullptr, nullptr, nullptr, nullptr};
 
     // MTP + LMHead + pos
@@ -184,6 +185,7 @@ struct Tp2Rank {
 struct Tp2Runner {
     static constexpr int kTpBatchT = 1024;      // Micro-batch T=1024 (2x1024=2048 Ping-Pong Prefill #70)
     static constexpr int kMaxMoETiles = 32768;
+    static constexpr int kMoeTileCntSlots = 6;  // w1_16,w1_32,w2_16,w2_32,w1_64,w2_64 (#112)
     static constexpr int kDsaBatch = 16;
     // Split-K=8 decode partials (part_o/part_m/part_l) are carved out of d_dsa_scores for T<=4.
     static constexpr size_t kSplitKPartFloats = (size_t)4 * 16 * 8 * (256 + 2);
@@ -209,6 +211,8 @@ struct Tp2Runner {
     int VH_loc = 0, QKH_loc = 0, NH = 0, QK_DIM_loc = 0, V_DIM_loc = 0;
     int Q_DIM = 0, KV_DIM = 0, IH = 0, ID = 0, max_ctx_loc = 0;
     int n_moe_total = 0;
+    int moe_tile_cap = 0;                       // per-table MoETile capacity on each TP2 rank
+    bool moe_m64_enabled = false;               // opt-in STRATA_TP2_MOE_M64=1 (#112; default M16/M32)
     size_t w1_bytes_loc = 0, w2_bytes_loc = 0, expert_bytes_loc = 0;
     size_t w1_bytes_full = 0, w2_row_bytes_full = 0, expert_bytes_full = 0;
 
@@ -243,6 +247,8 @@ struct Tp2Runner {
         }
         h_logits_pin_toks = 0;
         if (h_mtp_emb_pin) { cudaFreeHost(h_mtp_emb_pin); h_mtp_emb_pin = nullptr; }
+        moe_tile_cap = 0;
+        moe_m64_enabled = false;
         initialized = false;
     }
 
@@ -660,7 +666,34 @@ struct Tp2Runner {
         // (vs the old fixed 32768 per table).
         const int moe_nt1 = (FE_loc + 127) / 128;
         const int moe_nt2 = (LD + 127) / 128;
-        const int moe_tile_cap = (int)(((int64_t)kTpBatchT * K / 32 + NE) * std::max(moe_nt1, moe_nt2));
+        const int64_t moe_tile_cap_m16m32 =
+            ((int64_t)kTpBatchT * K / 32 + NE) * std::max(moe_nt1, moe_nt2);
+        // Issue #112: opt-in 3-tier planner (M16/M32/M64). M64 tiles live in the upper half
+        // of d_moe_tiles[1] (W1) and d_moe_tiles[3] (W2), so each half must hold the worst
+        // case of both the M32 tail (<= NE tiles) and the M64 list (<= floor(pairs/64)+NE).
+        const int64_t moe_m32_tail_w1_ub = (int64_t)NE * moe_nt1;
+        const int64_t moe_m32_tail_w2_ub = (int64_t)NE * moe_nt2;
+        const int64_t moe_m64_pairs_ub = (int64_t)kTpBatchT * K / 64 + NE;
+        const int64_t moe_m64_w1_ub = moe_m64_pairs_ub * moe_nt1;
+        const int64_t moe_m64_w2_ub = moe_m64_pairs_ub * moe_nt2;
+        const int64_t moe_tile_cap_m64 = 2 * std::max({moe_m32_tail_w1_ub, moe_m32_tail_w2_ub,
+                                                       moe_m64_w1_ub, moe_m64_w2_ub});
+        const char* m64_env = std::getenv("STRATA_TP2_MOE_M64");
+        const bool moe_m64_requested = (m64_env != nullptr && m64_env[0] == '1');
+        const bool moe_m64_cap_ok = moe_tile_cap_m64 <= (int64_t)kMaxMoETiles;
+        moe_m64_enabled = moe_m64_requested && moe_m64_cap_ok && (NE <= 512);
+        moe_tile_cap = (int)(moe_m64_enabled ? moe_tile_cap_m64 : moe_tile_cap_m16m32);
+        if (moe_m64_requested && opts.verbose) {
+            if (moe_m64_enabled) {
+                std::fprintf(stderr, "[mistral5-tp2] MoE prefill tiles: M16/M32/M64 opt-in ON (STRATA_TP2_MOE_M64=1, tile cap %d)\n",
+                             moe_tile_cap);
+            } else if (!moe_m64_cap_ok) {
+                std::fprintf(stderr, "[mistral5-tp2] note: STRATA_TP2_MOE_M64=1 ignored (worst-case M64 tile cap %lld exceeds %d); using M16/M32\n",
+                             (long long)moe_tile_cap_m64, kMaxMoETiles);
+            } else {
+                std::fprintf(stderr, "[mistral5-tp2] note: STRATA_TP2_MOE_M64=1 ignored (NE=%d > 512); using M16/M32\n", NE);
+            }
+        }
 
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
@@ -753,7 +786,7 @@ struct Tp2Runner {
             if (!x.alloc(x.d_moe_tok_w, (size_t)T * K, err)) return false;
             if (!x.alloc(x.d_moe_pair_dst, (size_t)T * K, err)) return false;
             if (!x.alloc(x.d_gpu_moe_cursors, (size_t)NE * 4, err, true)) return false;
-            if (!x.alloc(x.d_gpu_moe_tile_cnts, 4, err, true)) return false;
+            if (!x.alloc(x.d_gpu_moe_tile_cnts, kMoeTileCntSlots, err, true)) return false;
             for (int ts = 0; ts < 4; ++ts) {
                 if (!x.alloc(x.d_moe_tiles[ts], (size_t)moe_tile_cap, err)) return false;
             }
@@ -1324,6 +1357,68 @@ struct Tp2Runner {
         return allreduce_fp32(r[0].d_u_mb[mb_idx], r[1].d_u_mb[mb_idx], T * E, false, mb_idx, err);
     }
 
+    // GPU-resident grouped MXFP4 MoE dispatch for prefill (T > 4) on one TP2 rank.
+    // Default: M16/M32 planner (Issue #174 capacity bound). Opt-in STRATA_TP2_MOE_M64=1
+    // adds M64 (MG=8) tiles for experts with 33..64 rows using the upper half of
+    // d_moe_tiles[1]/[3] (#112). Per-row MMA K order matches the M32 kernel.
+    void run_moe_gpu_tiles(int rk, int mi, int T, float* routed_lat) {
+        auto& x = r[rk];
+        const int n_pairs = T * K;
+        const int n_tiles_w1 = (FE_loc + 127) / 128;
+        const int n_tiles_w2 = (LD + 127) / 128;
+        const uint32_t grid_m32 = (uint32_t)(x.sm_count * 4);
+        const uint32_t grid_m16 = (uint32_t)(x.sm_count * 7);
+        const uint32_t grid_m64 = std::max(1u, grid_m32 / 2u);
+        const bool use_m64 = moe_m64_enabled && T > 4 && T <= kTpBatchT;
+        kernels::MoETile* tl_w1_64 = x.d_moe_tiles[1] + (moe_tile_cap / 2);
+        kernels::MoETile* tl_w2_64 = x.d_moe_tiles[3] + (moe_tile_cap / 2);
+        cudaSetDevice(x.gpu_id);
+        if (use_m64) {
+            kernels::moe_gpu_hist_and_plan_m64_kernel<<<1u, 512u, 0, x.stream>>>(
+                x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
+                x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
+                x.d_moe_tiles[0], x.d_moe_tiles[1], tl_w1_64,
+                x.d_moe_tiles[2], x.d_moe_tiles[3], tl_w2_64,
+                n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes_loc);
+        } else {
+            kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
+                x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
+                x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
+                x.d_moe_tiles[0], x.d_moe_tiles[1], x.d_moe_tiles[2], x.d_moe_tiles[3],
+                n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes_loc);
+        }
+        kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
+            x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
+            n_pairs, NE, K);
+        kernels::launch_moe_gather_f32_to_f16(
+            x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, x.stream);
+        kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
+            x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
+            FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
+        kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true><<<grid_m32, 128u, 0, x.stream>>>(
+            x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[1], 0,
+            FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 1);
+        if (use_m64) {
+            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true, 8><<<grid_m64, 128u, 0, x.stream>>>(
+                x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, tl_w1_64, 0,
+                FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 4);
+        }
+        kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, x.stream>>>(
+            x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[2], 0,
+            LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 2);
+        kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, x.stream>>>(
+            x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[3], 0,
+            LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 3);
+        if (use_m64) {
+            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8><<<grid_m64, 128u, 0, x.stream>>>(
+                x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, tl_w2_64, 0,
+                LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 5);
+        }
+        cudaMemsetAsync(routed_lat, 0, (size_t)T * LD * sizeof(float), x.stream);
+        kernels::moe_scatter_accum_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
+            routed_lat, x.d_moe_y_f32, x.d_moe_tok_idx, x.d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+    }
+
     // ---- Exact MoE TP=2 (FE_loc=2048 + LD=768 FP32 AllReduce + fused Shared+up_proj AllReduce, Issue #67) ----
     bool run_moe_tp2(int mi, const __half* gate0, const __half* gate1,
                      const float* bias0, const float* bias1,
@@ -1363,36 +1458,7 @@ struct Tp2Runner {
                     x.d_routed_lat, x.d_moe_h_f16, x.d_top_slot, x.d_top_w, x.d_expert_cache,
                     (uint32_t)T, (uint32_t)K, (uint32_t)FE_loc, (uint32_t)LD, w1_bytes_loc, expert_bytes_loc);
             } else {
-                const int n_pairs = T * K;
-                const int nt1 = (FE_loc + 127) / 128;
-                const int nt2 = (LD + 127) / 128;
-                const uint32_t grid_m32 = (uint32_t)(x.sm_count * 4);
-                const uint32_t grid_m16 = (uint32_t)(x.sm_count * 7);
-                kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
-                    x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
-                    x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
-                    x.d_moe_tiles[0], x.d_moe_tiles[1], x.d_moe_tiles[2], x.d_moe_tiles[3],
-                    n_pairs, NE, nt1, nt2, (uint64_t)expert_bytes_loc);
-                kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
-                    x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
-                    n_pairs, NE, K);
-                kernels::launch_moe_gather_f32_to_f16(
-                    x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, x.stream);
-                kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
-                    x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
-                    FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
-                kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true><<<grid_m32, 128u, 0, x.stream>>>(
-                    x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[1], 0,
-                    FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 1);
-                kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, x.stream>>>(
-                    x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[2], 0,
-                    LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 2);
-                kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, x.stream>>>(
-                    x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[3], 0,
-                    LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 3);
-                cudaMemsetAsync(x.d_routed_lat, 0, (size_t)T * LD * sizeof(float), x.stream);
-                kernels::moe_scatter_accum_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
-                    x.d_routed_lat, x.d_moe_y_f32, x.d_moe_tok_idx, x.d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                run_moe_gpu_tiles(rk, mi, T, x.d_routed_lat);
             }
             if (use_spin) {
                 cudaSetDevice(x.gpu_id);
@@ -1459,9 +1525,6 @@ struct Tp2Runner {
 
     // ---- Ping-Pong MoE Step 1 & Step 2 helpers (micro-batch mb in {0, 1}, #70) ----
     bool run_moe_step1_mb(int mi, int bi, int T, int mb, std::string& err) {
-        const int n_pairs = T * K;
-        const int nt1 = (FE_loc + 127) / 128;
-        const int nt2 = (LD + 127) / 128;
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
             const auto& m = x.blocks[(size_t)bi].moe;
@@ -1472,33 +1535,7 @@ struct Tp2Runner {
                 x.d_top_idx, x.d_top_slot, x.d_top_w, nullptr,
                 x.d_slot_of + (size_t)mi * NE, x.d_router_logits, m.router_bias,
                 (uint32_t)T, (uint32_t)NE, (uint32_t)K, cfg.router_bias_logit, cfg.routed_scale);
-            const uint32_t grid_m32 = (uint32_t)(x.sm_count * 4);
-            const uint32_t grid_m16 = (uint32_t)(x.sm_count * 7);
-            kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
-                x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
-                x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
-                x.d_moe_tiles[0], x.d_moe_tiles[1], x.d_moe_tiles[2], x.d_moe_tiles[3],
-                n_pairs, NE, nt1, nt2, (uint64_t)expert_bytes_loc);
-            kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
-                x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
-                n_pairs, NE, K);
-            kernels::launch_moe_gather_f32_to_f16(
-                x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, x.stream);
-            kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
-                x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
-                FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
-            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true><<<grid_m32, 128u, 0, x.stream>>>(
-                x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[1], 0,
-                FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 1);
-            kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, x.stream>>>(
-                x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[2], 0,
-                LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 2);
-            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, x.stream>>>(
-                x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[3], 0,
-                LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 3);
-            cudaMemsetAsync(x.d_routed_lat_mb[mb], 0, (size_t)T * LD * sizeof(float), x.stream);
-            kernels::moe_scatter_accum_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
-                x.d_routed_lat_mb[mb], x.d_moe_y_f32, x.d_moe_tok_idx, x.d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+            run_moe_gpu_tiles(rk, mi, T, x.d_routed_lat_mb[mb]);
         }
         return true;
     }

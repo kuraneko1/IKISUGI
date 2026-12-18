@@ -82,6 +82,12 @@ GPUs, so `--vram-cache-gb` is rejected and `--vram-headroom-gb` is ignored with 
 With `--tp 2` the verbose Memory plan and `Mistral5Stats` report the per-GPU dense+workspace,
 KV+DSA+GDP state and expert-cache bytes.
 
+TP=2 prefill MoE tiles (T > 4, including ping-pong micro-batches and the MTP MoE path) use
+the exact M16/M32 grouped MXFP4 planner by default. Set `STRATA_TP2_MOE_M64=1` to opt in to
+the 3-tier M16/M32/M64 planner for A/B measurement (#112). The M64 lists occupy the upper
+half of the M32 tile tables, and the flag is ignored with a note when the worst-case tile
+bound exceeds `kMaxMoETiles` or the shapes do not fit. Unset keeps the default path unchanged.
+
 Server endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `GET /metrics`, `GET /api/stats`, `POST /api/stop`, `POST /api/rebalance`, `GET/POST /settings`,
 and static files from `--webui-dir`.
