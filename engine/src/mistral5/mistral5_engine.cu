@@ -808,10 +808,6 @@ struct Mistral5Engine::Impl {
         float* d_moe_h = nullptr;
         __half* d_moe_h_f16 = nullptr;
         int32_t* d_pos = nullptr;
-        int32_t* d_moe_u_cnt = nullptr;
-        int32_t* d_moe_u_slots = nullptr;
-        uint32_t* d_moe_u_tmask = nullptr;
-        int32_t* d_moe_u_tk = nullptr;
         int32_t* d_gpu_moe_cursors = nullptr;
         int32_t* d_gpu_moe_tile_cnts = nullptr;
         int16_t* d_row_exp = nullptr;
@@ -878,8 +874,6 @@ struct Mistral5Engine::Impl {
         st.h_moe_tok_w_pin = h_moe_tok_w_pin;
         st.d_dsa_scores = d_dsa_scores; st.d_moe_h = d_moe_h;
         st.d_moe_h_f16 = d_moe_h_f16; st.d_pos = d_pos;
-        st.d_moe_u_cnt = d_moe_u_cnt; st.d_moe_u_slots = d_moe_u_slots;
-        st.d_moe_u_tmask = d_moe_u_tmask; st.d_moe_u_tk = d_moe_u_tk;
         st.d_gpu_moe_cursors = d_gpu_moe_cursors; st.d_gpu_moe_tile_cnts = d_gpu_moe_tile_cnts;
         st.d_row_exp = d_row_exp; st.d_moe_x_exp = d_moe_x_exp;
         st.d_verify_state = d_verify_state;
@@ -918,8 +912,6 @@ struct Mistral5Engine::Impl {
         h_moe_tok_w_pin = st.h_moe_tok_w_pin;
         d_dsa_scores = st.d_dsa_scores; d_moe_h = st.d_moe_h;
         d_moe_h_f16 = st.d_moe_h_f16; d_pos = st.d_pos;
-        d_moe_u_cnt = st.d_moe_u_cnt; d_moe_u_slots = st.d_moe_u_slots;
-        d_moe_u_tmask = st.d_moe_u_tmask; d_moe_u_tk = st.d_moe_u_tk;
         d_gpu_moe_cursors = st.d_gpu_moe_cursors; d_gpu_moe_tile_cnts = st.d_gpu_moe_tile_cnts;
         d_row_exp = st.d_row_exp; d_moe_x_exp = st.d_moe_x_exp;
         d_verify_state = st.d_verify_state;
@@ -1040,10 +1032,6 @@ struct Mistral5Engine::Impl {
     __half* d_x_f16 = nullptr;              // [T, 12288] FP16 scratch for cuBLAS Tensor Core GEMM
     float* d_logits = nullptr;              // [mtp_max_verify * vocab_size]
     int32_t* d_pos = nullptr;               // [1] device-side pos for CUDA Graph decode
-    int32_t* d_moe_u_cnt = nullptr;         // [1] unique expert count for T<=4 dedup MoE
-    int32_t* d_moe_u_slots = nullptr;       // [64] unique VRAM slots
-    uint32_t* d_moe_u_tmask = nullptr;      // [64] 4-bit token mask per unique expert
-    int32_t* d_moe_u_tk = nullptr;          // [256] (u*4 + t) -> original tk index
     int32_t* d_argmax = nullptr;            // [mtp_max_verify] GPU greedy argmax output
     float* d_argmax_best_v = nullptr;       // [mtp_max_verify] running max logit for chunked argmax (#32)
     kernels::ArgmaxConfPart* d_argmax_conf_parts = nullptr; // [16] multi-CTA draft argmax partials
@@ -2747,10 +2735,6 @@ struct Mistral5Engine::Impl {
                 d_moe_x_f16 = reinterpret_cast<__half*>(mh + moe_x_off);
             }
             if (!gpu_alloc(d_pos, 1, err, true)) return false;
-            if (!gpu_alloc(d_moe_u_cnt, 1, err, true)) return false;
-            if (!gpu_alloc(d_moe_u_slots, 64, err, true)) return false;
-            if (!gpu_alloc(d_moe_u_tmask, 64, err, true)) return false;
-            if (!gpu_alloc(d_moe_u_tk, 256, err, true)) return false;
             for (int b = 0; b < kPpStageBufs; ++b) {
                 d_pp_stage[b] = nullptr; // Deferred until after Step 5 d_expert_cache (#55)
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_copy[b], cudaEventDisableTiming));
