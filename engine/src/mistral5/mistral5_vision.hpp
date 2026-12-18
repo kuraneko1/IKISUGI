@@ -300,6 +300,18 @@ inline bool pixtral_preprocess_image_f32(const std::string& path,
                                                   num_threads, conv, err);
 }
 
+// Preprocess directly into host FP16 patch bits matching device clamp_f16_range + __float2half_rn.
+inline bool pixtral_preprocess_image_f16(const std::string& path,
+                                         const Mistral5Config& cfg,
+                                         PixtralPatchesF16& out,
+                                         std::string& err,
+                                         int num_threads = 0) {
+    out = PixtralPatchesF16{};
+    auto conv = [](float v) { return detail::f32_to_f16_rn_clamped_bits(v); };
+    return detail::pixtral_preprocess_impl<uint16_t>(path, cfg, out.data, out.count, out.gh, out.gw,
+                                                     num_threads, conv, err);
+}
+
 // Compatibility wrapper returning a zero-initialized std::vector<float>.
 inline bool pixtral_preprocess_image(const std::string& path,
                                      const Mistral5Config& cfg,

@@ -5823,8 +5823,8 @@ struct Mistral5Engine::Impl {
                       int& out_hm, int& out_wm, std::string& err) {
         if (!ensure_vision_in_vram(err)) return false;
         if (!switch_stage(0, err)) return false;
-        PixtralPatchesF32 patches;
-        if (!pixtral_preprocess_image_f32(image_path, cfg, patches, err, opts.cpu_threads)) return false;
+        PixtralPatchesF16 patches;
+        if (!pixtral_preprocess_image_f16(image_path, cfg, patches, err, opts.cpu_threads)) return false;
         const int gh = patches.gh;
         const int gw = patches.gw;
 
@@ -5851,7 +5851,8 @@ struct Mistral5Engine::Impl {
         };
         auto cleanup = [&]() { for (void* p : tmp_ptrs) cudaFree(p); };
 
-        float *d_patches = nullptr, *d_vx = nullptr, *d_vh = nullptr;
+        __half* d_patches = nullptr;
+        float *d_vx = nullptr, *d_vh = nullptr;
         float *d_vq = nullptr, *d_vk = nullptr, *d_vv = nullptr, *d_vo = nullptr;
         float *d_vw1 = nullptr, *d_vw3 = nullptr;
         float *d_vcat = nullptr, *d_vm = nullptr, *d_va = nullptr, *d_vout = nullptr;
@@ -5884,40 +5885,46 @@ struct Mistral5Engine::Impl {
             return d_v_nstage;
         };
 
-        auto vis_gemm = [&](float* dst, const __half* W, const float* src, int rows, int out_d, int in_d) -> bool {
+        auto vis_convert_f16 = [&](const float* src, size_t n_in) {
+            kernels::f32_to_f16_kernel<<<(uint32_t)((((n_in >> 2) + 255) / 256) ? (((n_in >> 2) + 255) / 256) : 1), 256, 0, stream>>>(d_vf16, src, n_in);
+        };
+        auto vis_gemm_f16 = [&](float* dst, const __half* W, const __half* src_f16, int rows, int out_d, int in_d) -> bool {
             const __half* W_dev = W;
             if (vis_stream) {
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_v_wstage, W, (size_t)out_d * (size_t)in_d * sizeof(__half),
                                               cudaMemcpyHostToDevice, stream));
                 W_dev = d_v_wstage;
             }
-            size_t n_in = (size_t)rows * (size_t)in_d;
-            kernels::f32_to_f16_kernel<<<(uint32_t)((((n_in >> 2) + 255) / 256) ? (((n_in >> 2) + 255) / 256) : 1), 256, 0, stream>>>(d_vf16, src, n_in);
             const float alpha = 1.0f, beta = 0.0f;
             cublasStatus_t s = cublasGemmEx(
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 out_d, rows, in_d,
                 &alpha,
                 W_dev, CUDA_R_16F, in_d,
-                d_vf16, CUDA_R_16F, in_d,
+                src_f16, CUDA_R_16F, in_d,
                 &beta,
                 dst, CUDA_R_32F, out_d,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (s != CUBLAS_STATUS_SUCCESS) { err = "vision cublasGemmEx failed"; return false; }
             return true;
         };
+        auto vis_gemm = [&](float* dst, const __half* W, const float* src, int rows, int out_d, int in_d) -> bool {
+            vis_convert_f16(src, (size_t)rows * (size_t)in_d);
+            return vis_gemm_f16(dst, W, d_vf16, rows, out_d, in_d);
+        };
 
         auto run_vis = [&]() -> bool {
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data.get(), (size_t)N * PD * sizeof(float), cudaMemcpyHostToDevice, stream));
-            if (!vis_gemm(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data.get(), (size_t)N * PD * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            if (!vis_gemm_f16(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
             kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.ln_pre), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
 
             for (int vl = 0; vl < cfg.vis_layers; ++vl) {
                 const auto& lw = vision.layers[(size_t)vl];
                 kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.attn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
-                if (!vis_gemm(d_vq, lw.wq, d_vh, N, VD, VD)) return false;
-                if (!vis_gemm(d_vk, lw.wk, d_vh, N, VD, VD)) return false;
-                if (!vis_gemm(d_vv, lw.wv, d_vh, N, VD, VD)) return false;
+                vis_convert_f16(d_vh, (size_t)N * VD);
+                if (!vis_gemm_f16(d_vq, lw.wq, d_vf16, N, VD, VD)) return false;
+                if (!vis_gemm_f16(d_vk, lw.wk, d_vf16, N, VD, VD)) return false;
+                if (!vis_gemm_f16(d_vv, lw.wv, d_vf16, N, VD, VD)) return false;
 
                 uint32_t total_pairs = (uint32_t)(VH * (VHD / 2));
                 dim3 rg((total_pairs + 255) / 256, (uint32_t)N);
@@ -5932,8 +5939,9 @@ struct Mistral5Engine::Impl {
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
 
                 kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.ffn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
-                if (!vis_gemm(d_vw1, lw.w1, d_vh, N, VF, VD)) return false;
-                if (!vis_gemm(d_vw3, lw.w3, d_vh, N, VF, VD)) return false;
+                vis_convert_f16(d_vh, (size_t)N * VD);
+                if (!vis_gemm_f16(d_vw1, lw.w1, d_vf16, N, VF, VD)) return false;
+                if (!vis_gemm_f16(d_vw3, lw.w3, d_vf16, N, VF, VD)) return false;
                 kernels::swiglu_kernel<<<(uint32_t)(((size_t)N * VF + 255) / 256), 256, 0, stream>>>(d_vw1, d_vw1, d_vw3, (size_t)N * VF);
                 if (!vis_gemm(d_vh, lw.w2, d_vw1, N, VD, VF)) return false;
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
