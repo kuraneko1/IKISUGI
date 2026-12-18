@@ -251,6 +251,7 @@ struct DecodeGraphs {
     static constexpr int kMaxVerifyT = 4;
     bool verify_for_dsa[kMaxVerifyT + 1] = {};
     int verify_mode[kMaxVerifyT + 1] = {}; // 0=none, 1=greedy_gpu, 2=stoch_gpu, 3=stoch_cpu
+    bool verify_split[kMaxVerifyT + 1] = {}; // greedy graph excludes LM head; split LM head runs after graph
     float verify_temp[kMaxVerifyT + 1] = {};
     float verify_min_p[kMaxVerifyT + 1] = {};
     cudaGraphExec_t verify_stage_exec[kMaxVerifyT + 1][2] = {};
@@ -269,6 +270,7 @@ struct DecodeGraphs {
         kill(verify_stage_exec[t][0]);
         kill(verify_stage_exec[t][1]);
         verify_mode[t] = 0;
+        verify_split[t] = false;
     }
 
     void destroy_verify() {
@@ -4587,8 +4589,7 @@ struct Mistral5Engine::Impl {
             pos += T;
             pos_pub.store(pos, std::memory_order_relaxed);
             if (out_gpu_verify) {
-                const bool split_replay = (lm_split_V > 0 && n_stages == 2 && d_lm_head_hi != nullptr &&
-                                           decode_graphs.verify_mode[T] == 1 && !gpu_verify_stochastic);
+                const bool split_replay = decode_graphs.verify_split[T];
                 if (split_replay) {
                     if (!run_split_lm_greedy_verify(T, err)) return false;
                 }
@@ -4957,6 +4958,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = true;
                     decode_graphs.verify_temp[T] = gpu_verify_temp;
                     decode_graphs.verify_min_p[T] = gpu_verify_min_p;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
@@ -4992,6 +4994,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = false;
                     decode_graphs.verify_temp[T] = gpu_verify_temp;
                     decode_graphs.verify_min_p[T] = gpu_verify_min_p;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
@@ -5014,6 +5017,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = false;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
                 }
                 all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
@@ -5045,6 +5049,7 @@ struct Mistral5Engine::Impl {
                 cudaGraphDestroy(gf);
                 decode_graphs.verify_for_dsa[T] = need_dsa;
                 decode_graphs.verify_mode[T] = v_mode;
+                decode_graphs.verify_split[T] = false;
                 M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
             } else if (use_graph) {
                 if (decode_graphs.lm_head_greedy_exec) {
