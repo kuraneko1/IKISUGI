@@ -20,6 +20,7 @@ struct NvtxScope {
 } // namespace
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -729,26 +730,40 @@ struct Mistral5Engine::Impl {
     // Multi-checkpoint Prefix Cache (GDP recurrent state 30.19 MiB + MTP h per checkpoint)
     static constexpr int kPrefixCkptInterval = 4096;
     static constexpr size_t kMaxPrefixCkpts = 24;
+    static constexpr size_t kMaxPendingCkpts = 4; // #130: bound deferred checkpoint pinned buffers during long prefill
     static constexpr int kMainEmbRing = 8;   // pinned main-embedding H2D ring (deep enough that prefill host never stalls)
     static constexpr int kMtpEmbRing = 8;    // pinned MTP-embedding H2D ring (prefill+decode)
     struct PinnedFloatBuf {
         float* ptr = nullptr;
         size_t count = 0;
+        std::atomic<size_t>* live_bytes = nullptr; // optional owner counter (Issue #130/#148)
         PinnedFloatBuf() = default;
-        ~PinnedFloatBuf() { if (ptr) cudaFreeHost(ptr); }
+        ~PinnedFloatBuf() { free_ptr(); }
         PinnedFloatBuf(const PinnedFloatBuf&) = delete;
         PinnedFloatBuf& operator=(const PinnedFloatBuf&) = delete;
-        PinnedFloatBuf(PinnedFloatBuf&& o) noexcept : ptr(o.ptr), count(o.count) { o.ptr = nullptr; o.count = 0; }
+        PinnedFloatBuf(PinnedFloatBuf&& o) noexcept
+            : ptr(o.ptr), count(o.count), live_bytes(o.live_bytes) {
+            o.ptr = nullptr; o.count = 0; o.live_bytes = nullptr;
+        }
         PinnedFloatBuf& operator=(PinnedFloatBuf&& o) noexcept {
             if (this != &o) {
-                if (ptr) cudaFreeHost(ptr);
-                ptr = o.ptr; count = o.count;
-                o.ptr = nullptr; o.count = 0;
+                free_ptr();
+                ptr = o.ptr; count = o.count; live_bytes = o.live_bytes;
+                o.ptr = nullptr; o.count = 0; o.live_bytes = nullptr;
             }
             return *this;
         }
+        void set_live_counter(std::atomic<size_t>* c) { live_bytes = c; }
+        void free_ptr() {
+            if (ptr) {
+                if (live_bytes) live_bytes->fetch_sub(count * sizeof(float), std::memory_order_relaxed);
+                cudaFreeHost(ptr);
+                ptr = nullptr;
+                count = 0;
+            }
+        }
         bool alloc(size_t n, std::string& err) {
-            if (ptr) { cudaFreeHost(ptr); ptr = nullptr; count = 0; }
+            free_ptr();
             cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(float), cudaHostAllocDefault);
             if (e != cudaSuccess) {
                 ptr = nullptr;
@@ -756,6 +771,7 @@ struct Mistral5Engine::Impl {
                 return false;
             }
             count = n;
+            if (live_bytes) live_bytes->fetch_add(count * sizeof(float), std::memory_order_relaxed);
             return true;
         }
         float* data() { return ptr; }
@@ -770,6 +786,8 @@ struct Mistral5Engine::Impl {
         cudaEvent_t ev_ready[2] = {nullptr, nullptr};
         cudaEvent_t ev_done[2] = {nullptr, nullptr};
     };
+    std::atomic<size_t> prefix_pinned_bytes{0};
+    std::vector<PinnedFloatBuf> gdp_pinned_pool; // one recycled GDP blob buffer avoids alloc/free churn during pruning
     bool prefix_valid = false;
     std::vector<int32_t> prefix_tokens;
     std::vector<PrefixCheckpoint> prefix_ckpts;
@@ -3711,11 +3729,19 @@ struct Mistral5Engine::Impl {
     // stage writes wait only for the copy itself (not for the whole host round-trip), and defers the
     // pinned->host memcpy until the next checkpoint/end-of-request flush. Previously this function
     // host-synced inside the chunk loop, draining the 2-GPU GPipe and adding ~245 ms per checkpoint.
+    void recycle_gdp_buf(PinnedFloatBuf&& b) {
+        if (!b.data()) return;
+        if (gdp_pinned_pool.empty()) gdp_pinned_pool.push_back(std::move(b));
+        // otherwise b's destructor releases the buffer immediately
+    }
+
     void store_prefix_checkpoint(PrefixCheckpoint&& cp) {
         if (!prefix_ckpts.empty() && prefix_ckpts.back().pos == cp.pos) {
+            recycle_gdp_buf(std::move(prefix_ckpts.back().gdp_blob));
             prefix_ckpts.back() = std::move(cp);
         } else {
             while (!prefix_ckpts.empty() && prefix_ckpts.back().pos > cp.pos) {
+                recycle_gdp_buf(std::move(prefix_ckpts.back().gdp_blob));
                 prefix_ckpts.pop_back();
             }
             prefix_ckpts.push_back(std::move(cp));
@@ -3727,14 +3753,41 @@ struct Mistral5Engine::Impl {
             for (size_t i = 0; i < n; ++i) {
                 if (i == 0 || i + 4 >= n || (i & 1u) == 0u) {
                     kept.push_back(std::move(prefix_ckpts[i]));
+                } else {
+                    recycle_gdp_buf(std::move(prefix_ckpts[i].gdp_blob));
                 }
             }
             prefix_ckpts = std::move(kept);
         }
     }
 
-    bool flush_pending_checkpoint(bool materialize, std::string& err) {
+    bool materialize_pending_front(std::string& err) {
         if (pending_ckpts.empty()) return true;
+        const int prev_stage = active_stage;
+        for (int s = 0; s < n_stages; ++s) {
+            if (pending_ckpts.front().ev_done[s]) {
+                if (!switch_stage(s, err)) return false;
+                M5_CUDA_CHECK(cudaEventSynchronize(pending_ckpts.front().ev_done[s]));
+                M5_CUDA_CHECK(cudaEventDestroy(pending_ckpts.front().ev_done[s]));
+                pending_ckpts.front().ev_done[s] = nullptr;
+            }
+            if (pending_ckpts.front().ev_ready[s]) {
+                if (!switch_stage(s, err)) return false;
+                M5_CUDA_CHECK(cudaEventDestroy(pending_ckpts.front().ev_ready[s]));
+                pending_ckpts.front().ev_ready[s] = nullptr;
+            }
+        }
+        PrefixCheckpoint cp = std::move(pending_ckpts.front());
+        pending_ckpts.erase(pending_ckpts.begin());
+        if (active_stage != prev_stage) {
+            if (!switch_stage(prev_stage, err)) return false;
+        }
+        store_prefix_checkpoint(std::move(cp));
+        return true;
+    }
+
+    bool flush_pending_checkpoint(bool materialize, std::string& err) {
+        if (pending_ckpts.empty() && gdp_pinned_pool.empty()) return true;
         const int prev_stage = active_stage;
         for (auto& cp : pending_ckpts) {
             for (int s = 0; s < n_stages; ++s) {
@@ -3753,6 +3806,7 @@ struct Mistral5Engine::Impl {
             if (materialize) store_prefix_checkpoint(std::move(cp));
         }
         pending_ckpts.clear();
+        gdp_pinned_pool.clear();
         if (active_stage != prev_stage) {
             if (!switch_stage(prev_stage, err)) return false;
         }
@@ -3760,6 +3814,11 @@ struct Mistral5Engine::Impl {
     }
 
     bool append_prefix_checkpoint(std::string& err) {
+        // Issue #130: bound deferred pinned checkpoints during long prefills by materializing the
+        // oldest completed one into the prefix cache (its event is normally already done).
+        while (pending_ckpts.size() >= kMaxPendingCkpts) {
+            if (!materialize_pending_front(err)) return false;
+        }
         const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int NH = cfg.gdp_num_householder;
@@ -3774,7 +3833,15 @@ struct Mistral5Engine::Impl {
         PrefixCheckpoint cp;
         cp.pos = pos;
         cp.mtp_pos = mtp_pos;
-        if (!cp.gdp_blob.alloc(total_gdp_floats, err)) return false;
+        cp.gdp_blob.set_live_counter(&prefix_pinned_bytes);
+        cp.mtp_h.set_live_counter(&prefix_pinned_bytes);
+        if (!gdp_pinned_pool.empty() && gdp_pinned_pool.back().size() == total_gdp_floats) {
+            cp.gdp_blob = std::move(gdp_pinned_pool.back());
+            gdp_pinned_pool.pop_back();
+            cp.gdp_blob.set_live_counter(&prefix_pinned_bytes);
+        } else if (!cp.gdp_blob.alloc(total_gdp_floats, err)) {
+            return false;
+        }
         if (mtp.loaded && !cp.mtp_h.alloc((size_t)cfg.dim, err)) return false;
         if (tp2) {
             if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr, err)) return false;
@@ -3782,28 +3849,26 @@ struct Mistral5Engine::Impl {
             last_ckpt_pos = pos;
             return true;
         }
+        // Issue #130: gdp_live_base[s] is packed contiguously per stage, so save each stage with one
+        // D2H copy (1-2 copies total) instead of 4 per-layer field copies. Host layout is stage-packed:
+        // [all GDP layers of stage 0][all GDP layers of stage 1], with identical byte contents.
+        size_t stage_host_off = 0;
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
             M5_CUDA_CHECK(cudaEventCreateWithFlags(&cp.ev_ready[s], cudaEventDisableTiming));
             M5_CUDA_CHECK(cudaEventCreateWithFlags(&cp.ev_done[s], cudaEventDisableTiming));
             M5_CUDA_CHECK(cudaEventRecord(cp.ev_ready[s], stream));
             M5_CUDA_CHECK(cudaStreamWaitEvent(copy_stream, cp.ev_ready[s], 0));
-        }
-        float* pin_base = cp.gdp_blob.data();
-        for (int i = 0; i < cfg.n_gdp_layers; ++i) {
-            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
-            float* dst = pin_base + (size_t)i * per_layer;
-            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_S[(size_t)i], s_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += s_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_q_hist[(size_t)i], qh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += qh_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_k_hist[(size_t)i], kh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += kh_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_v_hist[(size_t)i], vh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream));
-        }
-        if (mtp.loaded) {
-            if (!switch_stage(n_stages - 1, err)) return false;
-            M5_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost, copy_stream));
-        }
-        for (int s = 0; s < n_stages; ++s) {
-            if (!switch_stage(s, err)) return false;
+            if (gdp_live_total[s] > 0) {
+                M5_CUDA_CHECK(cudaMemcpyAsync(cp.gdp_blob.data() + stage_host_off, gdp_live_base[s],
+                                              gdp_live_total[s] * sizeof(float),
+                                              cudaMemcpyDeviceToHost, copy_stream));
+            }
+            stage_host_off += gdp_live_total[s];
+            if (s == n_stages - 1 && mtp.loaded) {
+                M5_CUDA_CHECK(cudaMemcpyAsync(cp.mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float),
+                                              cudaMemcpyDeviceToHost, copy_stream));
+            }
             M5_CUDA_CHECK(cudaEventRecord(cp.ev_done[s], copy_stream));
             // Only the next GPU work on this stage must wait for the copy to vacate live state buffers;
             // the host thread never blocks: the checkpoint lands directly in its own pinned host buffer.
@@ -3827,22 +3892,16 @@ struct Mistral5Engine::Impl {
             mtp_pos = cp.mtp_pos;
             return true;
         }
-        const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
-        const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
-        const int NH = cfg.gdp_num_householder;
-        const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
-        const size_t s_el = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
-        const size_t qh_el = (size_t)ht * QK_DIM;
-        const size_t kh_el = (size_t)ht * NH * QK_DIM;
-        const size_t vh_el = (size_t)ht * NH * V_DIM;
-        const size_t per_layer = s_el + qh_el + kh_el + vh_el;
-        for (int i = 0; i < cfg.n_gdp_layers; ++i) {
-            if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
-            const float* src = cp.gdp_blob.data() + (size_t)i * per_layer;
-            M5_CUDA_CHECK(cudaMemcpyAsync(gdp_S[(size_t)i], src, s_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += s_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(gdp_q_hist[(size_t)i], src, qh_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += qh_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(gdp_k_hist[(size_t)i], src, kh_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += kh_el;
-            M5_CUDA_CHECK(cudaMemcpyAsync(gdp_v_hist[(size_t)i], src, vh_el * sizeof(float), cudaMemcpyHostToDevice, stream));
+        // Issue #130: stage-packed layout -> one H2D copy per stage instead of 4 copies per layer.
+        size_t stage_host_off = 0;
+        for (int s = 0; s < n_stages; ++s) {
+            if (gdp_live_total[s] > 0) {
+                if (!switch_stage(s, err)) return false;
+                M5_CUDA_CHECK(cudaMemcpyAsync(gdp_live_base[s], cp.gdp_blob.data() + stage_host_off,
+                                              gdp_live_total[s] * sizeof(float),
+                                              cudaMemcpyHostToDevice, stream));
+            }
+            stage_host_off += gdp_live_total[s];
         }
         if (mtp.loaded && cp.mtp_h.size() == (size_t)cfg.dim) {
             if (!switch_stage(n_stages - 1, err)) return false;
