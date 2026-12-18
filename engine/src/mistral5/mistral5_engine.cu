@@ -988,6 +988,8 @@ struct Mistral5Engine::Impl {
     static constexpr int kPpStageSlots = 32; // 32 experts/wave = 102 MiB per staging buffer
     static constexpr int kMaxHBatchRows = 20480; // 160 MiB d_moe_h_f16 -> 1 single launch/layer at 2K prefill (0 sync drains!)
     static constexpr int kMaxMoETiles = 65536;   // 2 MiB tile table for fused WMMA grouped GEMM
+    int moe_h_batch_tokens = 0;                  // #143 opt-in MoE prefill token sub-batch (0 = legacy single batch)
+    int moe_h_cap_rows = kMaxHBatchRows;         // allocated rows in d_moe_h_f16 (opt-in smaller cap for #143)
     uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
     uint8_t* h_pp_stage_pin[kPpStageBufs] = {nullptr, nullptr, nullptr};
     cudaEvent_t ev_pp_copy[kPpStageBufs] = {nullptr, nullptr, nullptr};
@@ -1001,7 +1003,7 @@ struct Mistral5Engine::Impl {
     kernels::MoETile* d_moe_tiles[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     kernels::MoETile* h_moe_tiles_pin[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     __half* d_moe_x_f16 = nullptr;          // [T * K, LD] gathered FP16 latent inputs
-    __half* d_moe_h_f16 = nullptr;          // [kMaxHBatchRows, FE] FP16 intermediate after fused W1+SqReLU
+    __half* d_moe_h_f16 = nullptr;          // [moe_h_cap_rows, FE] FP16 intermediate after fused W1+SqReLU
     float* d_moe_y_f32 = nullptr;           // [T * K, LD] FP32 W2 outputs before weighted scatter
     int32_t* d_moe_tok_idx = nullptr;       // [T * K]
     float* d_moe_tok_w = nullptr;           // [T * K]
@@ -2779,6 +2781,20 @@ struct Mistral5Engine::Impl {
             if (!st.open_dir(model_dir, err)) return false;
         }
         if (!validate_config(err)) return false;
+        moe_h_batch_tokens = 0;
+        moe_h_cap_rows = kMaxHBatchRows;
+        if (n_stages == 1 && opts.tp_size != 2) {
+            if (const char* e = std::getenv("STRATA_MOE_H_BATCH_TOKENS")) {
+                const int req = std::atoi(e);
+                if (req > 0) {
+                    const int Kk = std::max(1, cfg.top_k);
+                    const int max_tokens = std::max(16, kMaxHBatchRows / Kk);
+                    const int tokens = std::min(std::max(req, 16), max_tokens);
+                    moe_h_batch_tokens = tokens;
+                    moe_h_cap_rows = tokens * Kk;
+                }
+            }
+        }
         if (opts.split_block >= 0) {
             const int n_blocks = (int)cfg.blocks.size();
             if (opts.split_block < 1 || opts.split_block >= n_blocks) {
@@ -3318,7 +3334,7 @@ struct Mistral5Engine::Impl {
         //  d_rx=d_u2, d_qc=d_idx_qn also live in disjoint phases of each block.
         const size_t ffn_h_bytes = (size_t)T * (size_t)FD * sizeof(float);
         const size_t x_f16_bytes = (size_t)T * (size_t)FD * sizeof(__half);
-        const size_t moe_h_f16_bytes = (size_t)kMaxHBatchRows * (size_t)FE * sizeof(__half);
+        const size_t moe_h_f16_bytes = (size_t)moe_h_cap_rows * (size_t)FE * sizeof(__half);
         const size_t moe_y_bytes = (size_t)T * cfg.top_k * LD * sizeof(float);
         const size_t gate_bytes = (size_t)T * V_DIM * sizeof(float);
         const size_t kc_bytes = (size_t)T * (NH * QK_DIM) * sizeof(float);
@@ -3506,7 +3522,7 @@ struct Mistral5Engine::Impl {
             // Issue #55: Allocate 96 MiB d_moe_h_f16 first; on 2-GPU (fixed T <= 1024, no Phase-Split slab),
             // alias strictly disjoint buffers (d_ffn_h [0..48 MiB], d_dsa_scores [0..48 MiB], d_moe_h [0..16 MiB],
             // d_x_f16 [48..72 MiB]) onto d_moe_h_f16 to reclaim 120 MiB/GPU!
-            if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
+            if (!gpu_alloc(d_moe_h_f16, (size_t)moe_h_cap_rows * FE, err)) return false;
             const bool alias_pre_buffers = (n_stages == 2 || alias_1gpu) &&
                 ffn_h_bytes + x_f16_bytes <= moe_h_f16_bytes &&
                 moe_h_rows * (size_t)FE * sizeof(float) <= moe_h_f16_bytes;
@@ -3667,6 +3683,11 @@ struct Mistral5Engine::Impl {
         base_ptrs = stages[0].ptrs;
         if (alias_1gpu_active && opts.verbose) {
             std::fprintf(stderr, "[mistral5] 1-GPU aux-stream-safe workspace alias active (STRATA_1GPU_ALIAS=1)\n");
+        }
+        if (moe_h_batch_tokens > 0 && opts.verbose) {
+            std::fprintf(stderr, "[mistral5] MoE prefill token sub-batch active: %d tokens (%d rows, %.1f MiB d_moe_h_f16; STRATA_MOE_H_BATCH_TOKENS)\n",
+                         moe_h_batch_tokens, moe_h_cap_rows,
+                         (double)moe_h_cap_rows * (double)FE * sizeof(__half) / (1024.0 * 1024.0));
         }
 
         // 5. Strata 2-Tier MXFP4 Expert Cache: auto-size per GPU stage!
@@ -4759,10 +4780,12 @@ struct Mistral5Engine::Impl {
     }
 
     // Shared MoE Prefill fast path (T >= 16): 3-Buffer PCIe Streaming + V100 Fused MXFP4 WMMA Grouped GEMM.
-    // Assumes router (`d_top_idx`, `d_top_slot`, `d_top_w`) and `d_latent` have already been computed on `stream`.
-    // Runs `overlapped_work()` (e.g. Mixer + Shared Expert) while Wave 0 H2D DMA transfers in background.
-    // Outputs weighted routed latent into `d_routed_lat` [T, LD].
-    bool run_moe_prefill_tc(int mi, int T, const std::function<bool()>& overlapped_work, std::string& err) {
+    // Slice variant handles one token sub-batch [t0, t0+T) whose router/latent inputs are already computed.
+    // Runs `overlapped_work()` (when run_overlap) while experts are processed; writes routed_out [T, LD].
+    bool run_moe_prefill_tc_slice(int mi, int T,
+                                  const int32_t* top_idx_in, const float* top_w_in,
+                                  const float* latent_in, float* routed_out, bool run_overlap,
+                                  const std::function<bool()>& overlapped_work, std::string& err) {
         const int NE = cfg.n_experts;
         const int K = cfg.top_k;
         const int LD = cfg.expert_latent_dim;
@@ -4777,7 +4800,7 @@ struct Mistral5Engine::Impl {
         // Active whenever all experts in layer `mi` are VRAM-resident and SOA m8n8k4 path is enabled.
         const bool qref_fast = opts.use_qgemm4_tc_ref;
         const bool scaled_fast = (opts.use_scaled_f16 && d_moe_x_exp != nullptr);
-        if (!qref_fast && mxfp4_soa_enabled && !scaled_fast && n_pairs <= kMaxHBatchRows && NE <= 512) {
+        if (!qref_fast && mxfp4_soa_enabled && !scaled_fast && n_pairs <= moe_h_cap_rows && NE <= 512) {
             bool all_vram = true;
             for (int e = 0; e < NE; ++e) {
                 if (h_slot_of[(size_t)mi][(size_t)e] < 0) { all_vram = false; break; }
@@ -4814,24 +4837,24 @@ struct Mistral5Engine::Impl {
                 kernels::MoETile* tl_w2_64 = d_moe_tiles[3] + (kMaxMoETiles / 2);
                 if (use_m64) {
                     kernels::moe_gpu_hist_and_plan_m64_kernel<<<1, 512, 0, stream>>>(
-                        d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
+                        top_idx_in, d_slot_of + (size_t)mi * (size_t)NE,
                         d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
                         d_moe_tiles[0], d_moe_tiles[1], tl_w1_64,
                         d_moe_tiles[2], d_moe_tiles[3], tl_w2_64,
                         n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
                 } else {
                     kernels::moe_gpu_hist_and_plan_kernel<<<1, 512, 0, stream>>>(
-                        d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
+                        top_idx_in, d_slot_of + (size_t)mi * (size_t)NE,
                         d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
                         d_moe_tiles[0], d_moe_tiles[1], d_moe_tiles[2], d_moe_tiles[3],
                         n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
                 }
                 kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256, 0, stream>>>(
-                    d_top_idx, d_top_w, d_gpu_moe_cursors, d_moe_tok_idx, d_moe_tok_w,
+                    top_idx_in, top_w_in, d_gpu_moe_cursors, d_moe_tok_idx, d_moe_tok_w,
                     n_pairs, NE, K);
                 kernels::launch_moe_gather_f32_to_f16(
-                    d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
-                if (overlapped_work) {
+                    d_moe_x_f16, latent_in, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
+                if (run_overlap && overlapped_work) {
                     if (!overlapped_work()) return false;
                 }
                 // Hybrid exact MoE dispatch: M16 + M32 + M64 (MG=8 reuses decoded MXFP4 weights across 64 rows!)
@@ -4858,18 +4881,18 @@ struct Mistral5Engine::Impl {
                         d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
                         LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
                 }
-                M5_CUDA_CHECK(cudaMemsetAsync(d_routed_lat, 0, (size_t)T * LD * sizeof(float), stream));
+                M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
                 dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
                 kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(
-                    d_routed_lat, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                    routed_out, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
                 return true;
             }
         }
 
         {
             NvtxScope _nv_d2h("MoE_Router_D2H");
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, d_top_idx, (size_t)n_pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)n_pairs * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, top_idx_in, (size_t)n_pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, top_w_in, (size_t)n_pairs * sizeof(float), cudaMemcpyDeviceToHost, stream));
             M5_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
@@ -4974,14 +4997,14 @@ struct Mistral5Engine::Impl {
         M5_CUDA_CHECK(cudaMemcpyAsync(d_moe_tok_w, h_moe_tok_w_pin, (size_t)n_pairs * sizeof(float), cudaMemcpyHostToDevice, stream));
         if (opts.use_scaled_f16 && d_moe_x_exp != nullptr) {
             kernels::moe_gather_scaled_f16_kernel<<<(uint32_t)n_pairs, 256, 0, stream>>>(
-                d_moe_x_f16, d_moe_x_exp, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD,
+                d_moe_x_f16, d_moe_x_exp, latent_in, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD,
                 opts.enable_gpu_verify ? d_verify_state : nullptr);
         } else {
             kernels::launch_moe_gather_f32_to_f16(
-                d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
+                d_moe_x_f16, latent_in, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
         }
 
-        if (overlapped_work) {
+        if (run_overlap && overlapped_work) {
             if (!overlapped_work()) return false;
         }
 
@@ -5005,7 +5028,7 @@ struct Mistral5Engine::Impl {
                     int m_tiles = (c + m_step - 1) / m_step;
                     int need_t1 = m_tiles * n_tiles_w1;
                     int need_t2 = m_tiles * n_tiles_w2;
-                    if (gi > g_start && (h_cur + c > kMaxHBatchRows || t1_cnt + need_t1 + t2_cnt + need_t2 > kMaxMoETiles)) break;
+                    if (gi > g_start && (h_cur + c > moe_h_cap_rows || t1_cnt + need_t1 + t2_cnt + need_t2 > kMaxMoETiles)) break;
                     h_cur += c;
                     t1_cnt += need_t1;
                     t2_cnt += need_t2;
@@ -5052,7 +5075,7 @@ struct Mistral5Engine::Impl {
                 auto repair_corrupt_w1 = [&](int tile_cols, int m_cap) {
                     if (exp_x_ptr == nullptr || t1_cnt <= 0) return;
                     kernels::repair_corrupted_moe_w1_f64_kernel<<<(uint32_t)t1_cnt, 128u, 0, stream>>>(
-                        d_moe_h_f16, blob_base, d_tl, t1_cnt, exp_x_ptr, d_moe_tok_idx, d_latent,
+                        d_moe_h_f16, blob_base, d_tl, t1_cnt, exp_x_ptr, d_moe_tok_idx, latent_in,
                         (uint32_t)FE, (uint32_t)LD, (uint64_t)w1_row_bytes, cfg.sqrelu_clamp_scale,
                         use_soa_now, opts.mxfp4_split_half, tile_cols, m_cap, d_verify_state);
                 };
@@ -5147,10 +5170,33 @@ struct Mistral5Engine::Impl {
 
         {
             NvtxScope _nv_sc("MoE_Scatter");
-            M5_CUDA_CHECK(cudaMemsetAsync(d_routed_lat, 0, (size_t)T * LD * sizeof(float), stream));
+            M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
             dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
             kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(
-                d_routed_lat, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                routed_out, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+        }
+        return true;
+    }
+
+    // #143: opt-in token sub-batching keeps the all-VRAM zero-sync path with a smaller d_moe_h_f16.
+    // Default (moe_h_batch_tokens == 0) executes the original single-batch path unchanged.
+    bool run_moe_prefill_tc(int mi, int T, const std::function<bool()>& overlapped_work, std::string& err) {
+        const int K = cfg.top_k;
+        const int LD = cfg.expert_latent_dim;
+        if (moe_h_batch_tokens <= 0 || T <= moe_h_batch_tokens) {
+            return run_moe_prefill_tc_slice(mi, T, d_top_idx, d_top_w, d_latent, d_routed_lat,
+                                            true, overlapped_work, err);
+        }
+        for (int t0 = 0; t0 < T; t0 += moe_h_batch_tokens) {
+            const int ts = std::min(moe_h_batch_tokens, T - t0);
+            if (!run_moe_prefill_tc_slice(mi, ts,
+                                          d_top_idx + (size_t)t0 * (size_t)K,
+                                          d_top_w + (size_t)t0 * (size_t)K,
+                                          d_latent + (size_t)t0 * (size_t)LD,
+                                          d_routed_lat + (size_t)t0 * (size_t)LD,
+                                          t0 == 0, overlapped_work, err)) {
+                return false;
+            }
         }
         return true;
     }
