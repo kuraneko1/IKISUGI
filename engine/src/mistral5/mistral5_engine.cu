@@ -3389,6 +3389,11 @@ struct Mistral5Engine::Impl {
             if (need_slots > phase_backup_cap) return true; // stay on base 1024 slab
         }
 
+        // Decode/verify CUDA graphs embed the base workspace pointers. Finish any in-flight
+        // graph work and destroy them before swapping workspaces into the borrowed arena.
+        M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        decode_graphs.destroy();
+
         // Borrow [vram_slots - need_slots .. vram_slots) from d_expert_cache
         phase_borrowed = need_slots;
         const int tail_start = vram_slots - phase_backup_cap;
@@ -3471,6 +3476,8 @@ struct Mistral5Engine::Impl {
                                           cudaMemcpyDeviceToDevice, stream));
         }
         M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Graphs captured with slab pointers must not survive restoration of the base pointers.
+        decode_graphs.destroy();
 
         // Restore base 1024-tok pointers
         d_R = base_ptrs.d_R; d_x = base_ptrs.d_x; d_rx = base_ptrs.d_rx;
@@ -4124,14 +4131,14 @@ struct Mistral5Engine::Impl {
         const int ID = cfg.dsa_head_dim;
         const uint32_t wr_tpb = 1024u; // E/4 = 768 <= 1024 -> single-pass register-resident WR+RMS!
 
-        const bool use_graph = (T == 1 && opts.use_cuda_graph && !save_gdp_snap && img_embeds == nullptr);
+        const bool use_graph = (T == 1 && opts.use_cuda_graph && phase_borrowed == 0 && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
         const bool chunked_vocab = (logits_alloc_V > 0 && logits_alloc_V < cfg.vocab_size);
         const int v_mode = (out_gpu_verify != nullptr) ? (gpu_verify_stochastic ? 2 : 1)
                          : ((all_logits_argmax && out_argmax_toks) ? 1
                          : ((all_logits_out != nullptr && !chunked_vocab) ? 3 : 0));
         const bool use_verify_graph = (T >= 2 && T <= DecodeGraphs::kMaxVerifyT && T <= mtp_max_verify &&
-                                       opts.use_cuda_graph && ram_slots == 0 && save_gdp_snap &&
+                                       opts.use_cuda_graph && ram_slots == 0 && phase_borrowed == 0 && save_gdp_snap &&
                                        img_embeds == nullptr && v_mode != 0);
         if (use_graph) {
             if (decode_graphs.initialized && decode_graphs.for_dsa != need_dsa) {
@@ -5213,7 +5220,7 @@ struct Mistral5Engine::Impl {
         const int m_mode = use_gpu_stoch ? 2
                          : (mtp_is_stoch_cpu ? 3
                          : ((compute_next_tok && next_tok_out != nullptr) ? 1 : 0));
-        const bool use_mtp_graph = (T == 1 && opts.use_cuda_graph && ram_slots == 0 &&
+        const bool use_mtp_graph = (T == 1 && opts.use_cuda_graph && ram_slots == 0 && phase_borrowed == 0 &&
                                     d_h_in == d_mtp_h && d_h_out == d_mtp_h_next &&
                                     ((m_mode == 1) || (m_mode == 2) || (m_mode == 3 && !chunked_vocab)));
         int32_t mpos_val = start_mtp_pos;
