@@ -3027,9 +3027,12 @@ __device__ __forceinline__ float mxfp4_dot1_blk_soa_prmt_h2(const uint4* __restr
 // Layout matches the expert SOA quants: [total_blocks * 16B nibble pairs][total_blocks scale bytes].
 __global__ void fp16_to_mxfp4_soa_kernel(uint8_t* __restrict__ dst_soa,
                                          const __half* __restrict__ src,
-                                         uint64_t total_blocks) {
+                                         uint64_t local_blocks,
+                                         uint64_t block_off,
+                                         uint64_t full_blocks) {
     const uint64_t bi = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= total_blocks) return;
+    if (bi >= local_blocks) return;
+    const uint64_t gbi = block_off + bi;
     const __half* row = src + bi * 32ull;
     float v[32];
     float mx = 0.0f;
@@ -3048,7 +3051,7 @@ __global__ void fp16_to_mxfp4_soa_kernel(uint8_t* __restrict__ dst_soa,
         if (E < -126) E = -126;
         if (E > 127) E = 127;
     }
-    dst_soa[total_blocks * 16ull + bi] = (uint8_t)(E + 127);
+    dst_soa[full_blocks * 16ull + gbi] = (uint8_t)(E + 127);
     const float inv_scale = ldexpf(1.0f, -E);
     uint8_t packed[16];
     #pragma unroll
@@ -3066,7 +3069,7 @@ __global__ void fp16_to_mxfp4_soa_kernel(uint8_t* __restrict__ dst_soa,
         }
         packed[j] = (uint8_t)((nib[0] & 0xfu) | ((nib[1] & 0xfu) << 4));
     }
-    *reinterpret_cast<uint4*>(dst_soa + bi * 16ull) = *reinterpret_cast<const uint4*>(packed);
+    *reinterpret_cast<uint4*>(dst_soa + gbi * 16ull) = *reinterpret_cast<const uint4*>(packed);
 }
 
 // T=1 MXFP4 SOA GEMV for the standard MTP draft LM head (half the HBM2 traffic of INT8, 4x less than FP16).
