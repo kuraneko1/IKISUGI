@@ -1089,6 +1089,78 @@ struct Mistral5Engine::Impl {
     bool vision_in_vram = false;
     std::chrono::steady_clock::time_point vision_last_used{};
     double last_vision_dma_ms = 0.0;
+    // Issue #87/#102: reusable, capacity-variable temporary GPU workspace (lifetime-aliased inside encode_image).
+    void* vision_ws = nullptr;
+    size_t vision_ws_bytes = 0;
+    std::chrono::steady_clock::time_point vision_ws_last_used{};
+
+    int vision_device() const { return stages[0].gpu_id; }
+
+    bool acquire_vision_workspace(size_t need_bytes, std::string& err) {
+        if (vision_ws && vision_ws_bytes >= need_bytes) {
+            vision_ws_last_used = std::chrono::steady_clock::now();
+            return true;
+        }
+        if (vision_ws) release_vision_workspace("resize");
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(vision_device());
+        void* raw = nullptr;
+        cudaError_t ce = cudaMalloc(&raw, need_bytes);
+        std::string ce_msg = cudaGetErrorString(ce);
+        if (ce != cudaSuccess) cudaGetLastError();
+        cudaSetDevice(prev_dev);
+        if (ce != cudaSuccess) {
+            err = std::string("vision workspace cudaMalloc failed (") + std::to_string(need_bytes) +
+                  " bytes): " + ce_msg;
+            return false;
+        }
+        vision_ws = raw;
+        vision_ws_bytes = need_bytes;
+        vision_ws_last_used = std::chrono::steady_clock::now();
+        if (opts.verbose) {
+            std::fprintf(stderr, "[mistral5] Vision workspace: %.1f MiB (reused across images, released after idle timeout/eviction)\n",
+                         (double)need_bytes / (1024.0 * 1024.0));
+        }
+        return true;
+    }
+
+    void release_vision_workspace(const char* reason = nullptr) {
+        if (!vision_ws) return;
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(vision_device());
+        cudaFree(vision_ws);
+        cudaSetDevice(prev_dev);
+        vision_ws = nullptr;
+        vision_ws_bytes = 0;
+        if (opts.verbose && reason) {
+            std::fprintf(stderr, "[mistral5] Vision workspace released (%s)\n", reason);
+        }
+    }
+
+    void maybe_release_vision_workspace(bool force = false) {
+        if (!vision_ws) return;
+        bool release = force;
+        if (!release) {
+            if (opts.vision_idle_evict_sec > 0) {
+                auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - vision_ws_last_used).count();
+                release = elapsed >= opts.vision_idle_evict_sec;
+            } else {
+                release = true;
+            }
+        }
+        if (release) release_vision_workspace("idle timeout");
+    }
+
+    void point_vision_to_pinned() {
+        for (const auto& sl : vision_slab_slots) {
+            *sl.ptr_field = h_vision_blob_pin
+                ? static_cast<void*>(h_vision_blob_pin + sl.offset)
+                : nullptr;
+        }
+    }
 
     bool ensure_vision_in_vram(std::string& err) {
         if (!vision.loaded) {
@@ -1136,19 +1208,29 @@ struct Mistral5Engine::Impl {
     }
 
     void maybe_evict_vision_if_idle(bool force = false) {
-        if (!opts.vision_ondemand || !vision_in_vram || !d_vision_blob) return;
-        if (!force && opts.vision_idle_evict_sec > 0) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::steady_clock::now() - vision_last_used).count();
-            if (elapsed < opts.vision_idle_evict_sec) return;
+        bool evict_slab = false;
+        if (opts.vision_ondemand && vision_in_vram && d_vision_blob) {
+            evict_slab = force;
+            if (!evict_slab) {
+                if (opts.vision_idle_evict_sec > 0) {
+                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - vision_last_used).count();
+                    if (elapsed >= opts.vision_idle_evict_sec) evict_slab = true;
+                } else {
+                    evict_slab = true;
+                }
+            }
         }
+        if (evict_slab) maybe_release_vision_workspace(/*force=*/true);
+        else maybe_release_vision_workspace(force);
+        if (!evict_slab) return;
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
-        cudaSetDevice(stages[0].gpu_id);
+        cudaSetDevice(vision_device());
         cudaFree(d_vision_blob);
         d_vision_blob = nullptr;
         vision_in_vram = false;
-        for (const auto& sl : vision_slab_slots) *sl.ptr_field = nullptr;
+        point_vision_to_pinned();
         cudaSetDevice(prev_dev);
         if (opts.verbose) {
             std::fprintf(stderr, "[mistral5] On-demand Vision evicted from GPU 0 (freed %.2f GiB VRAM)\n",
@@ -3320,6 +3402,7 @@ struct Mistral5Engine::Impl {
     void reset() {
         std::string dummy_err;
         flush_pending_checkpoint(false, dummy_err);
+        maybe_release_vision_workspace(false);
         if (handoff_stream) {
             cudaSetDevice(stages[0].gpu_id);
             cudaStreamSynchronize(handoff_stream);
@@ -5839,45 +5922,72 @@ struct Mistral5Engine::Impl {
         const int PD = 3 * cfg.vis_patch * cfg.vis_patch; // 588
         const int E = cfg.dim;        // 3072
 
-        // Temporary GPU workspace (freed on exit so 0 persistent VRAM overhead)
-        std::vector<void*> tmp_ptrs;
-        auto tmp_alloc = [&](auto*& p, size_t cnt) -> bool {
-            void* raw = nullptr;
-            cudaError_t e = cudaMalloc(&raw, cnt * sizeof(*p));
-            if (e != cudaSuccess) { err = std::string("vision cudaMalloc failed: ") + cudaGetErrorString(e); return false; }
-            tmp_ptrs.push_back(raw);
-            p = static_cast<std::remove_reference_t<decltype(p)>>(raw);
-            return true;
-        };
-        auto cleanup = [&]() { for (void* p : tmp_ptrs) cudaFree(p); };
-
-        __half* d_patches = nullptr;
-        float *d_vx = nullptr, *d_vh = nullptr;
-        float *d_vq = nullptr, *d_vk = nullptr, *d_vv = nullptr, *d_vo = nullptr;
-        float *d_vw1 = nullptr, *d_vw3 = nullptr;
-        float *d_vcat = nullptr, *d_vm = nullptr, *d_va = nullptr, *d_vout = nullptr;
-        __half *d_vf16 = nullptr;
-        __half *d_v_wstage = nullptr;
-        float *d_v_nstage = nullptr;
+        // Issue #87/#102: Reusable, capacity-variable lifetime-aliased temporary GPU workspace.
+        // The workspace is cached across images and released on idle timeout, vision eviction or teardown.
+        // Lifetimes (all work is stream-ordered on `stream`):
+        //   Region A:
+        //     - q/k/v [N, VD] x3: written by q/k/v GEMMs, read by RoPE + attention; dead after attention.
+        //     - w1 [N, VF]: written by w1 GEMM, read by swiglu + w2 GEMM (after q/k/v are dead).
+        //     - post [vcat|vm|va|vout]: written/read only after all layers, disjoint slices.
+        //   Region B:
+        //     - vo [N, VD]: attention output -> wo GEMM input; dead after wo GEMM.
+        //     - w3 [N, VF]: written by w3 GEMM, read by swiglu; dead before w2 GEMM.
+        //     - w2 FP16 input scratch [N, VF] halves: used only when region B is dead (after swiglu).
+        //   Separate: vx [N, VD], vh [N, VD], small FP16 conversion scratch (largest non-w2 GEMM input),
+        //     plus streaming weight/norm staging when vision weights are streamed from pinned RAM.
         const bool vis_stream = (opts.vision_ondemand && !vision_in_vram);
         const size_t max_w_elems = std::max({(size_t)VF * VD, (size_t)VD * (4 * VD), (size_t)E * E});
+        auto align256 = [](size_t x) -> size_t { return (x + 255ull) & ~255ull; };
+        const size_t u_bytes = (size_t)N * VD * sizeof(float);
+        const size_t vf_bytes = (size_t)N * VF * sizeof(float);
+        const size_t qkv_bytes = 3ull * u_bytes;
+        const size_t vcat_bytes = (size_t)Nm * (4 * VD) * sizeof(float);
+        const size_t vm_bytes = (size_t)Nm * VD * sizeof(float);
+        const size_t va_bytes = (size_t)Nm * E * sizeof(float);
+        const size_t vout_bytes = (size_t)Nm * E * sizeof(float);
+        const size_t off_vcat = 0;
+        const size_t off_vm = align256(off_vcat + vcat_bytes);
+        const size_t off_va = align256(off_vm + vm_bytes);
+        const size_t off_vout = align256(off_va + va_bytes);
+        const size_t post_bytes = align256(off_vout + vout_bytes);
+        const size_t A_bytes = std::max({qkv_bytes, vf_bytes, post_bytes});
+        const size_t B_bytes = std::max({u_bytes, vf_bytes});
+        const size_t conv_small_elems = std::max({(size_t)N * PD, (size_t)N * VD, (size_t)Nm * (4 * VD),
+                                                  (size_t)Nm * VD, (size_t)Nm * E});
+        const size_t conv_small_bytes = align256(conv_small_elems * sizeof(__half));
+        size_t ws_off = 0;
+        auto reserve = [&](size_t bytes) -> size_t {
+            const size_t off = align256(ws_off);
+            ws_off = off + bytes;
+            return off;
+        };
+        const size_t off_A = reserve(A_bytes);
+        const size_t off_B = reserve(B_bytes);
+        const size_t off_vx = reserve(u_bytes);
+        const size_t off_vh = reserve(u_bytes);
+        const size_t off_conv = reserve(conv_small_bytes);
+        const size_t off_wstage = vis_stream ? reserve(align256(max_w_elems * sizeof(__half))) : 0;
+        const size_t off_nstage = vis_stream ? reserve(align256((size_t)VD * sizeof(float))) : 0;
+        const size_t ws_need = align256(ws_off);
+        if (!acquire_vision_workspace(ws_need, err)) return false;
+        uint8_t* ws = static_cast<uint8_t*>(vision_ws);
 
-        bool ok = tmp_alloc(d_patches, (size_t)N * PD) &&
-                  tmp_alloc(d_vx, (size_t)N * VD) &&
-                  tmp_alloc(d_vh, (size_t)N * VD) &&
-                  tmp_alloc(d_vq, (size_t)N * VD) &&
-                  tmp_alloc(d_vk, (size_t)N * VD) &&
-                  tmp_alloc(d_vv, (size_t)N * VD) &&
-                  tmp_alloc(d_vo, (size_t)N * VD) &&
-                  tmp_alloc(d_vw1, (size_t)N * VF) &&
-                  tmp_alloc(d_vw3, (size_t)N * VF) &&
-                  tmp_alloc(d_vcat, (size_t)Nm * (4 * VD)) &&
-                  tmp_alloc(d_vm, (size_t)Nm * VD) &&
-                  tmp_alloc(d_va, (size_t)Nm * E) &&
-                  tmp_alloc(d_vout, (size_t)Nm * E) &&
-                  tmp_alloc(d_vf16, std::max((size_t)N * VF, (size_t)Nm * (4 * VD))) &&
-                  (!vis_stream || (tmp_alloc(d_v_wstage, max_w_elems) && tmp_alloc(d_v_nstage, (size_t)VD)));
-        if (!ok) { cleanup(); return false; }
+        float* d_vq = reinterpret_cast<float*>(ws + off_A);
+        float* d_vk = d_vq + (size_t)N * VD;
+        float* d_vv = d_vk + (size_t)N * VD;
+        float* d_vw1 = reinterpret_cast<float*>(ws + off_A);
+        float* d_vcat = reinterpret_cast<float*>(ws + off_A + off_vcat);
+        float* d_vm = reinterpret_cast<float*>(ws + off_A + off_vm);
+        float* d_va = reinterpret_cast<float*>(ws + off_A + off_va);
+        float* d_vout = reinterpret_cast<float*>(ws + off_A + off_vout);
+        float* d_vo = reinterpret_cast<float*>(ws + off_B);
+        float* d_vw3 = reinterpret_cast<float*>(ws + off_B);
+        __half* d_vf16_large = reinterpret_cast<__half*>(ws + off_B);
+        float* d_vx = reinterpret_cast<float*>(ws + off_vx);
+        float* d_vh = reinterpret_cast<float*>(ws + off_vh);
+        __half* d_vf16 = reinterpret_cast<__half*>(ws + off_conv);
+        __half* d_v_wstage = vis_stream ? reinterpret_cast<__half*>(ws + off_wstage) : nullptr;
+        float* d_v_nstage = vis_stream ? reinterpret_cast<float*>(ws + off_nstage) : nullptr;
 
         auto vis_norm_ptr = [&](const float* p) -> const float* {
             if (!vis_stream) return p;
@@ -5885,8 +5995,11 @@ struct Mistral5Engine::Impl {
             return d_v_nstage;
         };
 
+        auto vis_convert_f16_to = [&](__half* dst_f16, const float* src, size_t n_in) {
+            kernels::f32_to_f16_kernel<<<(uint32_t)((((n_in >> 2) + 255) / 256) ? (((n_in >> 2) + 255) / 256) : 1), 256, 0, stream>>>(dst_f16, src, n_in);
+        };
         auto vis_convert_f16 = [&](const float* src, size_t n_in) {
-            kernels::f32_to_f16_kernel<<<(uint32_t)((((n_in >> 2) + 255) / 256) ? (((n_in >> 2) + 255) / 256) : 1), 256, 0, stream>>>(d_vf16, src, n_in);
+            vis_convert_f16_to(d_vf16, src, n_in);
         };
         auto vis_gemm_f16 = [&](float* dst, const __half* W, const __half* src_f16, int rows, int out_d, int in_d) -> bool {
             const __half* W_dev = W;
@@ -5914,8 +6027,8 @@ struct Mistral5Engine::Impl {
         };
 
         auto run_vis = [&]() -> bool {
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data.get(), (size_t)N * PD * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
-            if (!vis_gemm_f16(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_vf16, patches.data.get(), (size_t)N * PD * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+            if (!vis_gemm_f16(d_vx, vision.patch_conv, d_vf16, N, VD, PD)) return false;
             kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.ln_pre), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
 
             for (int vl = 0; vl < cfg.vis_layers; ++vl) {
@@ -5943,7 +6056,8 @@ struct Mistral5Engine::Impl {
                 if (!vis_gemm_f16(d_vw1, lw.w1, d_vf16, N, VF, VD)) return false;
                 if (!vis_gemm_f16(d_vw3, lw.w3, d_vf16, N, VF, VD)) return false;
                 kernels::swiglu_kernel<<<(uint32_t)(((size_t)N * VF + 255) / 256), 256, 0, stream>>>(d_vw1, d_vw1, d_vw3, (size_t)N * VF);
-                if (!vis_gemm(d_vh, lw.w2, d_vw1, N, VD, VF)) return false;
+                vis_convert_f16_to(d_vf16_large, d_vw1, (size_t)N * VF);
+                if (!vis_gemm_f16(d_vh, lw.w2, d_vf16_large, N, VD, VF)) return false;
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
             }
 
@@ -5966,7 +6080,6 @@ struct Mistral5Engine::Impl {
         };
 
         bool res = run_vis();
-        cleanup();
         if (res) { out_hm = hm; out_wm = wm; }
         return res;
     }
