@@ -671,6 +671,8 @@ inline float bf16_to_f32(uint16_t b) {
 }
 
 // IEEE-754 F32 -> F16 (round-to-nearest-even) for host-side BF16 -> FP16 conversion.
+// Matches the GPU clamp_f16_range path: finite values and +/-Inf saturate to the
+// largest finite half (+/-65504); NaN stays NaN.
 inline uint16_t f32_to_f16(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
@@ -678,7 +680,8 @@ inline uint16_t f32_to_f16(float f) {
     uint32_t exp = (x >> 23) & 0xFFu;
     uint32_t mant = x & 0x007FFFFFu;
     if (exp == 0xFFu) {
-        return (uint16_t)(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+        if (mant) return (uint16_t)(sign | 0x7C00u | 0x0200u);
+        return (uint16_t)(sign | 0x7BFFu); // clamp +/-Inf to +/-65504
     }
     int32_t new_exp = (int32_t)exp - 127 + 15;
     if (new_exp >= 31) {
