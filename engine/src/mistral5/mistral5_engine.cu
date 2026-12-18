@@ -682,7 +682,85 @@ struct Mistral5Engine::Impl {
     std::vector<float> h_cpu_job_outs;      // [T * 10 * 768]
     std::vector<Mxfp4CpuPool::Job> cpu_jobs;
 
+    // Issue #37: On-demand Pixtral Vision slab in pinned Host RAM + hysteresis VRAM cache
+    struct VisionSlabSlot { void** ptr_field; size_t offset; size_t nbytes; };
+    std::vector<VisionSlabSlot> vision_slab_slots;
+    uint8_t* h_vision_blob_pin = nullptr;
+    uint8_t* d_vision_blob = nullptr;
+    size_t vision_slab_bytes = 0;
+    bool vision_in_vram = false;
+    std::chrono::steady_clock::time_point vision_last_used{};
+    double last_vision_dma_ms = 0.0;
+
+    bool ensure_vision_in_vram(std::string& err) {
+        if (!vision.loaded) {
+            err = "Pixtral Vision not loaded (pass --vision or --vision-ondemand)";
+            return false;
+        }
+        if (!opts.vision_ondemand || vision_in_vram) {
+            vision_last_used = std::chrono::steady_clock::now();
+            return true;
+        }
+        if (!switch_stage(0, err)) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        void* raw = nullptr;
+        cudaError_t ce = cudaMalloc(&raw, vision_slab_bytes);
+        if (ce != cudaSuccess) {
+            // Clear sticky OOM error and fall back to zero-VRAM-pressure pinned-RAM streaming (~67 MiB temp buffer)!
+            cudaGetLastError();
+            for (const auto& sl : vision_slab_slots) {
+                *sl.ptr_field = static_cast<void*>(h_vision_blob_pin + sl.offset);
+            }
+            vision_in_vram = false;
+            if (opts.verbose) {
+                std::fprintf(stderr, "[mistral5] On-demand Vision: GPU 0 VRAM full -> streaming %.2f GiB from pinned RAM (~67 MiB temp buf)\n",
+                             (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+            return true;
+        }
+        d_vision_blob = static_cast<uint8_t*>(raw);
+        M5_CUDA_CHECK(cudaMemcpyAsync(d_vision_blob, h_vision_blob_pin, vision_slab_bytes,
+                                      cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (const auto& sl : vision_slab_slots) {
+            *sl.ptr_field = static_cast<void*>(d_vision_blob + sl.offset);
+        }
+        vision_in_vram = true;
+        vision_last_used = std::chrono::steady_clock::now();
+        last_vision_dma_ms = std::chrono::duration<double, std::milli>(vision_last_used - t0).count();
+        if (opts.verbose) {
+            std::fprintf(stderr, "[mistral5] On-demand Vision loaded to GPU 0: %.2f GiB in %.1f ms (%.2f GB/s)\n",
+                         (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0),
+                         last_vision_dma_ms,
+                         (last_vision_dma_ms > 0.0) ? ((double)vision_slab_bytes / 1e6 / last_vision_dma_ms) : 0.0);
+        }
+        return true;
+    }
+
+    void maybe_evict_vision_if_idle(bool force = false) {
+        if (!opts.vision_ondemand || !vision_in_vram || !d_vision_blob) return;
+        if (!force && opts.vision_idle_evict_sec > 0) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - vision_last_used).count();
+            if (elapsed < opts.vision_idle_evict_sec) return;
+        }
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(stages[0].gpu_id);
+        cudaFree(d_vision_blob);
+        d_vision_blob = nullptr;
+        vision_in_vram = false;
+        for (const auto& sl : vision_slab_slots) *sl.ptr_field = nullptr;
+        cudaSetDevice(prev_dev);
+        if (opts.verbose) {
+            std::fprintf(stderr, "[mistral5] On-demand Vision evicted from GPU 0 (freed %.2f GiB VRAM)\n",
+                         (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
     ~Impl() {
+        maybe_evict_vision_if_idle(/*force=*/true);
+        if (h_vision_blob_pin) { cudaFreeHost(h_vision_blob_pin); h_vision_blob_pin = nullptr; }
         decode_graphs.destroy();
         wave_copy_pool.reset();
         cpu_pool.reset();
@@ -1173,7 +1251,7 @@ struct Mistral5Engine::Impl {
             // Balance total VRAM (dense + KV + Vision + LMHead + MTP + all experts) across GPU 0 and GPU 1
             double best_diff = 1e30;
             int best_sb = (int)cfg.blocks.size() / 2;
-            const double vis_gb = (opts.enable_vision && cfg.has_vision) ? 3.11 : 0.0;
+            const double vis_gb = (opts.enable_vision && !opts.vision_ondemand && cfg.has_vision) ? 3.11 : 0.0;
             const double lm_mtp_gb = 1.50 + ((opts.enable_mtp && cfg.has_mtp) ? 1.82 : 0.0);
             for (int sb = 1; sb < (int)cfg.blocks.size(); ++sb) {
                 double g0 = vis_gb, g1 = lm_mtp_gb;
@@ -1416,6 +1494,61 @@ struct Mistral5Engine::Impl {
             if (!upload_f16_matrix(st, "patch_merger.merging_layer.weight", vision.patch_merge, (size_t)VD * (VD * VM * VM), f16_scratch, err)) return false;
             if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
             if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
+            if (opts.vision_ondemand) {
+                // Issue #37: Pack all Vision weights into a single contiguous pinned Host RAM slab and free VRAM!
+                auto add_slot = [&](auto*& p, size_t cnt) {
+                    size_t nb = cnt * sizeof(*p);
+                    size_t off = (vision_slab_bytes + 255ull) & ~255ull;
+                    vision_slab_slots.push_back({reinterpret_cast<void**>(&p), off, nb});
+                    vision_slab_bytes = off + nb;
+                };
+                vision_slab_slots.clear();
+                vision_slab_bytes = 0;
+                add_slot(vision.patch_conv, (size_t)VD * 3 * VP * VP);
+                add_slot(vision.ln_pre, (size_t)VD);
+                for (int vl = 0; vl < cfg.vis_layers; ++vl) {
+                    auto& vw = vision.layers[(size_t)vl];
+                    add_slot(vw.attn_norm, (size_t)VD);
+                    add_slot(vw.wq, (size_t)VD * VD);
+                    add_slot(vw.wk, (size_t)VD * VD);
+                    add_slot(vw.wv, (size_t)VD * VD);
+                    add_slot(vw.wo, (size_t)VD * VD);
+                    add_slot(vw.ffn_norm, (size_t)VD);
+                    add_slot(vw.w1, (size_t)VF * VD);
+                    add_slot(vw.w2, (size_t)VD * VF);
+                    add_slot(vw.w3, (size_t)VF * VD);
+                }
+                add_slot(vision.pre_proj_norm, (size_t)VD);
+                add_slot(vision.patch_merge, (size_t)VD * (VD * VM * VM));
+                add_slot(vision.adapter_in, (size_t)E * VD);
+                add_slot(vision.adapter_out, (size_t)E * E);
+
+                void* hraw = nullptr;
+                cudaError_t hce = cudaHostAlloc(&hraw, vision_slab_bytes, cudaHostAllocDefault);
+                if (hce != cudaSuccess) {
+                    err = std::string("on-demand vision cudaHostAlloc failed: ") + cudaGetErrorString(hce);
+                    return false;
+                }
+                h_vision_blob_pin = static_cast<uint8_t*>(hraw);
+                for (const auto& sl : vision_slab_slots) {
+                    void* dptr = *sl.ptr_field;
+                    M5_CUDA_CHECK(cudaMemcpy(h_vision_blob_pin + sl.offset, dptr, sl.nbytes, cudaMemcpyDeviceToHost));
+                    // Free individual GPU allocation & remove from stage alloc list
+                    auto& allocs = stages[0].gpu_allocs;
+                    auto it = std::find(allocs.begin(), allocs.end(), dptr);
+                    if (it != allocs.end()) allocs.erase(it);
+                    cudaFree(dptr);
+                    *sl.ptr_field = nullptr;
+                    if (stats.vram_dense_bytes >= sl.nbytes) stats.vram_dense_bytes -= sl.nbytes;
+                }
+                vision_in_vram = false;
+                if (opts.verbose) {
+                    std::fprintf(stderr, "[mistral5] On-demand Vision staged in pinned RAM: %.2f GiB (0.00 GiB VRAM resident, evict=%ds)\n",
+                                 (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0), opts.vision_idle_evict_sec);
+                }
+            } else {
+                vision_in_vram = true;
+            }
         }
         f16_scratch.clear();
         f16_scratch.shrink_to_fit();
@@ -3650,10 +3783,7 @@ struct Mistral5Engine::Impl {
     // Pixtral Vision FP16 forward pass on V100 Tensor Cores -> host FP32 embeddings [hm * wm, E]
     bool encode_image(const std::string& image_path, std::vector<float>& out_embeds,
                       int& out_hm, int& out_wm, std::string& err) {
-        if (!vision.loaded) {
-            err = "Pixtral Vision not loaded (pass --vision / enable_vision=true)";
-            return false;
-        }
+        if (!ensure_vision_in_vram(err)) return false;
         if (!switch_stage(0, err)) return false;
         std::vector<float> patches;
         int gh = 0, gw = 0;
@@ -3687,6 +3817,10 @@ struct Mistral5Engine::Impl {
         float *d_vw1 = nullptr, *d_vw3 = nullptr;
         float *d_vcat = nullptr, *d_vm = nullptr, *d_va = nullptr, *d_vout = nullptr;
         __half *d_vf16 = nullptr;
+        __half *d_v_wstage = nullptr;
+        float *d_v_nstage = nullptr;
+        const bool vis_stream = (opts.vision_ondemand && !vision_in_vram);
+        const size_t max_w_elems = std::max({(size_t)VF * VD, (size_t)VD * (4 * VD), (size_t)E * E});
 
         bool ok = tmp_alloc(d_patches, (size_t)N * PD) &&
                   tmp_alloc(d_vx, (size_t)N * VD) &&
@@ -3701,10 +3835,23 @@ struct Mistral5Engine::Impl {
                   tmp_alloc(d_vm, (size_t)Nm * VD) &&
                   tmp_alloc(d_va, (size_t)Nm * E) &&
                   tmp_alloc(d_vout, (size_t)Nm * E) &&
-                  tmp_alloc(d_vf16, std::max((size_t)N * VF, (size_t)Nm * (4 * VD)));
+                  tmp_alloc(d_vf16, std::max((size_t)N * VF, (size_t)Nm * (4 * VD))) &&
+                  (!vis_stream || (tmp_alloc(d_v_wstage, max_w_elems) && tmp_alloc(d_v_nstage, (size_t)VD)));
         if (!ok) { cleanup(); return false; }
 
+        auto vis_norm_ptr = [&](const float* p) -> const float* {
+            if (!vis_stream) return p;
+            cudaMemcpyAsync(d_v_nstage, p, (size_t)VD * sizeof(float), cudaMemcpyHostToDevice, stream);
+            return d_v_nstage;
+        };
+
         auto vis_gemm = [&](float* dst, const __half* W, const float* src, int rows, int out_d, int in_d) -> bool {
+            const __half* W_dev = W;
+            if (vis_stream) {
+                M5_CUDA_CHECK(cudaMemcpyAsync(d_v_wstage, W, (size_t)out_d * (size_t)in_d * sizeof(__half),
+                                              cudaMemcpyHostToDevice, stream));
+                W_dev = d_v_wstage;
+            }
             size_t n_in = (size_t)rows * (size_t)in_d;
             kernels::f32_to_f16_kernel<<<(uint32_t)((n_in + 255) / 256), 256, 0, stream>>>(d_vf16, src, n_in);
             const float alpha = 1.0f, beta = 0.0f;
@@ -3712,7 +3859,7 @@ struct Mistral5Engine::Impl {
                 cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                 out_d, rows, in_d,
                 &alpha,
-                W, CUDA_R_16F, in_d,
+                W_dev, CUDA_R_16F, in_d,
                 d_vf16, CUDA_R_16F, in_d,
                 &beta,
                 dst, CUDA_R_32F, out_d,
@@ -3724,11 +3871,11 @@ struct Mistral5Engine::Impl {
         auto run_vis = [&]() -> bool {
             M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data(), (size_t)N * PD * sizeof(float), cudaMemcpyHostToDevice, stream));
             if (!vis_gemm(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
-            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vision.ln_pre, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.ln_pre), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
 
             for (int vl = 0; vl < cfg.vis_layers; ++vl) {
                 const auto& lw = vision.layers[(size_t)vl];
-                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, lw.attn_norm, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.attn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
                 if (!vis_gemm(d_vq, lw.wq, d_vh, N, VD, VD)) return false;
                 if (!vis_gemm(d_vk, lw.wk, d_vh, N, VD, VD)) return false;
                 if (!vis_gemm(d_vv, lw.wv, d_vh, N, VD, VD)) return false;
@@ -3745,7 +3892,7 @@ struct Mistral5Engine::Impl {
                 if (!vis_gemm(d_vh, lw.wo, d_vo, N, VD, VD)) return false;
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
 
-                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, lw.ffn_norm, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.ffn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
                 if (!vis_gemm(d_vw1, lw.w1, d_vh, N, VF, VD)) return false;
                 if (!vis_gemm(d_vw3, lw.w3, d_vh, N, VF, VD)) return false;
                 kernels::swiglu_kernel<<<(uint32_t)(((size_t)N * VF + 255) / 256), 256, 0, stream>>>(d_vw1, d_vw1, d_vw3, (size_t)N * VF);
@@ -3753,7 +3900,7 @@ struct Mistral5Engine::Impl {
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
             }
 
-            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vision.pre_proj_norm, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.pre_proj_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
             dim3 mg((uint32_t)((VD + 255) / 256), (uint32_t)Nm);
             kernels::vis_patch_merge_concat_kernel<<<mg, 256, 0, stream>>>(d_vcat, d_vx, (uint32_t)gh, (uint32_t)gw, (uint32_t)VD);
             if (!vis_gemm(d_vm, vision.patch_merge, d_vcat, Nm, VD, 4 * VD)) return false;
@@ -3844,6 +3991,7 @@ bool Mistral5Engine::load(const std::string& model_dir, const Mistral5Options& o
 void Mistral5Engine::reset() { impl_->reset(); }
 
 bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err, bool sync_mtp) {
+    impl_->maybe_evict_vision_if_idle();
     const bool nsys_prof = (std::getenv("STRATA_NSYS_PROFILE_PREFILL") != nullptr &&
                             std::getenv("STRATA_NSYS_PROFILE_PREFILL")[0] == '1');
     if (nsys_prof) cudaProfilerStart();

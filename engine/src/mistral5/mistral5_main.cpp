@@ -101,6 +101,13 @@ int main(int argc, char** argv) {
         else if (a == "--prompt") prompt = need("--prompt");
         else if (a == "--image") { image_path = need("--image"); opts.enable_vision = true; }
         else if (a == "--vision") opts.enable_vision = true;
+        else if (a == "--vision-ondemand") { opts.enable_vision = true; opts.vision_ondemand = true; }
+        else if (a == "--vision-evict-sec") {
+            if (!parse_int_arg("--vision-evict-sec", need("--vision-evict-sec"), 0, 86400, opts.vision_idle_evict_sec)) return 2;
+        }
+        else if (a == "--mtp-prefill-evict") {
+            if (!parse_int_arg("--mtp-prefill-evict", need("--mtp-prefill-evict"), 0, 1048576, opts.mtp_prefill_evict_tokens)) return 2;
+        }
         else if (a == "--max-tokens") {
             if (!parse_int_arg("--max-tokens", need("--max-tokens"), 1, 10000000, gen.max_tokens)) return 2;
         } else if (a == "--ctx") {

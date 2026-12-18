@@ -19,6 +19,9 @@ struct Mistral5Options {
     double vram_headroom_gb = 1.5;   // Safety margin on V100 32GB
     bool enable_mtp = true;          // Load MTP layer (FP16 dense + MXFP4 experts)
     bool enable_vision = false;      // Load Pixtral Vision encoder (FP16, ~3.08 GiB)
+    bool vision_ondemand = false;    // Issue #37: keep Pixtral Vision weights in pinned RAM and load to GPU on-demand
+    int vision_idle_evict_sec = 60;  // Issue #37: hysteresis idle timeout (seconds) before evicting on-demand vision from VRAM
+    int mtp_prefill_evict_tokens = 0;// Issue #37: min prefill tokens to evict MTP dense weights during prefill (0 = disabled)
     bool use_cuda_graph = true;      // Capture CUDA Graphs for T=1 decode
     bool mxfp4_split_half = false;   // false = OCP interleaved (2j, 2j+1); true = GGML split-half (j, j+16)
     bool use_scaled_f16 = false;     // Issue #32: power-of-2 row-scaled FP16 packing [4096, 8192) + FP64 row repair
