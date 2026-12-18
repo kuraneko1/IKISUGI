@@ -3631,6 +3631,7 @@ struct Mistral5Engine::Impl {
         cpu_jobs.reserve((size_t)T * cfg.top_k);
 
         const int n_pp_bufs_stage = (n_stages == 2) ? 2 : kPpStageBufs;
+        bool mqa_dedicated_s[2] = {false, false};
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
             if (!pin_alloc(h_top_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
@@ -3705,6 +3706,11 @@ struct Mistral5Engine::Impl {
             const bool alias_2gpu = (n_stages == 2 && !ws_alias && alias_shape_ok);
             const bool alias_1gpu = (n_stages == 1 && !ws_alias && request_alias_1gpu && alias_shape_ok);
             const bool alias_layers = alias_2gpu || alias_1gpu;
+            // Issue #95: keep the MQA scratch (d_dsa_scores + d_q) separate from d_moe_h_f16 so the
+            // MQA mixer can run on aux_stream while routed MoE GEMMs use d_moe_h_f16 on the main stream.
+            // The VRAM gate below drops them back to the alias when experts/LMHead would not fit.
+            const bool mqa_dedicated_stage = alias_2gpu && moe_overlap_enabled;
+            mqa_dedicated_s[s] = mqa_dedicated_stage;
             if (alias_2gpu) alias_2gpu_active = true;
             if (alias_1gpu) alias_1gpu_active = true;
             if (!alias_layers) {
@@ -3763,7 +3769,9 @@ struct Mistral5Engine::Impl {
                 d_ffn_h = reinterpret_cast<float*>(d_moe_h_f16);
                 d_moe_h = reinterpret_cast<float*>(d_moe_h_f16);
                 d_x_f16 = d_moe_h_f16 + ((moe_h_f16_bytes - x_f16_bytes) / sizeof(__half)); // top 48 MiB -> leaves 112 MiB [0..112 MiB)!
-                if (dsa_scores_bytes <= ffn_h_bytes) {
+                if (mqa_dedicated_stage) {
+                    if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
+                } else if (dsa_scores_bytes <= ffn_h_bytes) {
                     d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
                 } else {
                     if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
@@ -3806,7 +3814,11 @@ struct Mistral5Engine::Impl {
                 uint8_t* mh = reinterpret_cast<uint8_t*>(d_moe_h_f16);
                 d_x      = d_u;                                             // [0..24 MiB) (d_x dead before d_u written)
                 d_rx     = d_u2;                                            // [0..24 MiB) (d_rx dead before ev_aux_dep; d_u2 written at end of aux_stream)
-                d_q      = reinterpret_cast<float*>(mh + dsa_scores_bytes); // [64..96 MiB) (MQA & GDP T<16 only; NEVER touched by aux_stream!)
+                if (mqa_dedicated_stage) {
+                    if (!gpu_alloc(d_q, (size_t)T * std::max(Q_DIM, QK_DIM), err)) return false;
+                } else {
+                    d_q  = reinterpret_cast<float*>(mh + dsa_scores_bytes); // [64..96 MiB) (MQA & GDP T<16 only; NEVER touched by aux_stream!)
+                }
                 d_v      = d_k + (size_t)T * std::max(Q_DIM, QK_DIM);       // d_k[32..36 MiB) (MQA [T,256] or GDP T<16)
                 d_qc     = d_k + (size_t)T * (NH * QK_DIM - QK_DIM);        // d_k[48..72 MiB) (GDP-only, disjoint from d_k[0..36.75 MiB) qgdb & d_gdp_o/on!)
                 d_gdp_o  = d_k;                                             // d_k[0..12 MiB) (GDP-only, after conv1d)
@@ -3980,6 +3992,60 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
                 stages[s].d_R_base = d_R;
                 stages[s].ptrs.d_R = d_R; // d_R is allocated after save_stage_state(); keep slab restore valid
+            }
+        }
+        // Issue #95: gate the dedicated MQA scratch (d_dsa_scores + d_q) on VRAM. The routed MoE can
+        // overlap the MQA mixer only while both buffers are disjoint from d_moe_h_f16. Keep them only
+        // when each stage still fits 100% of its experts plus the draft LMHead / split-head reserve;
+        // otherwise free them and fall back to the aliased layout with MQA overlap disabled.
+        if (n_stages == 2 && moe_overlap_enabled) {
+            const size_t splitkv_floats_chk = (size_t)258 * (size_t)cfg.n_heads *
+                ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
+            const size_t dsa_elems_chk = std::max((size_t)dsa_batch * (size_t)opts.max_ctx, splitkv_floats_chk);
+            const size_t q_elems_chk = (size_t)T * (size_t)std::max(Q_DIM, QK_DIM);
+            const size_t ffn_bytes_chk = (size_t)T * (size_t)FD * sizeof(float);
+            const size_t dsa_bytes_chk = dsa_elems_chk * sizeof(float);
+            const size_t lm_mx_bytes_chk = ((E & 31) == 0)
+                ? ((size_t)cfg.vocab_size * (size_t)(E / 32) * 17ull) : 0ull;
+            for (int s = 0; s < n_stages; ++s) {
+                if (!mqa_dedicated_s[s]) continue;
+                if (!switch_stage(s, err)) return false;
+                size_t free_b = 0, tot_b = 0;
+                M5_CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
+                const size_t experts_all = (size_t)stage_moe_layers[s] * (size_t)NE * expert_bytes;
+                size_t reserve = 256ull << 20;
+                if (s == n_stages - 1 && mtp.loaded && (opts.draft_lmhead == 0 || opts.draft_lmhead == 3) &&
+                    opts.mxfp4_split_half == false && lm_mx_bytes_chk > 0) {
+                    const size_t lm_need = lm_mx_bytes_chk + (40ull << 20);
+                    if (lm_need > reserve) reserve = lm_need;
+                }
+                if (free_b >= experts_all + reserve) continue;
+                auto drop_alloc = [&](void* p, size_t bytes) {
+                    if (!p) return;
+                    auto& allocs = stages[s].gpu_allocs;
+                    auto it = std::find(allocs.begin(), allocs.end(), p);
+                    if (it != allocs.end()) allocs.erase(it);
+                    cudaFree(p);
+                    if (stage_mem[s].total >= bytes) stage_mem[s].total -= bytes;
+                };
+                uint8_t* mh = reinterpret_cast<uint8_t*>(d_moe_h_f16);
+                float* const old_q = d_q;
+                float* const old_dsa = d_dsa_scores;
+                drop_alloc(old_q, q_elems_chk * sizeof(float));
+                d_q = reinterpret_cast<float*>(mh + dsa_bytes_chk);
+                stages[s].ptrs.d_q = d_q;
+                if (dsa_bytes_chk <= ffn_bytes_chk) {
+                    drop_alloc(old_dsa, dsa_elems_chk * sizeof(float));
+                    d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
+                    stages[s].d_dsa_scores = d_dsa_scores;
+                }
+                if (opts.verbose) {
+                    std::fprintf(stderr,
+                                 "[mistral5] Issue #95: dedicated MQA scratch dropped on stage %d (free=%.2f GiB < experts=%.2f GiB + reserve=%.0f MiB); MQA overlap stays off\n",
+                                 s, (double)free_b / (1024.0 * 1024.0 * 1024.0),
+                                 (double)experts_all / (1024.0 * 1024.0 * 1024.0),
+                                 (double)reserve / (1024.0 * 1024.0));
+                }
             }
         }
         if (!switch_stage(0, err)) return false;
@@ -6342,9 +6408,25 @@ struct Mistral5Engine::Impl {
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, rx_f16);
                 if (!norm_f16_pad(rx_f16, (uint32_t)E, false)) return false;
-                // MQA mixers use d_dsa_scores, which aliases d_moe_h_f16 at >256K ctx (dsa_batch=8), so
-                // only GDP / FFN-only mixers (whose buffers are disjoint from the routed MoE branch) overlap.
-                const bool mixer_overlap_ok = (moe_overlap_enabled && spec.mixer != '*' &&
+                // MQA mixers use d_dsa_scores and d_q. The routed MoE branch writes d_moe_h_f16 on the
+                // main stream, so the MQA mixer can overlap only when both buffers live outside it
+                // (Issue #95: dedicated on 2-GPU when VRAM allows; otherwise aliased and overlap stays off).
+                const uintptr_t mh_lo = reinterpret_cast<uintptr_t>(d_moe_h_f16);
+                const uintptr_t mh_hi = mh_lo + (size_t)moe_h_cap_rows * (size_t)FE * sizeof(__half);
+                auto scratch_in_moe_h = [&](const void* p, size_t bytes) -> bool {
+                    if (p == nullptr || bytes == 0) return false;
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+                    return a < mh_hi && a + bytes > mh_lo;
+                };
+                const size_t splitkv_floats_ov = (size_t)258 * (size_t)cfg.n_heads *
+                    ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
+                const size_t dsa_scores_elems_ov = std::max((size_t)dsa_batch * (size_t)opts.max_ctx, splitkv_floats_ov);
+                const size_t dsa_scores_bytes_ov = dsa_scores_elems_ov * sizeof(float);
+                const size_t q_bytes_ov = (size_t)T * (size_t)std::max(Q_DIM, QK_DIM) * sizeof(float);
+                const bool mqa_scratch_safe = !scratch_in_moe_h(d_dsa_scores, dsa_scores_bytes_ov) &&
+                                              !scratch_in_moe_h(d_q, q_bytes_ov);
+                const bool mixer_kind_ok = (spec.mixer != '*') || mqa_scratch_safe;
+                const bool mixer_overlap_ok = (moe_overlap_enabled && mixer_kind_ok &&
                                               aux_stream != nullptr && ev_aux_dep != nullptr &&
                                               ev_aux_done != nullptr && d_sx != nullptr && d_R != nullptr &&
                                               d_k != nullptr && (alias_2gpu_active || alias_1gpu_active || d_q != nullptr));
