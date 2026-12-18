@@ -131,6 +131,17 @@ struct Mistral5Stats {
     size_t vram_kv_state_bytes = 0;
     size_t vram_expert_cache_bytes = 0;
     size_t ram_expert_bytes = 0;
+    // Issue #148: actual live allocation accounting (bytes; GPU categories summed across stages)
+    size_t vram_workspace_bytes = 0;        // persistent activation/prefill/MoE/MTP workspaces + misc tables
+    size_t vram_draft_lmhead_bytes = 0;     // draft-only quantized LM head (MXFP4 or INT8+scale)
+    size_t vram_lm_split_bytes = 0;         // extra 2-GPU split LM-head weights + partial/logit buffers
+    size_t vram_vision_bytes = 0;           // currently VRAM-resident on-demand Pixtral Vision slab
+    size_t vram_vision_temp_peak_bytes = 0; // peak temporary VRAM workspace during encode_image
+    size_t vram_total_bytes = 0;            // all persistent GPU allocations across active stages
+    size_t vram_stage_bytes[2] = {0, 0};    // persistent GPU bytes on Stage 0 / Stage 1
+    size_t pinned_host_bytes = 0;           // current pinned host bytes (all sources below)
+    size_t pinned_host_checkpoint_bytes = 0;// prefix-checkpoint pinned blobs
+    size_t pinned_host_ram_expert_bytes = 0;// cudaHostRegister'd RAM expert prefix
     int vram_expert_slots = 0;
     int total_experts = 0;
     uint64_t expert_hits = 0;

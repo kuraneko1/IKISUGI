@@ -925,7 +925,11 @@ inline int run_http_server(Mistral5Engine& engine,
             double hit = tot ? (100.0 * (double)s.expert_hits / (double)tot) : 0.0;
             double dtps = s.decode_ms > 0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0;
             double ptps = s.prefill_ms > 0 ? (1000.0 * s.prefill_tokens / s.prefill_ms) : 0.0;
-            double vram_gb = (double)(s.vram_dense_bytes + s.vram_kv_state_bytes + s.vram_expert_cache_bytes) / (1024.0 * 1024.0 * 1024.0);
+            // Issue #148: report the largest per-GPU persistent footprint (accurate for both
+            // 1-GPU and 2-GPU layer-split; falls back to legacy sum if stage counters are absent).
+            size_t vram_bytes = std::max(s.vram_stage_bytes[0], s.vram_stage_bytes[1]);
+            if (vram_bytes == 0) vram_bytes = s.vram_dense_bytes + s.vram_kv_state_bytes + s.vram_expert_cache_bytes;
+            double vram_gb = (double)vram_bytes / (1024.0 * 1024.0 * 1024.0);
             const char* st = is_generating.load() ? "generating" : "idle";
             char jbuf[1024];
             std::snprintf(jbuf, sizeof(jbuf),
