@@ -720,7 +720,7 @@ struct Mistral5Engine::Impl {
         float *d_moe_y_f32;
         int32_t *d_moe_tok_idx;
         float *d_moe_tok_w;
-        float *d_mtp_h, *d_mtp_emb, *d_mtp_cat, *d_mtp_res;
+        float *d_mtp_h, *d_mtp_emb, *d_mtp_res;
     };
     BatchPtrs base_ptrs{};
 
@@ -891,7 +891,7 @@ struct Mistral5Engine::Impl {
             d_dsa_sel, d_ffn_h, d_router_logits,
             d_top_idx, d_top_slot, d_top_w, d_latent, d_routed_lat, d_routed_lat_n, d_cpu_lat_sum,
             d_x_f16, d_moe_x_f16, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w,
-            d_mtp_h, d_mtp_emb, d_mtp_cat, d_mtp_res
+            d_mtp_h, d_mtp_emb, d_mtp_res
         };
     }
 
@@ -938,7 +938,7 @@ struct Mistral5Engine::Impl {
         d_x_f16 = p.d_x_f16; d_moe_x_f16 = p.d_moe_x_f16; d_moe_y_f32 = p.d_moe_y_f32;
         d_moe_tok_idx = p.d_moe_tok_idx; d_moe_tok_w = p.d_moe_tok_w;
         if (s == n_stages - 1) {
-            d_mtp_h = p.d_mtp_h; d_mtp_emb = p.d_mtp_emb; d_mtp_cat = p.d_mtp_cat; d_mtp_res = p.d_mtp_res;
+            d_mtp_h = p.d_mtp_h; d_mtp_emb = p.d_mtp_emb; d_mtp_res = p.d_mtp_res;
         }
     }
 
@@ -1055,8 +1055,7 @@ struct Mistral5Engine::Impl {
     // MTP activation buffers
     float* d_mtp_h = nullptr;               // [max_batch_T, E]
     float* d_mtp_h_next = nullptr;          // [E]
-    float* d_mtp_emb = nullptr;             // [max_batch_T, E]
-    float* d_mtp_cat = nullptr;             // [max_batch_T, 2 * E]
+    float* d_mtp_emb = nullptr;             // [max_batch_T, E] (uint16 storage; see allocations)
     float* d_mtp_res = nullptr;             // [max_batch_T, E]
     // GPU-resident MTP Draft/Verify state buffers (Stage n_stages-1)
     kernels::MtpDraftSample* d_draft_sample = nullptr;   // [1] {tok, prob}
@@ -2836,23 +2835,20 @@ struct Mistral5Engine::Impl {
                     if (!gpu_alloc(d_mtp_h_next, (size_t)E, err)) return false;
                     if (!ws_alias) {
                         if (n_stages == 2) {
-                            // MTP consumes d_mtp_cat before MoE (d_moe_y_f32), and during MTP T=1 decode MoE uses only
-                            // the bottom 80 KiB of 160 MiB d_moe_h_f16 (Prefill KV-only skips MoE) -> +84 MiB!
+                            // During MTP T=1 decode MoE uses only the bottom 80 KiB of 160 MiB d_moe_h_f16
+                            // (Prefill KV-only skips MoE) -> +84 MiB!
                             if (!gpu_alloc(d_mtp_emb, (size_t)T * E / 2, err)) return false;
-                            d_mtp_cat = d_moe_y_f32;
                             d_mtp_res = alias_2gpu
                                 ? d_vc
                                 : reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_moe_h_f16) + moe_h_f16_bytes - x_f16_bytes - (size_t)T * E * sizeof(float));
                         } else {
                             if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
-                            if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
                             if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
                         }
                     } else {
                         uint8_t* my = reinterpret_cast<uint8_t*>(d_moe_y_f32);
                         d_mtp_h = reinterpret_cast<float*>(my + off_mtp_h);
                         d_mtp_res = reinterpret_cast<float*>(my + off_mtp_res);
-                        d_mtp_cat = nullptr; // concat FP32 staging is d_x (T<=4) or direct FP16 d_x_f16 (T>=5)
                         // Keep full-T uint16 embeddings in a dedicated 6 MiB buffer so the KV-only
                         // prefill needs ONE async H2D (no per-subchunk host sync that would break
                         // 2-GPU chunk pipelining). 6 MiB still fits the 40 MiB stage-1 margin.
@@ -3447,7 +3443,7 @@ struct Mistral5Engine::Impl {
             add((size_t)T * K * LD * 2);    // moe_x_f16
             add((size_t)T * K * LD * 4);    // moe_y_f32
             add((size_t)T * K * 4 * 2);     // moe_tok_idx, moe_tok_w
-            if (mtp.loaded) add((size_t)T * E * 4 * 5); // mtp_h, emb, cat(2E), res
+            if (mtp.loaded) add((size_t)T * E * 4 * 3); // mtp_h, emb, res
             return b + 4096;
         };
 
@@ -3535,7 +3531,6 @@ struct Mistral5Engine::Impl {
         if (mtp.loaded) {
             bump(d_mtp_h, (size_t)T * E);
             bump(d_mtp_emb, (size_t)T * E);
-            bump(d_mtp_cat, (size_t)T * 2 * E);
             bump(d_mtp_res, (size_t)T * E);
         }
         max_batch_T = T;
@@ -3572,7 +3567,7 @@ struct Mistral5Engine::Impl {
         d_moe_y_f32 = base_ptrs.d_moe_y_f32; d_moe_tok_idx = base_ptrs.d_moe_tok_idx;
         d_moe_tok_w = base_ptrs.d_moe_tok_w;
         d_mtp_h = base_ptrs.d_mtp_h; d_mtp_emb = base_ptrs.d_mtp_emb;
-        d_mtp_cat = base_ptrs.d_mtp_cat; d_mtp_res = base_ptrs.d_mtp_res;
+        d_mtp_res = base_ptrs.d_mtp_res;
         max_batch_T = kBaseBatchT;
 
         // Restore borrowed experts back into d_expert_cache tail via 3-buffer staging ring
