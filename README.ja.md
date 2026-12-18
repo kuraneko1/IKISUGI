@@ -1,5 +1,11 @@
 # IKISUGI
 
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-12.x-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
+[![GPU](https://img.shields.io/badge/GPU-Volta%20sm__70-76B900.svg)](docs/NVIDIA_V100.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg)]()
+
 [English](README.md) | [日本語](README.ja.md) · [論文・アルゴリズム](docs/PAPERS.ja.md) · [Credits](CREDITS.md) · [上流Strata README](README_STRATA_UPSTREAM.md) · [License](LICENSE)
 
 **IKISUGI** は [Niko1221/Strata](https://github.com/Niko1221/Strata)（MIT）のフォークで、
@@ -7,6 +13,8 @@
 ネイティブCUDA推論エンジン群です。
 1モデルファミリー＝1ディレクトリ＝1専用バイナリで、カーネル内ではモデル判別をしません
 （[docs/MODEL_ADDITION.md](docs/MODEL_ADDITION.md) 参照）。
+
+> **Mistral 5 Nano（NemoChonk 95B-A7B）、Tesla V100級2枚：prefill 4,499 tok/s、decode 103.4 tok/s**（9,746トークン、MTP、bit-exact、2026-12-18）
 
 > 個人rig専用エンジンで、汎用ランタイムではありません。カーネルはVolta専用
 > （FP16 Tensor Core、`mma.sync` PTX、SM数調整グリッド）で、**CUDA 12.x必須**

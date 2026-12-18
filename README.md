@@ -1,11 +1,19 @@
 # IKISUGI
 
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-12.x-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
+[![GPU](https://img.shields.io/badge/GPU-Volta%20sm__70-76B900.svg)](docs/NVIDIA_V100.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg)]()
+
 [English](README.md) | [日本語](README.ja.md) · [Papers & Algorithms](docs/PAPERS.md) · [Credits](CREDITS.md) · [Upstream Strata README](README_STRATA_UPSTREAM.md) · [License](LICENSE)
 
 **IKISUGI** is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) with native CUDA
 inference engines tuned for **NVIDIA Volta (`sm_70`, Tesla V100 / PG500-216 32GB)**.
 One model family = one directory = one dedicated binary; kernels never branch on model identity
 (see [docs/MODEL_ADDITION.md](docs/MODEL_ADDITION.md)).
+
+> **Mistral 5 Nano (NemoChonk 95B-A7B) on 2x Tesla V100-class: prefill 4,499 tok/s, decode 103.4 tok/s** (9,746-token prompt, MTP, bit-exact, 2026-12-18)
 
 > This is a personal-rig engine, not a general-purpose runtime. Kernels are Volta-specific
 > (FP16 tensor cores, `mma.sync` PTX, SM-count-tuned grids) and require **CUDA 12.x**
