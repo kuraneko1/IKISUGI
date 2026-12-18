@@ -575,6 +575,8 @@ struct Mistral5Engine::Impl {
     float* gdp_snap_base[2] = {nullptr, nullptr};
     size_t gdp_live_total[2] = {0, 0};
     std::vector<uint64_t> gdp_layer_off;
+    bool gdp_snap_ready = false; // Issue #124: allocated lazily on first real MTP verify save
+    bool prewarm_mode = false;   // load-time graph prewarm must not force snapshot allocation
 
     // Strata 2-Tier MXFP4 Expert Storage
     size_t w1_row_bytes = 0;
@@ -2525,25 +2527,12 @@ struct Mistral5Engine::Impl {
                 stats.vram_kv_state_bytes += (size_t)opts.max_ctx * (2 * KV_DIM + ID) * sizeof(__half);
             }
 
-            gdp_S_snap.resize((size_t)cfg.n_gdp_layers);
-            gdp_q_hist_snap.resize((size_t)cfg.n_gdp_layers);
-            gdp_k_hist_snap.resize((size_t)cfg.n_gdp_layers);
-            gdp_v_hist_snap.resize((size_t)cfg.n_gdp_layers);
-            const int snap_count = std::max(1, cfg.mtp_depth);
-            for (int s = 0; s < n_stages; ++s) {
-                if (gdp_live_total[s] == 0) continue;
-                if (!switch_stage(s, err)) return false;
-                if (!gpu_alloc(gdp_snap_base[s], (size_t)snap_count * gdp_live_total[s], err, false)) return false;
-            }
-            for (int i = 0; i < cfg.n_gdp_layers; ++i) {
-                const int s = gdp_stage[(size_t)i];
-                float* base = gdp_snap_base[s] + gdp_layer_off[(size_t)i];
-                gdp_S_snap[i] = base;
-                gdp_q_hist_snap[i] = base + gdp_s_el;
-                gdp_k_hist_snap[i] = base + gdp_s_el + gdp_qh_el;
-                gdp_v_hist_snap[i] = base + gdp_s_el + gdp_qh_el + gdp_kh_el;
-                stats.vram_kv_state_bytes += (size_t)snap_count * gdp_layer_el * sizeof(float);
-            }
+            // Issue #124: keep per-layer snapshot pointers valid (null) for code paths that index
+            // them, but defer the actual VRAM allocation until a real MTP verify needs to save state.
+            gdp_S_snap.assign((size_t)cfg.n_gdp_layers, nullptr);
+            gdp_q_hist_snap.assign((size_t)cfg.n_gdp_layers, nullptr);
+            gdp_k_hist_snap.assign((size_t)cfg.n_gdp_layers, nullptr);
+            gdp_v_hist_snap.assign((size_t)cfg.n_gdp_layers, nullptr);
         }
 
         // 4. Allocate activation + prefill workspaces on EACH stage (Stage 0 and Stage 1).
@@ -3325,13 +3314,15 @@ struct Mistral5Engine::Impl {
                 mtp_pos = warm_pos;
                 int32_t dummy_toks[4] = {0, 0, 0, 0};
                 int32_t dummy_draft[3] = {0, 0, 0};
+                prewarm_mode = true;
                 for (int T = 2; T <= maxT; ++T) {
                     kernels::MtpVerifyResult vres{};
                     if (!forward_chunk(dummy_toks, T, false, nullptr, err, nullptr, 0, nullptr,
                                        /*save_gdp_snap=*/true, /*all_logits_argmax=*/false, nullptr,
                                        /*save_mtp_h=*/true, nullptr, &vres, dummy_draft, nullptr, false,
-                                       0.0f, 0.0f, 0)) return false;
+                                       0.0f, 0.0f, 0)) { prewarm_mode = false; return false; }
                 }
+                prewarm_mode = false;
                 if (!switch_stage(n_stages - 1, err)) return false;
                 M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h, 0, (size_t)cfg.dim * sizeof(float), stream));
                 M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h_next, 0, (size_t)cfg.dim * sizeof(float), stream));
@@ -3441,6 +3432,49 @@ struct Mistral5Engine::Impl {
             return false;
         }
         M5_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        return true;
+    }
+
+    // Issue #124: snapshot VRAM is only needed when MTP speculative verification actually saves GDP state.
+    // Allocating here (instead of unconditionally at load) saves ~2.83 MiB/GDP layer for non-MTP runs.
+    bool ensure_gdp_snapshots(std::string& err) {
+        if (gdp_snap_ready) return true;
+        if (!mtp.loaded || cfg.n_gdp_layers <= 0) { gdp_snap_ready = true; return true; }
+        const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
+        const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
+        const int NH = cfg.gdp_num_householder;
+        const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
+        const size_t s_el = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim;
+        const size_t qh_el = (size_t)ht * QK_DIM;
+        const size_t kh_el = (size_t)ht * NH * QK_DIM;
+        const size_t vh_el = (size_t)ht * NH * V_DIM;
+        const size_t per_layer = s_el + qh_el + kh_el + vh_el;
+        const int snap_count = std::max(1, cfg.mtp_depth);
+        const int prev_stage = active_stage;
+        for (int s = 0; s < n_stages; ++s) {
+            if (gdp_live_total[s] == 0) continue;
+            if (!switch_stage(s, err)) return false;
+            if (!gpu_alloc(gdp_snap_base[s], (size_t)snap_count * gdp_live_total[s], err, false)) return false;
+        }
+        for (int i = 0; i < cfg.n_gdp_layers; ++i) {
+            const int s = gdp_stage[(size_t)i];
+            float* base = gdp_snap_base[s] + gdp_layer_off[(size_t)i];
+            gdp_S_snap[(size_t)i] = base;
+            gdp_q_hist_snap[(size_t)i] = base + s_el;
+            gdp_k_hist_snap[(size_t)i] = base + s_el + qh_el;
+            gdp_v_hist_snap[(size_t)i] = base + s_el + qh_el + kh_el;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats.vram_kv_state_bytes += (size_t)snap_count * (size_t)cfg.n_gdp_layers * per_layer * sizeof(float);
+        }
+        gdp_snap_ready = true;
+        // Verify graphs captured during load-time prewarm embedded the null snapshot pointers; drop
+        // them so the next actual verify captures with the real snapshot buffers.
+        decode_graphs.destroy_verify();
+        if (active_stage != prev_stage) {
+            if (!switch_stage(prev_stage, err)) return false;
+        }
         return true;
     }
 
@@ -4267,6 +4301,9 @@ struct Mistral5Engine::Impl {
             dR_cur_buf = 0;
         }
         if (!switch_stage(0, err)) return false;
+        if (save_gdp_snap && !prewarm_mode && !gdp_snap_ready) {
+            if (!ensure_gdp_snapshots(err)) return false;
+        }
         if (n_stages == 2 && p2p_ok && dR_double) {
             if (async_handoff_chunk) {
                 if (hbuf_stage0_used[dR_cur_buf]) {
