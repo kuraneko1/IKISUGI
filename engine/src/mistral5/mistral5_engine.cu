@@ -3981,12 +3981,20 @@ struct Mistral5Engine::Impl {
                 int tot_tiles = t1_cnt + t2_cnt;
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_tl, h_tl, (size_t)tot_tiles * sizeof(kernels::MoETile),
                                               cudaMemcpyHostToDevice, stream));
+                auto repair_corrupt_w1 = [&](int tile_cols, int m_cap) {
+                    if (exp_x_ptr == nullptr || t1_cnt <= 0) return;
+                    kernels::repair_corrupted_moe_w1_f64_kernel<<<(uint32_t)t1_cnt, 128u, 0, stream>>>(
+                        d_moe_h_f16, blob_base, d_tl, t1_cnt, exp_x_ptr, d_moe_tok_idx, d_latent,
+                        (uint32_t)FE, (uint32_t)LD, (uint64_t)w1_row_bytes, cfg.sqrelu_clamp_scale,
+                        use_soa_now, opts.mxfp4_split_half, tile_cols, m_cap, d_verify_state);
+                };
                 if (qref) {
                     int grid1 = std::min((int)grid_m32, t1_cnt);
                     int grid2 = std::min((int)grid_m32, t2_cnt);
                     kernels::mxfp4_qgemm4_tc_ref_kernel<true><<<(uint32_t)grid1, 128u, 0, stream>>>(
                         d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, exp_x_ptr);
+                    repair_corrupt_w1(64, 64);
                     kernels::mxfp4_qgemm4_tc_ref_kernel<false><<<(uint32_t)grid2, 128u, 0, stream>>>(
                         d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
                         LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
@@ -4030,6 +4038,7 @@ struct Mistral5Engine::Impl {
                     kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
                         d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, exp_x_ptr);
+                    repair_corrupt_w1(128, 32);
                     kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
                         d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
                         LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, nullptr);

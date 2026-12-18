@@ -5304,6 +5304,98 @@ __global__ void repair_corrupted_rows_f64_f16w_kernel(float* __restrict__ out,
     }
 }
 
+// Selective FP64 repair for row-scaled routed MoE inputs: rows marked corrupt in
+// row_exp (the gather zero-masked them to protect the Tensor Core W1 GEMM) are
+// recomputed from the original latent row with the MXFP4 W1 weights and sqrelu, then
+// written into h_out before the W2 grouped GEMM runs. Mirrors the non-scaled path's
+// clamp_f16_range -> FP16 latent input and FP16 dequantized weight values, accumulated
+// in FP64. Only the corrupt rows do any work; healthy batches return immediately per row.
+// Grid: (n_tiles_w1), blockDim = 128. K is the latent dim (LD <= 1024 by validate_config).
+__global__ void repair_corrupted_moe_w1_f64_kernel(__half* __restrict__ h_out,
+                                                   const uint8_t* __restrict__ blob_base,
+                                                   const MoETile* __restrict__ tiles,
+                                                   int n_tiles,
+                                                   const int16_t* __restrict__ row_exp,
+                                                   const int32_t* __restrict__ tok_idx,
+                                                   const float* __restrict__ latent,
+                                                   uint32_t N, uint32_t K,
+                                                   uint64_t row_bytes,
+                                                   float clamp_scale,
+                                                   bool use_soa,
+                                                   bool split_half,
+                                                   int tile_cols,
+                                                   int m_cap,
+                                                   Mistral5VerifyState* __restrict__ vst) {
+    const int t_idx = blockIdx.x;
+    if (t_idx >= n_tiles) return;
+    const MoETile tl = tiles[t_idx];
+    const int m_rem = tl.cnt - tl.m_local;
+    const int m_valid = m_rem < m_cap ? m_rem : m_cap;
+    const int n0 = tl.n_tile * tile_cols;
+    const uint32_t c = threadIdx.x;
+    const uint32_t out_c = (uint32_t)(n0 + (int)c);
+    const bool col_ok = ((int)c < tile_cols) && (out_c < N);
+    const uint32_t nb_k = K >> 5;
+    const uint64_t soa_s_off = (uint64_t)N * (uint64_t)nb_k * 16ull;
+    const uint8_t* w_base = blob_base + tl.blob_off;
+    const uint32_t out_row0 = (uint32_t)(tl.h_off + tl.m_local);
+    __shared__ __half sh_xh[1024];
+
+    for (int r = 0; r < m_valid; ++r) {
+        const int xrow = tl.x_off + tl.m_local + r;
+        if (!is_row_corrupt(row_exp[xrow])) continue;
+        const int32_t tok = tok_idx[xrow];
+        const float* xr = latent + (uint64_t)tok * K;
+        for (uint32_t k = threadIdx.x; k < K; k += blockDim.x) {
+            sh_xh[k] = __float2half_rn(clamp_f16_range(__ldg(xr + k)));
+        }
+        __syncthreads();
+        if (col_ok) {
+            double acc = 0.0;
+            for (uint32_t b = 0; b < nb_k; ++b) {
+                uint8_t sc;
+                uint8_t qb[16];
+                if (use_soa) {
+                    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(w_base) +
+                                          (uint64_t)out_c * (uint64_t)nb_k + b);
+                    sc = __ldg(w_base + soa_s_off + (uint64_t)out_c * (uint64_t)nb_k + b);
+                    qb[0] = (uint8_t)(qv.x & 0xffu); qb[1] = (uint8_t)((qv.x >> 8) & 0xffu);
+                    qb[2] = (uint8_t)((qv.x >> 16) & 0xffu); qb[3] = (uint8_t)(qv.x >> 24);
+                    qb[4] = (uint8_t)(qv.y & 0xffu); qb[5] = (uint8_t)((qv.y >> 8) & 0xffu);
+                    qb[6] = (uint8_t)((qv.y >> 16) & 0xffu); qb[7] = (uint8_t)(qv.y >> 24);
+                    qb[8] = (uint8_t)(qv.z & 0xffu); qb[9] = (uint8_t)((qv.z >> 8) & 0xffu);
+                    qb[10] = (uint8_t)((qv.z >> 16) & 0xffu); qb[11] = (uint8_t)(qv.z >> 24);
+                    qb[12] = (uint8_t)(qv.w & 0xffu); qb[13] = (uint8_t)((qv.w >> 8) & 0xffu);
+                    qb[14] = (uint8_t)((qv.w >> 16) & 0xffu); qb[15] = (uint8_t)(qv.w >> 24);
+                } else {
+                    const uint8_t* blk = w_base + (uint64_t)out_c * row_bytes + (uint64_t)b * 17ull;
+                    sc = __ldg(blk);
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) qb[j] = __ldg(blk + 1 + j);
+                }
+                float df = ue8m0_f32(sc) * 0.5f;
+                if (df > 5456.0f) df = 5456.0f;
+                const __half2 dh2 = __half2half2(__float2half_rn(df));
+                const uint32_t kb = b << 5;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const __half2 hv = __hmul2(fp4_byte_to_h2((uint32_t)qb[j]), dh2);
+                    const float2 wf = __half22float2(hv);
+                    const uint32_t k0 = kb + (split_half ? (uint32_t)j : (uint32_t)(j << 1));
+                    const uint32_t k1 = kb + (split_half ? (uint32_t)(j + 16) : (uint32_t)((j << 1) + 1));
+                    acc = fma((double)__half2float(sh_xh[k0]), (double)wf.x, acc);
+                    acc = fma((double)__half2float(sh_xh[k1]), (double)wf.y, acc);
+                }
+            }
+            const float v = (float)acc;
+            h_out[(uint64_t)(out_row0 + (uint32_t)r) * (uint64_t)N + out_c] =
+                __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
+            if (tl.n_tile == 0 && c == 0u && vst) atomicAdd(&vst->repair_rows, 1u);
+        }
+        __syncthreads();
+    }
+}
+
 // 32-Byte GPU-Resident Verify State kernels (voltamaxxing vm_step_state ABI, zero D2H sync, CUDA Graph safe).
 __global__ void verify_init_kernel(Mistral5VerifyState* __restrict__ st) {
     if (threadIdx.x == 0u && blockIdx.x == 0u) {
