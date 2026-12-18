@@ -26,6 +26,8 @@ struct NvtxScope {
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -34,6 +36,26 @@ struct NvtxScope {
 #include <vector>
 
 namespace strata::mistral5 {
+
+static bool tensor_shape_elems(const TensorEntry& te, size_t expected) {
+    if (te.shape.empty()) return false;
+    size_t prod = 1;
+    for (int64_t d : te.shape) {
+        if (d <= 0) return false;
+        if (prod > std::numeric_limits<size_t>::max() / (size_t)d) return false;
+        prod *= (size_t)d;
+    }
+    return prod == expected;
+}
+
+static bool shape_is(const TensorEntry& te, std::initializer_list<int64_t> dims) {
+    if (te.shape.size() != dims.size()) return false;
+    size_t i = 0;
+    for (int64_t d : dims) {
+        if (te.shape[i++] != d) return false;
+    }
+    return true;
+}
 
 #define M5_CUDA_CHECK(call) do {                                            \
     cudaError_t _e = (call);                                                \
@@ -620,8 +642,16 @@ struct Mistral5Engine::Impl {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
             if (ge->ggml_type == 0) {
+                if (ge->nbytes != expected_elems * 4) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
                 if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
             } else if (ge->ggml_type == 1) {
+                if (ge->nbytes != expected_elems * 2) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
                 std::vector<uint16_t> h16(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f16_bits_to_f32(h16[i]);
@@ -631,10 +661,16 @@ struct Mistral5Engine::Impl {
         } else {
             const TensorEntry* te = st.find(key);
             if (!te) { err = "missing tensor: " + key; return false; }
+            if (!tensor_shape_elems(*te, expected_elems)) {
+                err = "tensor shape mismatch for " + key;
+                return false;
+            }
             const uint8_t* src = st.ptr(*te);
             if (te->dtype == "F32") {
+                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
                 std::memcpy(tmp.data(), src, expected_elems * 4);
             } else if (te->dtype == "BF16") {
+                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
                 for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(s16[i]);
             } else {
@@ -656,8 +692,16 @@ struct Mistral5Engine::Impl {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
             if (ge->ggml_type == 1) {
+                if (ge->nbytes != expected_elems * 2) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
                 if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
             } else if (ge->ggml_type == 0) {
+                if (ge->nbytes != expected_elems * 4) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
                 std::vector<float> tmp(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(tmp[i]);
@@ -667,8 +711,13 @@ struct Mistral5Engine::Impl {
         } else {
             const TensorEntry* te = st.find(key);
             if (!te) { err = "missing tensor: " + key; return false; }
+            if (!tensor_shape_elems(*te, expected_elems)) {
+                err = "tensor shape mismatch for " + key;
+                return false;
+            }
             const uint8_t* src = st.ptr(*te);
             if (te->dtype == "BF16") {
+                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
                 const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
                 const int nth = (expected_elems >= 262144 && cpu_pool) ? std::max(1, cpu_pool->num_threads()) : 1;
                 if (nth == 1) {
@@ -687,8 +736,10 @@ struct Mistral5Engine::Impl {
                     for (auto& th : ths) th.join();
                 }
             } else if (te->dtype == "F16") {
+                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
                 std::memcpy(host_scratch.data(), src, expected_elems * 2);
             } else if (te->dtype == "F32") {
+                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
                 const float* sf = reinterpret_cast<const float*>(src);
                 for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(sf[i]);
             } else {
@@ -896,6 +947,10 @@ struct Mistral5Engine::Impl {
             } else {
                 const TensorEntry* te = st.find("tok_embeddings.weight");
                 if (!te || te->dtype != "BF16") { err = "tok_embeddings.weight missing or not BF16"; return false; }
+                if (!tensor_shape_elems(*te, elems) || te->nbytes != elems * 2) {
+                    err = "tok_embeddings.weight shape/size mismatch";
+                    return false;
+                }
                 std::memcpy(h_tok_embd_bf16.data(), st.ptr(*te), elems * 2);
                 tok_embd_is_f16 = false;
             }
@@ -1313,6 +1368,25 @@ struct Mistral5Engine::Impl {
                     const TensorEntry* s2_te = st.find(ep + ".w2.weight_scale");
                     if (!w1_te || !s1_te || !w2_te || !s2_te) {
                         err = "missing MXFP4 expert tensor: " + ep;
+                        return false;
+                    }
+                    const bool shapes_ok =
+                        shape_is(*w1_te, {(int64_t)FE, (int64_t)(LD / 2)}) &&
+                        shape_is(*s1_te, {(int64_t)FE, (int64_t)(LD / 32)}) &&
+                        shape_is(*w2_te, {(int64_t)LD, (int64_t)(FE / 2)}) &&
+                        shape_is(*s2_te, {(int64_t)LD, (int64_t)(FE / 32)});
+                    const bool sizes_ok =
+                        w1_te->nbytes == (size_t)FE * (size_t)(LD / 2) &&
+                        s1_te->nbytes == (size_t)FE * (size_t)(LD / 32) &&
+                        w2_te->nbytes == (size_t)LD * (size_t)(FE / 2) &&
+                        s2_te->nbytes == (size_t)LD * (size_t)(FE / 32);
+                    const bool dtypes_ok =
+                        (w1_te->dtype == "U8" || w1_te->dtype == "I8") &&
+                        (s1_te->dtype == "U8" || s1_te->dtype == "I8") &&
+                        (w2_te->dtype == "U8" || w2_te->dtype == "I8") &&
+                        (s2_te->dtype == "U8" || s2_te->dtype == "I8");
+                    if (!shapes_ok || !sizes_ok || !dtypes_ok) {
+                        err = "invalid MXFP4 expert tensor shape/size/type: " + ep;
                         return false;
                     }
                     ptrs[(size_t)e] = {st.ptr(*w1_te), st.ptr(*s1_te), st.ptr(*w2_te), st.ptr(*s2_te), nullptr};

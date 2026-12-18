@@ -2,12 +2,16 @@
 
 #include "strata/mistral5/engine.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -34,8 +38,19 @@ struct JsonVal {
         auto it = obj.find(k);
         return it == obj.end() ? nil : it->second;
     }
-    int as_int(int def = 0) const { return type == J_NUM ? static_cast<int>(num) : def; }
-    int64_t as_i64(int64_t def = 0) const { return type == J_NUM ? static_cast<int64_t>(num) : def; }
+    int as_int(int def = 0) const {
+        if (type != J_NUM) return def;
+        if (!(num >= (double)std::numeric_limits<int>::min() &&
+              num <= (double)std::numeric_limits<int>::max())) return def;
+        return static_cast<int>(num);
+    }
+    int64_t as_i64(int64_t def = 0) const {
+        if (type != J_NUM) return def;
+        // Compare in double: integers above 2^53 are not exactly representable,
+        // but any value outside this conservative range is certainly invalid here.
+        if (!(num >= -9223372036854775807.0 && num < 9223372036854775808.0)) return def;
+        return static_cast<int64_t>(num);
+    }
     float as_float(float def = 0.0f) const { return type == J_NUM ? static_cast<float>(num) : def; }
     bool as_bool(bool def = false) const { return type == J_BOOL ? b : def; }
     std::string as_str(const std::string& def = "") const { return type == J_STR ? str : def; }
@@ -104,11 +119,14 @@ class JsonParser {
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && p_ + 6 <= len_ && s_[p_] == '\\' && s_[p_ + 1] == 'u') {
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (!(p_ + 6 <= len_ && s_[p_] == '\\' && s_[p_ + 1] == 'u')) return false;
                             p_ += 2;
                             uint32_t lo = 0;
-                            if (!parse_hex4(lo)) return false;
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            if (!parse_hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            return false;
                         }
                         append_utf8(out, cp);
                         break;
@@ -122,7 +140,8 @@ class JsonParser {
         return false;
     }
 
-    bool parse_value(JsonVal& v) {
+    bool parse_value(JsonVal& v, int depth = 0) {
+        if (depth > 64) return false;
         skip_ws();
         if (p_ >= len_) return false;
         char c = s_[p_];
@@ -143,7 +162,7 @@ class JsonParser {
                 if (p_ >= len_ || s_[p_] != ':') return false;
                 ++p_;
                 JsonVal child;
-                if (!parse_value(child)) return false;
+                if (!parse_value(child, depth + 1)) return false;
                 v.obj.emplace(std::move(k), std::move(child));
                 skip_ws();
                 if (p_ < len_ && s_[p_] == ',') { ++p_; continue; }
@@ -159,7 +178,7 @@ class JsonParser {
             if (p_ < len_ && s_[p_] == ']') { ++p_; return true; }
             while (p_ < len_) {
                 JsonVal child;
-                if (!parse_value(child)) return false;
+                if (!parse_value(child, depth + 1)) return false;
                 v.arr.push_back(std::move(child));
                 skip_ws();
                 if (p_ < len_ && s_[p_] == ',') { ++p_; continue; }
@@ -177,18 +196,46 @@ class JsonParser {
         if (c == 'n' && p_ + 4 <= len_ && std::memcmp(s_ + p_, "null", 4) == 0) {
             v.type = JsonVal::J_NULL; p_ += 4; return true;
         }
-        // Number
+        // Number: parse within [s_, s_ + len_) (header buffers are not NUL-terminated).
+        const size_t start = p_;
+        if (p_ < len_ && s_[p_] == '-') ++p_;
+        const size_t digits0 = p_;
+        while (p_ < len_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+        if (p_ == digits0) return false;
+        if (p_ < len_ && s_[p_] == '.') {
+            ++p_;
+            const size_t frac0 = p_;
+            while (p_ < len_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+            if (p_ == frac0) return false;
+        }
+        if (p_ < len_ && (s_[p_] == 'e' || s_[p_] == 'E')) {
+            ++p_;
+            if (p_ < len_ && (s_[p_] == '+' || s_[p_] == '-')) ++p_;
+            const size_t exp0 = p_;
+            while (p_ < len_ && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+            if (p_ == exp0) return false;
+        }
+        std::string num_str(s_ + start, p_ - start);
         char* endp = nullptr;
-        v.num = std::strtod(s_ + p_, &endp);
-        if (endp == s_ + p_) return false;
+        errno = 0;
+        v.num = std::strtod(num_str.c_str(), &endp);
+        if (!endp || *endp != '\0') return false;
+        if (errno == ERANGE && (v.num == std::numeric_limits<double>::infinity() ||
+                                v.num == -std::numeric_limits<double>::infinity())) {
+            // Out-of-range finite literal: treat as invalid rather than accepting inf.
+            return false;
+        }
         v.type = JsonVal::J_NUM;
-        p_ = (size_t)(endp - s_);
         return true;
     }
 
 public:
     JsonParser(const char* s, size_t len) : s_(s), len_(len) {}
-    bool parse(JsonVal& out) { return parse_value(out); }
+    bool parse(JsonVal& out) {
+        if (!parse_value(out, 0)) return false;
+        skip_ws();
+        return p_ == len_;
+    }
 };
 
 inline bool parse_json_string(const std::string& text, JsonVal& out) {
@@ -360,11 +407,16 @@ public:
         close();
         namespace fs = std::filesystem;
         std::vector<std::string> files;
-        for (const auto& e : fs::directory_iterator(dir)) {
-            if (!e.is_regular_file()) continue;
-            std::string fn = e.path().filename().string();
+        std::error_code ec;
+        fs::directory_iterator it(dir, ec);
+        if (ec) { err = "cannot open model directory " + dir + ": " + ec.message(); return false; }
+        for (fs::directory_iterator end; it != end; it.increment(ec)) {
+            if (ec) { err = "cannot scan model directory " + dir + ": " + ec.message(); return false; }
+            std::error_code fec;
+            if (!it->is_regular_file(fec)) continue;
+            std::string fn = it->path().filename().string();
             if (fn.size() > 12 && fn.substr(fn.size() - 12) == ".safetensors") {
-                files.push_back(e.path().string());
+                files.push_back(it->path().string());
             }
         }
         std::sort(files.begin(), files.end());
@@ -375,14 +427,15 @@ public:
             if (fd < 0) { err = "failed to open " + files[si]; return false; }
             struct stat st{};
             if (fstat(fd, &st) != 0) { ::close(fd); err = "fstat failed " + files[si]; return false; }
+            if (st.st_size < 8) { ::close(fd); err = "truncated safetensors " + files[si]; return false; }
             void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (p == MAP_FAILED) { ::close(fd); err = "mmap failed " + files[si]; return false; }
             shards_.push_back({files[si], fd, p, (size_t)st.st_size});
 
-            if ((size_t)st.st_size < 8) { err = "truncated safetensors " + files[si]; return false; }
             uint64_t hlen = 0;
             std::memcpy(&hlen, p, 8);
-            if (8 + hlen > (uint64_t)st.st_size) { err = "invalid header length in " + files[si]; return false; }
+            const uint64_t file_size = (uint64_t)st.st_size;
+            if (hlen > file_size - 8) { err = "invalid header length in " + files[si]; return false; }
 
             JsonVal hdr;
             JsonParser parser(static_cast<const char*>(p) + 8, (size_t)hlen);
@@ -394,15 +447,45 @@ public:
             for (const auto& kv : hdr.obj) {
                 if (kv.first == "__metadata__") continue;
                 const auto& info = kv.second;
+                if (info.type != JsonVal::J_OBJ) {
+                    err = "invalid tensor metadata in " + files[si];
+                    return false;
+                }
                 TensorEntry te;
                 te.shard_idx = (int)si;
                 te.dtype = info["dtype"].as_str();
+                if (te.dtype.empty()) { err = "missing dtype in " + files[si]; return false; }
                 const auto& sh = info["shape"];
-                for (const auto& d : sh.arr) te.shape.push_back(d.as_i64());
+                if (sh.type != JsonVal::J_ARR) { err = "missing shape in " + files[si]; return false; }
+                for (const auto& d : sh.arr) {
+                    int64_t dim = d.as_i64(-1);
+                    if (d.type != JsonVal::J_NUM || dim < 0) {
+                        err = "invalid shape in " + files[si];
+                        return false;
+                    }
+                    te.shape.push_back(dim);
+                }
                 const auto& offs = info["data_offsets"];
-                if (offs.arr.size() != 2) continue;
-                uint64_t o0 = (uint64_t)offs.arr[0].as_i64();
-                uint64_t o1 = (uint64_t)offs.arr[1].as_i64();
+                if (offs.type != JsonVal::J_ARR || offs.arr.size() != 2) {
+                    err = "invalid data_offsets in " + files[si];
+                    return false;
+                }
+                if (offs.arr[0].type != JsonVal::J_NUM || offs.arr[1].type != JsonVal::J_NUM) {
+                    err = "invalid data_offsets in " + files[si];
+                    return false;
+                }
+                int64_t o0s = offs.arr[0].as_i64(-1);
+                int64_t o1s = offs.arr[1].as_i64(-1);
+                if (o0s < 0 || o1s < o0s) {
+                    err = "invalid data_offsets range in " + files[si];
+                    return false;
+                }
+                uint64_t o0 = (uint64_t)o0s;
+                uint64_t o1 = (uint64_t)o1s;
+                if (base > file_size || o1 > file_size - base) {
+                    err = "tensor data out of bounds in " + files[si];
+                    return false;
+                }
                 te.byte_offset = base + o0;
                 te.nbytes = o1 - o0;
                 index_.emplace(kv.first, std::move(te));

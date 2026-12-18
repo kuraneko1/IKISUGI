@@ -4,13 +4,13 @@ Issue #16: Convert Mistral 5 (NemoChonk Nano/Flash) safetensors checkpoint -> si
   - Dense 2D matrices (attention / FFN / shared_experts / router / lm_head / mtp / vision): FP16 (GGML_TYPE_F16 = 1)
   - 1D vectors (norms, biases, wide-residual logits, conv1d, A_log, dt_bias): FP32 (GGML_TYPE_F32 = 0)
   - Token embeddings (tok_embeddings.weight): BF16/FP16 (stored as FP16 for fast host/GPU lookup)
-  - Routed MXFP4 experts: pre-packed 17B/32-elem blobs [w1 | w2] stored as raw U8 (GGML_TYPE_I8/U8=24)
+  - Routed MXFP4 experts: pre-packed 17B/32-elem blobs [w1 | w2] stored as raw bytes with private type id 39
     so strata-mistral5 loads with ZERO BF16->FP16 conversion and ZERO MXFP4 packing at startup!
 
 Usage:
   python3 tools/convert_mistral5_to_gguf.py \
-      --model-dir /mnt/data1/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
-      --out /mnt/data1/models/NemoChonk.Nano.95BA7B.FP16-MXFP4.gguf \
+      --model-dir /path/to/NemoChonk-MXFP4 \
+      --out /path/to/NemoChonk-FP16-MXFP4.gguf \
       --threads 4
 """
 from __future__ import annotations
@@ -79,21 +79,57 @@ class SafetensorsIndex:
             raise FileNotFoundError(f"No .safetensors files in {model_dir}")
         for idx, p in enumerate(shards):
             f = open(p, "rb")
-            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            hdr_len = struct.unpack("<Q", mm[:8])[0]
-            hdr = json.loads(mm[8 : 8 + hdr_len])
-            base = 8 + hdr_len
-            self.files.append(f)
-            self.mmaps.append(mm)
-            for name, info in hdr.items():
-                if name == "__metadata__":
+            try:
+                st_size = os.fstat(f.fileno()).st_size
+                if st_size < 8:
+                    raise ValueError(f"truncated safetensors: {p}")
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    hdr_len = struct.unpack("<Q", mm[:8])[0]
+                    if hdr_len > st_size - 8:
+                        raise ValueError(f"invalid safetensors header length: {p}")
+                    hdr = json.loads(mm[8 : 8 + hdr_len])
+                    base = 8 + hdr_len
+                    self.files.append(f)
+                    self.mmaps.append(mm)
+                    for name, info in hdr.items():
+                        if name == "__metadata__":
+                            continue
+                        if not isinstance(info, dict):
+                            raise ValueError(f"invalid tensor metadata {name} in {p}")
+                        s0, s1 = info["data_offsets"]
+                        if s0 < 0 or s1 < s0 or base + s1 > st_size:
+                            raise ValueError(f"tensor data out of bounds: {name} in {p}")
+                        shape = info["shape"]
+                        dtype = info["dtype"]
+                        itemsize = {"F32": 4, "F16": 2, "BF16": 2, "U8": 1, "I8": 1,
+                                    "F8_E4M3": 1, "F8_E5M2": 1}.get(dtype)
+                        if itemsize is not None:
+                            ne = 1
+                            for d in shape:
+                                if d < 0:
+                                    raise ValueError(f"invalid shape for {name} in {p}")
+                                ne *= d
+                            if ne * itemsize != s1 - s0:
+                                raise ValueError(f"tensor size does not match shape: {name} in {p}")
+                        self.tensors[name] = (idx, base + s0, s1 - s0, dtype, shape)
                     continue
-                s0, s1 = info["data_offsets"]
-                self.tensors[name] = (idx, base + s0, s1 - s0, info["dtype"], info["shape"])
+                finally:
+                    if mm not in self.mmaps:
+                        try:
+                            mm.close()
+                        except Exception:
+                            pass
+            finally:
+                if f not in self.files:
+                    f.close()
 
     def read_bytes(self, name: str) -> bytes:
         idx, off, nbytes, _, _ = self.tensors[name]
-        return self.mmaps[idx][off : off + nbytes]
+        out = self.mmaps[idx][off : off + nbytes]
+        if len(out) != nbytes:
+            raise ValueError(f"short read for {name}")
+        return out
 
     def close(self):
         for mm in self.mmaps:
@@ -108,6 +144,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
+    if args.threads <= 0:
+        ap.error("--threads must be > 0")
 
     t0 = time.perf_counter()
     model_dir = Path(args.model_dir)
@@ -134,8 +172,12 @@ def main() -> None:
             seen_experts.add(prefix)
             _, _, _, _, sh1 = st.tensors[prefix + ".w1.weight"]
             _, _, _, _, sh2 = st.tensors[prefix + ".w2.weight"]
+            if len(sh1) != 2 or len(sh2) != 2:
+                raise ValueError(f"unexpected expert tensor rank for {prefix}")
             fe, ld_half = sh1[0], sh1[1]
             ld = ld_half * 2
+            if fe <= 0 or ld <= 0 or ld % 32 != 0 or fe % 32 != 0:
+                raise ValueError(f"expert dims must be multiples of 32: {prefix}")
             nbytes = fe * (ld // 32) * 17 + ld * (fe // 32) * 17
             plan.append((prefix + ".packed", GGML_TYPE_MXFP4_PACKED, [nbytes], nbytes, ("mxfp4", prefix, fe, ld)))
             continue
@@ -184,7 +226,7 @@ def main() -> None:
     print(f"[gguf] Writing {len(plan)} tensors -> {args.out} ({total_size / (1024**3):.2f} GiB) with {args.threads} threads...", flush=True)
 
     def convert_item(item):
-        _, _, _, _, spec = item
+        _, _, _, expected_nbytes, spec = item
         kind = spec[0]
         if kind == "mxfp4":
             _, prefix, fe, ld = spec
@@ -192,25 +234,33 @@ def main() -> None:
                                          st.read_bytes(prefix + ".w1.weight_scale"), fe, ld)
             b2 = pack_mxfp4_matrix_bytes(st.read_bytes(prefix + ".w2.weight"),
                                          st.read_bytes(prefix + ".w2.weight_scale"), ld, fe)
-            return b1 + b2
+            blob = b1 + b2
+            if len(blob) != expected_nbytes:
+                raise ValueError(f"packed expert size mismatch for {prefix}: {len(blob)} != {expected_nbytes}")
+            return blob
         _, name, dtype = spec
         raw = st.read_bytes(name)
         if kind == "f32":
             if dtype == "F32":
-                return raw
+                blob = raw
             if dtype == "BF16":
-                return bf16_bytes_to_f32(raw).tobytes()
+                blob = bf16_bytes_to_f32(raw).tobytes()
             if dtype == "F16":
-                return np.frombuffer(raw, dtype=np.float16).astype(np.float32).tobytes()
-            raise ValueError(f"unsupported dtype {dtype} for {name}")
+                blob = np.frombuffer(raw, dtype=np.float16).astype(np.float32).tobytes()
+            if dtype not in ("F32", "BF16", "F16"):
+                raise ValueError(f"unsupported dtype {dtype} for {name}")
         else:
             if dtype == "F16":
-                return raw
+                blob = raw
             if dtype == "BF16":
-                return bf16_bytes_to_f16_bytes(raw)
+                blob = bf16_bytes_to_f16_bytes(raw)
             if dtype == "F32":
-                return np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
-            raise ValueError(f"unsupported dtype {dtype} for {name}")
+                blob = np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes()
+            if dtype not in ("F32", "BF16", "F16"):
+                raise ValueError(f"unsupported dtype {dtype} for {name}")
+        if len(blob) != expected_nbytes:
+            raise ValueError(f"converted tensor size mismatch for {name}: {len(blob)} != {expected_nbytes}")
+        return blob
 
     with open(args.out, "wb") as out_f:
         out_f.write(hdr)
@@ -225,6 +275,10 @@ def main() -> None:
                     if target_off > written_rel:
                         out_f.write(b"\x00" * (target_off - written_rel))
                         written_rel = target_off
+                    elif target_off < written_rel:
+                        raise ValueError(f"overlapping output offset for {plan[i0 + j][0]}")
+                    if len(blob) != plan[i0 + j][3]:
+                        raise ValueError(f"blob size mismatch for {plan[i0 + j][0]}")
                     out_f.write(blob)
                     written_rel += len(blob)
                 if (i0 // batch) % 25 == 0:
