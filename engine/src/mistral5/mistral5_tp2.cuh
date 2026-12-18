@@ -193,6 +193,9 @@ struct Tp2Runner {
     const std::vector<uint16_t>* h_tok_embd = nullptr;
     bool tok_embd_is_f16 = false;
     uint16_t* h_emb_pin[2] = {nullptr, nullptr}; // pinned [kTpBatchT * E]
+    uint16_t* h_mtp_emb_pin = nullptr;           // pinned [kTpBatchT * E] dedicated to MTP H2D
+    cudaEvent_t ev_emb_done[3][2] = {};          // [0/1=main micro-batches, 2=MTP][rank] H2D complete
+    bool emb_buf_busy[3] = {false, false, false};
 
     // Derived TP=2 local dimensions
     int E = 0, WR = 0, NE = 0, K = 0, LD = 0, FE = 0, FE_loc = 0, FD = 0, FD_loc = 0;
@@ -210,11 +213,46 @@ struct Tp2Runner {
 
     void destroy() {
         p2p.destroy();
+        for (int rk = 0; rk < 2; ++rk) {
+            for (int m = 0; m < 3; ++m) {
+                if (ev_emb_done[m][rk]) {
+                    cudaSetDevice(r[rk].gpu_id);
+                    cudaEventDestroy(ev_emb_done[m][rk]);
+                    ev_emb_done[m][rk] = nullptr;
+                }
+            }
+        }
+        for (int m = 0; m < 3; ++m) emb_buf_busy[m] = false;
         for (int i = 0; i < 2; ++i) {
             if (h_emb_pin[i]) { cudaFreeHost(h_emb_pin[i]); h_emb_pin[i] = nullptr; }
             r[i].destroy();
         }
+        if (h_mtp_emb_pin) { cudaFreeHost(h_mtp_emb_pin); h_mtp_emb_pin = nullptr; }
         initialized = false;
+    }
+
+    bool wait_emb_host_buf(int m, std::string& err) {
+        if (!emb_buf_busy[m]) return true;
+        for (int rk = 0; rk < 2; ++rk) {
+            cudaSetDevice(r[rk].gpu_id);
+            cudaError_t ce = cudaEventSynchronize(ev_emb_done[m][rk]);
+            if (ce != cudaSuccess) {
+                err = std::string("TP2 emb H2D wait failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        emb_buf_busy[m] = false;
+        return true;
+    }
+
+    bool signal_emb_host_buf_rank(int m, int rk, std::string& err) {
+        cudaSetDevice(r[rk].gpu_id);
+        cudaError_t ce = cudaEventRecord(ev_emb_done[m][rk], r[rk].stream);
+        if (ce != cudaSuccess) {
+            err = std::string("TP2 emb H2D event record failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
     }
 
     // ---- GGUF tensor sharding helpers (100% exact FP16/FP32) ----
@@ -384,6 +422,11 @@ struct Tp2Runner {
             }
             cublasSetStream(r[i].cublas, r[i].stream);
             cublasSetMathMode(r[i].cublas, CUBLAS_TENSOR_OP_MATH);
+            for (int m = 0; m < 3; ++m) {
+                if (cudaEventCreateWithFlags(&ev_emb_done[m][i], cudaEventDisableTiming) != cudaSuccess) {
+                    err = "TP2 emb event init failed"; return false;
+                }
+            }
             cudaFuncSetAttribute(kernels::gdp_chunkwise_wmma_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)sizeof(kernels::GdpChunkSmem));
@@ -403,6 +446,9 @@ struct Tp2Runner {
             if (cudaHostAlloc(&h_emb_pin[i], (size_t)kTpBatchT * E * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
                 err = "TP2 pinned emb alloc failed"; return false;
             }
+        }
+        if (cudaHostAlloc(&h_mtp_emb_pin, (size_t)kTpBatchT * E * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
+            err = "TP2 pinned MTP emb alloc failed"; return false;
         }
 
         std::vector<uint16_t> f16_sc;
@@ -753,6 +799,7 @@ struct Tp2Runner {
             cudaMemsetAsync(r[rk].d_pos, 0, sizeof(int32_t), r[rk].stream);
             cudaStreamSynchronize(r[rk].stream);
         }
+        emb_buf_busy[0] = emb_buf_busy[1] = emb_buf_busy[2] = false;
     }
 
     bool snapshot_gdp_slot(int slot, std::string& err) {
@@ -1463,6 +1510,7 @@ struct Tp2Runner {
         const int gflags = (save_gdp_snap ? 1 : 0) | (save_mtp_h ? 2 : 0);
 
         // 1. Upload raw uint16 embeddings (+ d_pos for CUDA Graph) to both GPUs
+        if (!wait_emb_host_buf(0, err)) return false;
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
@@ -1472,10 +1520,12 @@ struct Tp2Runner {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
             cudaMemcpyAsync(x.d_emb_u16, h_emb_pin[0], (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, x.stream);
+            if (!signal_emb_host_buf_rank(0, rk, err)) return false;
             if (use_graph) {
                 cudaMemcpyAsync(x.d_pos, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, x.stream);
             }
         }
+        emb_buf_busy[0] = true;
 
         // Helper: emit the full 44-block + LMHead (+ on-GPU argmax) pipeline for a single rank `rk`
         // (100% single-stream on `r[rk].stream` when `use_spin=true` -> Dual-GPU CUDA Graph safe!)
@@ -1912,6 +1962,7 @@ struct Tp2Runner {
         for (int m = 0; m < 2; ++m) {
             const int tm = t_mb[m];
             const int32_t* tok_m = toks + (m == 0 ? 0 : t_mb[0]);
+            if (!wait_emb_host_buf(m, err)) return false;
             for (int t = 0; t < tm; ++t) {
                 int32_t id = tok_m[t];
                 if (id < 0 || id >= cfg.vocab_size) id = 0;
@@ -1921,6 +1972,7 @@ struct Tp2Runner {
                 auto& x = r[rk];
                 cudaSetDevice(x.gpu_id);
                 cudaMemcpyAsync(x.d_emb_u16, h_emb_pin[m], (size_t)tm * E * sizeof(uint16_t), cudaMemcpyHostToDevice, x.stream);
+                if (!signal_emb_host_buf_rank(m, rk, err)) return false;
                 dim3 eg((uint32_t)((E + 255) / 256), (uint32_t)tm);
                 if (tok_embd_is_f16) {
                     kernels::embed_replicate_u16_kernel<true><<<eg, 256u, 0, x.stream>>>(x.d_R_mb[m], x.d_emb_u16, (uint32_t)tm, (uint32_t)E, (uint32_t)WR);
@@ -1928,6 +1980,7 @@ struct Tp2Runner {
                     kernels::embed_replicate_u16_kernel<false><<<eg, 256u, 0, x.stream>>>(x.d_R_mb[m], x.d_emb_u16, (uint32_t)tm, (uint32_t)E, (uint32_t)WR);
                 }
             }
+            emb_buf_busy[m] = true;
         }
 
         auto run_gdp_mb = [&](int bi, int gi, int m) -> bool {
@@ -2272,19 +2325,22 @@ struct Tp2Runner {
         const bool use_graph = (opts.use_cuda_graph && fast_draft);
         const bool need_dsa = (start_mtp_pos + T > cfg.dsa_top_k);
 
+        if (!wait_emb_host_buf(2, err)) return false;
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
-            std::memcpy(h_emb_pin[1] + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            std::memcpy(h_mtp_emb_pin + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
         }
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
-            cudaMemcpyAsync(x.d_mtp_emb, h_emb_pin[1], (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, x.stream);
+            cudaMemcpyAsync(x.d_mtp_emb, h_mtp_emb_pin, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, x.stream);
+            if (!signal_emb_host_buf_rank(2, rk, err)) return false;
             if (use_graph) {
                 cudaMemcpyAsync(x.d_pos, &start_mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, x.stream);
             }
         }
+        emb_buf_busy[2] = true;
 
         // Fast path (#69): Dual-GPU CUDA Graph + on-GPU argmax & softmax confidence for T=1 MTP Draft!
         if (use_graph) {

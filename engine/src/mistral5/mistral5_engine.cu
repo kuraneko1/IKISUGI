@@ -251,6 +251,7 @@ struct DecodeGraphs {
     static constexpr int kMaxVerifyT = 4;
     bool verify_for_dsa[kMaxVerifyT + 1] = {};
     int verify_mode[kMaxVerifyT + 1] = {}; // 0=none, 1=greedy_gpu, 2=stoch_gpu, 3=stoch_cpu
+    bool verify_split[kMaxVerifyT + 1] = {}; // greedy graph excludes LM head; split LM head runs after graph
     float verify_temp[kMaxVerifyT + 1] = {};
     float verify_min_p[kMaxVerifyT + 1] = {};
     cudaGraphExec_t verify_stage_exec[kMaxVerifyT + 1][2] = {};
@@ -269,6 +270,7 @@ struct DecodeGraphs {
         kill(verify_stage_exec[t][0]);
         kill(verify_stage_exec[t][1]);
         verify_mode[t] = 0;
+        verify_split[t] = false;
     }
 
     void destroy_verify() {
@@ -830,6 +832,8 @@ struct Mistral5Engine::Impl {
     cudaEvent_t ev_emb_done[kMainEmbRing] = {}; // GPU 0 finished H2D from h_emb_pin ring slot
     bool emb_buf_busy[kMainEmbRing] = {};
     int emb_buf_idx = 0;
+    cudaEvent_t ev_emb_host_done = nullptr; // single-buffer h_emb_pin H2D completion (non-P2P/slab fallback)
+    bool emb_host_busy = false;
     cudaEvent_t ev_mtp_emb_done[kMtpEmbRing] = {}; // GPU 1 finished H2D from h_mtp_emb_ring slot
     bool mtp_emb_busy[kMtpEmbRing] = {};
     int mtp_emb_idx = 0;
@@ -1163,6 +1167,11 @@ struct Mistral5Engine::Impl {
                 cudaSetDevice(stages[0].gpu_id);
                 cudaEventDestroy(ev_emb_done[i]);
             }
+        }
+        if (ev_emb_host_done) {
+            cudaSetDevice(stages[0].gpu_id);
+            cudaEventDestroy(ev_emb_host_done);
+            ev_emb_host_done = nullptr;
         }
         if (ev_stage1_done) {
             cudaSetDevice(stages[n_stages - 1].gpu_id);
@@ -2769,8 +2778,11 @@ struct Mistral5Engine::Impl {
             }
             if (!gpu_alloc(d_verify_state, 1, err, true)) return false;
             kernels::verify_init_kernel<<<1, 1, 0, stream>>>(d_verify_state);
-            if (s == 0 && n_stages == 2) {
-                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+            if (s == 0) {
+                if (n_stages == 2) {
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+                }
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_host_done, cudaEventDisableTiming));
                 for (int i = 0; i < kMainEmbRing; ++i) {
                     M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_done[i], cudaEventDisableTiming));
                 }
@@ -2778,9 +2790,9 @@ struct Mistral5Engine::Impl {
             if (s == n_stages - 1) {
                 if (n_stages == 2) {
                     M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage1_done, cudaEventDisableTiming));
-                    for (int i = 0; i < kMtpEmbRing; ++i) {
-                        M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_mtp_emb_done[i], cudaEventDisableTiming));
-                    }
+                }
+                for (int i = 0; i < kMtpEmbRing; ++i) {
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_mtp_emb_done[i], cudaEventDisableTiming));
                 }
                 logits_alloc_V = (opts.logits_chunk_vocab > 0 && opts.logits_chunk_vocab < cfg.vocab_size)
                     ? (int)std::max<long long>(512, ((long long)opts.logits_chunk_vocab + 7) & ~7LL)
@@ -3227,31 +3239,36 @@ struct Mistral5Engine::Impl {
         // Pre-capture the decode CUDA graphs (MTP verify T=2..4 + MTP draft) once at load time
         // instead of paying lazy capture/instantiate on the first decode iterations (counted in decode_ms!).
         if (opts.use_cuda_graph && opts.enable_mtp && mtp.loaded && ram_slots == 0) {
-            auto saved_stats = stats;
             const int warm_pos = cfg.dsa_top_k + 16;
-            pos = warm_pos;
-            mtp_pos = warm_pos;
-            int32_t dummy_toks[4] = {0, 0, 0, 0};
-            int32_t dummy_draft[3] = {0, 0, 0};
             const int maxT = std::min(DecodeGraphs::kMaxVerifyT, mtp_max_verify);
-            for (int T = 2; T <= maxT; ++T) {
-                kernels::MtpVerifyResult vres{};
-                if (!forward_chunk(dummy_toks, T, false, nullptr, err, nullptr, 0, nullptr,
-                                   /*save_gdp_snap=*/true, /*all_logits_argmax=*/false, nullptr,
-                                   /*save_mtp_h=*/true, nullptr, &vres, dummy_draft, nullptr, false,
-                                   0.0f, 0.0f, 0)) return false;
-            }
-            if (!switch_stage(n_stages - 1, err)) return false;
-            M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h, 0, (size_t)cfg.dim * sizeof(float), stream));
-            M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h_next, 0, (size_t)cfg.dim * sizeof(float), stream));
-            int32_t draft_tok = 0;
-            float draft_conf = 0.0f;
-            if (!mtp_forward(dummy_toks, d_mtp_h, 1, warm_pos, /*compute_next_tok=*/true,
-                             d_mtp_h_next, &draft_tok, err, nullptr, &draft_conf)) return false;
-            stats = saved_stats;
-            reset();
-            if (opts.verbose) {
-                std::fprintf(stderr, "[mistral5] Decode CUDA graphs pre-warmed (MTP verify T=2..%d + MTP draft).\n", maxT);
+            if (warm_pos + maxT <= opts.max_ctx) {
+                auto saved_stats = stats;
+                pos = warm_pos;
+                mtp_pos = warm_pos;
+                int32_t dummy_toks[4] = {0, 0, 0, 0};
+                int32_t dummy_draft[3] = {0, 0, 0};
+                for (int T = 2; T <= maxT; ++T) {
+                    kernels::MtpVerifyResult vres{};
+                    if (!forward_chunk(dummy_toks, T, false, nullptr, err, nullptr, 0, nullptr,
+                                       /*save_gdp_snap=*/true, /*all_logits_argmax=*/false, nullptr,
+                                       /*save_mtp_h=*/true, nullptr, &vres, dummy_draft, nullptr, false,
+                                       0.0f, 0.0f, 0)) return false;
+                }
+                if (!switch_stage(n_stages - 1, err)) return false;
+                M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h, 0, (size_t)cfg.dim * sizeof(float), stream));
+                M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h_next, 0, (size_t)cfg.dim * sizeof(float), stream));
+                int32_t draft_tok = 0;
+                float draft_conf = 0.0f;
+                if (!mtp_forward(dummy_toks, d_mtp_h, 1, warm_pos, /*compute_next_tok=*/true,
+                                 d_mtp_h_next, &draft_tok, err, nullptr, &draft_conf)) return false;
+                stats = saved_stats;
+                reset();
+                if (opts.verbose) {
+                    std::fprintf(stderr, "[mistral5] Decode CUDA graphs pre-warmed (MTP verify T=2..%d + MTP draft).\n", maxT);
+                }
+            } else if (opts.verbose) {
+                std::fprintf(stderr, "[mistral5] Skipping decode CUDA graph prewarm (max_ctx=%d < warm_pos=%d + maxT=%d).\n",
+                             opts.max_ctx, warm_pos, maxT);
             }
         }
 
@@ -3303,6 +3320,7 @@ struct Mistral5Engine::Impl {
         stage1_r_busy = false;
         for (int i = 0; i < kMainEmbRing; ++i) emb_buf_busy[i] = false;
         for (int i = 0; i < kMtpEmbRing; ++i) mtp_emb_busy[i] = false;
+        emb_host_busy = false;
         if (tp2) {
             tp2->reset();
             return;
@@ -3421,6 +3439,11 @@ struct Mistral5Engine::Impl {
             if (need_slots > phase_backup_cap) return true; // stay on base 1024 slab
         }
 
+        // Decode/verify CUDA graphs embed the base workspace pointers. Finish any in-flight
+        // graph work and destroy them before swapping workspaces into the borrowed arena.
+        M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        decode_graphs.destroy();
+
         // Borrow [vram_slots - need_slots .. vram_slots) from d_expert_cache
         phase_borrowed = need_slots;
         const int tail_start = vram_slots - phase_backup_cap;
@@ -3503,6 +3526,8 @@ struct Mistral5Engine::Impl {
                                           cudaMemcpyDeviceToDevice, stream));
         }
         M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Graphs captured with slab pointers must not survive restoration of the base pointers.
+        decode_graphs.destroy();
 
         // Restore base 1024-tok pointers
         d_R = base_ptrs.d_R; d_x = base_ptrs.d_x; d_rx = base_ptrs.d_rx;
@@ -4156,14 +4181,14 @@ struct Mistral5Engine::Impl {
         const int ID = cfg.dsa_head_dim;
         const uint32_t wr_tpb = 1024u; // E/4 = 768 <= 1024 -> single-pass register-resident WR+RMS!
 
-        const bool use_graph = (T == 1 && opts.use_cuda_graph && !save_gdp_snap && img_embeds == nullptr);
+        const bool use_graph = (T == 1 && opts.use_cuda_graph && phase_borrowed == 0 && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
         const bool chunked_vocab = (logits_alloc_V > 0 && logits_alloc_V < cfg.vocab_size);
         const int v_mode = (out_gpu_verify != nullptr) ? (gpu_verify_stochastic ? 2 : 1)
                          : ((all_logits_argmax && out_argmax_toks) ? 1
                          : ((all_logits_out != nullptr && !chunked_vocab) ? 3 : 0));
         const bool use_verify_graph = (T >= 2 && T <= DecodeGraphs::kMaxVerifyT && T <= mtp_max_verify &&
-                                       opts.use_cuda_graph && ram_slots == 0 && save_gdp_snap &&
+                                       opts.use_cuda_graph && ram_slots == 0 && phase_borrowed == 0 && save_gdp_snap &&
                                        img_embeds == nullptr && v_mode != 0);
         if (use_graph) {
             if (decode_graphs.initialized && decode_graphs.for_dsa != need_dsa) {
@@ -4198,6 +4223,9 @@ struct Mistral5Engine::Impl {
                 emb_buf_busy[emb_slot] = false;
             }
             emb_buf_idx = (emb_buf_idx + 1) % kMainEmbRing;
+        } else if (emb_host_busy) {
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
+            emb_host_busy = false;
         }
         float* emb_host_buf = use_emb_pipe ? (h_emb_pin + (size_t)emb_slot * (size_t)kBaseBatchT * (size_t)E) : h_emb_pin;
         const bool raw_u16_emb = (img_embeds == nullptr);
@@ -4232,6 +4260,9 @@ struct Mistral5Engine::Impl {
         if (use_emb_pipe) {
             M5_CUDA_CHECK(cudaEventRecord(ev_emb_done[emb_slot], stream));
             emb_buf_busy[emb_slot] = true;
+        } else {
+            M5_CUDA_CHECK(cudaEventRecord(ev_emb_host_done, stream));
+            emb_host_busy = true;
         }
         if (!use_verify_graph) {
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
@@ -4612,8 +4643,7 @@ struct Mistral5Engine::Impl {
             pos += T;
             pos_pub.store(pos, std::memory_order_relaxed);
             if (out_gpu_verify) {
-                const bool split_replay = (lm_split_V > 0 && n_stages == 2 && d_lm_head_hi != nullptr &&
-                                           decode_graphs.verify_mode[T] == 1 && !gpu_verify_stochastic);
+                const bool split_replay = decode_graphs.verify_split[T];
                 if (split_replay) {
                     if (!run_split_lm_greedy_verify(T, err)) return false;
                 }
@@ -4982,6 +5012,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = true;
                     decode_graphs.verify_temp[T] = gpu_verify_temp;
                     decode_graphs.verify_min_p[T] = gpu_verify_min_p;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
@@ -5017,6 +5048,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = false;
                     decode_graphs.verify_temp[T] = gpu_verify_temp;
                     decode_graphs.verify_min_p[T] = gpu_verify_min_p;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
@@ -5039,6 +5071,7 @@ struct Mistral5Engine::Impl {
                     cudaGraphDestroy(gf);
                     decode_graphs.verify_for_dsa[T] = need_dsa;
                     decode_graphs.verify_mode[T] = v_mode;
+                    decode_graphs.verify_split[T] = false;
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
                 }
                 all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
@@ -5070,6 +5103,7 @@ struct Mistral5Engine::Impl {
                 cudaGraphDestroy(gf);
                 decode_graphs.verify_for_dsa[T] = need_dsa;
                 decode_graphs.verify_mode[T] = v_mode;
+                decode_graphs.verify_split[T] = false;
                 M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[T][n_stages - 1], stream));
             } else if (use_graph) {
                 if (decode_graphs.lm_head_greedy_exec) {
@@ -5157,17 +5191,24 @@ struct Mistral5Engine::Impl {
         const int mi = mtp.moe_idx;
 
         // 1. Upload token embeddings [T, E] -> concat(RMSNorm(e), RMSNorm(h)) -> mtp_linear -> d_mtp_res [T, E]
-        const bool use_mtp_buf = (n_stages == 2 && p2p_ok && T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
+        const bool use_mtp_buf = (T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
         int mtp_emb_slot = 0;
+        float* mtp_emb_host = nullptr;
         if (use_mtp_buf) {
             mtp_emb_slot = mtp_emb_idx;
             mtp_emb_idx = (mtp_emb_idx + 1) % kMtpEmbRing;
+            if (mtp_emb_busy[mtp_emb_slot]) {
+                M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done[mtp_emb_slot]));
+                mtp_emb_busy[mtp_emb_slot] = false;
+            }
+            mtp_emb_host = h_mtp_emb_ring[mtp_emb_slot];
+        } else {
+            if (emb_host_busy) {
+                M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
+                emb_host_busy = false;
+            }
+            mtp_emb_host = h_emb_pin;
         }
-        if (use_mtp_buf && mtp_emb_busy[mtp_emb_slot]) {
-            M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done[mtp_emb_slot]));
-            mtp_emb_busy[mtp_emb_slot] = false;
-        }
-        float* mtp_emb_host = use_mtp_buf ? h_mtp_emb_ring[mtp_emb_slot] : h_emb_pin;
         uint16_t* mtp_emb_u16 = reinterpret_cast<uint16_t*>(mtp_emb_host);
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
@@ -5178,6 +5219,9 @@ struct Mistral5Engine::Impl {
         if (use_mtp_buf) {
             M5_CUDA_CHECK(cudaEventRecord(ev_mtp_emb_done[mtp_emb_slot], stream));
             mtp_emb_busy[mtp_emb_slot] = true;
+        } else {
+            M5_CUDA_CHECK(cudaEventRecord(ev_emb_host_done, stream));
+            emb_host_busy = true;
         }
 
         // Issue #65: Prefill KV-only fast path! When MTP only needs to populate its KV + DSA indexer caches
@@ -5245,7 +5289,7 @@ struct Mistral5Engine::Impl {
         const int m_mode = use_gpu_stoch ? 2
                          : (mtp_is_stoch_cpu ? 3
                          : ((compute_next_tok && next_tok_out != nullptr) ? 1 : 0));
-        const bool use_mtp_graph = (T == 1 && opts.use_cuda_graph && ram_slots == 0 &&
+        const bool use_mtp_graph = (T == 1 && opts.use_cuda_graph && ram_slots == 0 && phase_borrowed == 0 &&
                                     d_h_in == d_mtp_h && d_h_out == d_mtp_h_next &&
                                     ((m_mode == 1) || (m_mode == 2) || (m_mode == 3 && !chunked_vocab)));
         int32_t mpos_val = start_mtp_pos;
