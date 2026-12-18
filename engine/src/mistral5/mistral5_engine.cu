@@ -659,14 +659,14 @@ struct Mistral5Engine::Impl {
     std::vector<ExpGrp> h_ram_grps;
     std::vector<int> h_wave_slots;
 
-    // Activation & prefill workspaces (base = 1024, prompt-adaptive up to 8192 via Phase-Split VRAM elasticity)
-    int max_batch_T = 1024;
-    static constexpr int kBaseBatchT = 1024;
+    // Activation & prefill workspaces (base = 2048 for 2-GPU 6K prefill push, prompt-adaptive up to 8192)
+    int max_batch_T = 2048;
+    static constexpr int kBaseBatchT = 2048;
     static constexpr int kMaxSlabT = 8192;
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
     static constexpr int kPpStageBufs = 3;   // 3-buffer ring eliminates MoE_Wait_StageSlot bubbles!
     static constexpr int kPpStageSlots = 32; // 32 experts/wave = 102 MiB per staging buffer
-    static constexpr int kMaxHBatchRows = 12288; // 96 MiB d_moe_h_f16 -> 1 single launch/layer at 1K prefill (0 sync drains!)
+    static constexpr int kMaxHBatchRows = 20480; // 160 MiB d_moe_h_f16 -> 1 single launch/layer at 2K prefill (0 sync drains!)
     static constexpr int kMaxMoETiles = 65536;   // 2 MiB tile table for fused WMMA grouped GEMM
     uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
     uint8_t* h_pp_stage_pin[kPpStageBufs] = {nullptr, nullptr, nullptr};
@@ -2508,7 +2508,7 @@ struct Mistral5Engine::Impl {
 
         // Pinned host buffers (shared across stages; per-stage MoE pinned buffers are allocated below
         // to avoid concurrent Stage 0 / Stage 1 GPipe races on h_moe_tiles_pin / h_top_*_pin / h_moe_tok_*_pin!)
-        if (!pin_alloc(h_emb_pin, (size_t)kMaxSlabT * E, err)) return false;
+        if (!pin_alloc(h_emb_pin, std::max<size_t>((size_t)kMaxSlabT, (size_t)kMainEmbRing * (size_t)kBaseBatchT) * E, err)) return false;
         for (int i = 0; i < kMtpEmbRing; ++i) {
             // Stored as float* but holds kBaseBatchT * E uint16_t embedding values (half the float byte count).
             if (!pin_alloc(h_mtp_emb_ring[i], (size_t)kBaseBatchT * (size_t)E / 2, err)) return false;
@@ -2568,6 +2568,12 @@ struct Mistral5Engine::Impl {
             cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true, 8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
             {
                 const size_t d_r_elems = (size_t)T * WR * E;
                 dR_stride_elems = d_r_elems;
@@ -2594,11 +2600,18 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_gdp_o, (size_t)T * V_DIM, err)) return false;
                 if (!gpu_alloc(d_gdp_on, (size_t)T * V_DIM, err)) return false;
             }
-            if (!gpu_alloc(d_idx_qn, (size_t)T * E, err)) return false;
-            if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
+            if (n_stages == 2 && !ws_alias) {
+                // GDP and MQA never coexist in the same block (100% disjoint even with routed_stream overlap) -> +48 MiB/GPU!
+                d_idx_qn = d_vc;                              // [T, 3072] == [T, 2*1536]
+                d_dsa_sel = reinterpret_cast<int32_t*>(d_kc); // [T, 2048] == [T, 2*1024]
+                d_idx_qi = d_gate;                            // [T, 1024] <= [T, 1536]
+            } else {
+                if (!gpu_alloc(d_idx_qn, (size_t)T * E, err)) return false;
+                if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
+                if (!ws_alias) { if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false; }
+            }
             if (!gpu_alloc(d_idx_k_tmp, (size_t)T * ID, err)) return false;
             if (!gpu_alloc(d_idx_wi, (size_t)T * IH, err)) return false;
-            if (!ws_alias) { if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false; }
             if (!gpu_alloc(d_router_logits, (size_t)T * NE, err)) return false;
             if (!gpu_alloc(d_top_idx, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_top_slot, (size_t)T * cfg.top_k, err)) return false;
@@ -2665,7 +2678,7 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_moe_tok_idx, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_moe_tok_w, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_gpu_moe_cursors, (size_t)cfg.n_experts, err, true)) return false;
-            if (!gpu_alloc(d_gpu_moe_tile_cnts, 4, err, true)) return false;
+            if (!gpu_alloc(d_gpu_moe_tile_cnts, 6, err, true)) return false;
             if (opts.use_scaled_f16) {
                 if (!gpu_alloc(d_row_exp, (size_t)kMaxSlabT + 8, err, true)) return false;
                 if (!gpu_alloc(d_moe_x_exp, (size_t)kMaxSlabT * cfg.top_k + 8, err, true)) return false;
@@ -2699,9 +2712,17 @@ struct Mistral5Engine::Impl {
                     if (!ws_alias) { if (!gpu_alloc(d_mtp_h, (size_t)T * E, err)) return false; }
                     if (!gpu_alloc(d_mtp_h_next, (size_t)E, err)) return false;
                     if (!ws_alias) {
-                        if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
-                        if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
-                        if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
+                        if (n_stages == 2) {
+                            // MTP consumes d_mtp_cat before MoE (d_moe_y_f32), and during MTP T=1 decode MoE uses only
+                            // the bottom 80 KiB of 160 MiB d_moe_h_f16 (Prefill KV-only skips MoE) -> +84 MiB!
+                            if (!gpu_alloc(d_mtp_emb, (size_t)T * E / 2, err)) return false;
+                            d_mtp_cat = d_moe_y_f32;
+                            d_mtp_res = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_moe_h_f16) + moe_h_f16_bytes - (size_t)T * E * sizeof(float));
+                        } else {
+                            if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
+                            if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
+                            if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
+                        }
                     } else {
                         uint8_t* my = reinterpret_cast<uint8_t*>(d_moe_y_f32);
                         d_mtp_h = reinterpret_cast<float*>(my + off_mtp_h);
@@ -2759,8 +2780,8 @@ struct Mistral5Engine::Impl {
                              s, (double)free_vram / (1024.0 * 1024.0 * 1024.0));
             }
             size_t headroom = (size_t)(opts.vram_headroom_gb * (1024.0 * 1024.0 * 1024.0));
-            // In 2-GPU mode, allow tighter headroom (512 MiB) if needed to reach 100% VRAM residency!
-            if (n_stages == 2 && headroom > (512ull << 20)) headroom = (512ull << 20);
+            // In 2-GPU mode, allow tighter headroom (256 MiB) if needed to reach 100% VRAM residency at T=2048!
+            if (n_stages == 2 && headroom > (256ull << 20)) headroom = (256ull << 20);
             size_t target_cache = (opts.vram_cache_gb > 0.0)
                 ? (size_t)(opts.vram_cache_gb * (1024.0 * 1024.0 * 1024.0))
                 : (free_vram > headroom ? free_vram - headroom : 0);
@@ -3637,11 +3658,23 @@ struct Mistral5Engine::Impl {
                 add_hits((uint64_t)n_pairs, 0ull);
                 const int n_tiles_w1 = FE / 128;
                 const int n_tiles_w2 = LD / 128;
-                kernels::moe_gpu_hist_and_plan_kernel<<<1, 512, 0, stream>>>(
-                    d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
-                    d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
-                    d_moe_tiles[0], d_moe_tiles[1], d_moe_tiles[2], d_moe_tiles[3],
-                    n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
+                const bool use_m64 = (T >= 1024);
+                kernels::MoETile* tl_w1_64 = d_moe_tiles[1] + (kMaxMoETiles / 2);
+                kernels::MoETile* tl_w2_64 = d_moe_tiles[3] + (kMaxMoETiles / 2);
+                if (use_m64) {
+                    kernels::moe_gpu_hist_and_plan_m64_kernel<<<1, 512, 0, stream>>>(
+                        d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
+                        d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
+                        d_moe_tiles[0], d_moe_tiles[1], tl_w1_64,
+                        d_moe_tiles[2], d_moe_tiles[3], tl_w2_64,
+                        n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
+                } else {
+                    kernels::moe_gpu_hist_and_plan_kernel<<<1, 512, 0, stream>>>(
+                        d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
+                        d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
+                        d_moe_tiles[0], d_moe_tiles[1], d_moe_tiles[2], d_moe_tiles[3],
+                        n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
+                }
                 kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256, 0, stream>>>(
                     d_top_idx, d_top_w, d_gpu_moe_cursors, d_moe_tok_idx, d_moe_tok_w,
                     n_pairs, NE, K);
@@ -3653,21 +3686,30 @@ struct Mistral5Engine::Impl {
                 if (overlapped_work) {
                     if (!overlapped_work()) return false;
                 }
-                // Hybrid exact MoE dispatch: baseline M16 kernel (single warp-group, already no
-                // duplicate weight decode) + new 4-warp 8-block coalesced M32 kernel (all 32 M rows
-                // per warp, every weight decoded once, 128B coalesced row loads).
+                // Hybrid exact MoE dispatch: M16 + M32 + M64 (MG=8 reuses decoded MXFP4 weights across 64 rows!)
+                const uint32_t grid_m64 = std::max(1u, grid_m32 / 2u);
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, stream>>>(
                     d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[0], 0,
                     FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 0);
                 kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true><<<grid_m32, 128u, 0, stream>>>(
                     d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[1], 0,
                     FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 1);
+                if (use_m64) {
+                    kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true, 8><<<grid_m64, 128u, 0, stream>>>(
+                        d_moe_h_f16, d_moe_x_f16, d_expert_cache, tl_w1_64, 0,
+                        FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 4);
+                }
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, stream>>>(
                     d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[2], 0,
                     LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 2);
                 kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, stream>>>(
                     d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[3], 0,
                     LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 3);
+                if (use_m64) {
+                    kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8><<<grid_m64, 128u, 0, stream>>>(
+                        d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
+                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
+                }
                 M5_CUDA_CHECK(cudaMemsetAsync(d_routed_lat, 0, (size_t)T * LD * sizeof(float), stream));
                 dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
                 kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(

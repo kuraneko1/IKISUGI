@@ -4381,8 +4381,8 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
 // Each staging chunk loads 8 SOA blocks (128B = one full contiguous row slice) per row with all
 // 32 lanes of a warp issuing one coalesced 128B load; the odd 35-word shared row stride stores
 // [0..31]=quants and [32..33]=8 scale bytes with no bank conflicts. 23 KiB static smem -> 4 blocks/SM.
-template <bool IS_W1>
-__global__ void __launch_bounds__(128, 4)
+template <bool IS_W1, int MG = 4>
+__global__ void __launch_bounds__(128, MG == 4 ? 4 : 2)
 mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
     void* __restrict__ out_ptr,
     const __half* __restrict__ in_ptr,
@@ -4394,8 +4394,9 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
     float clamp_scale,
     const int* __restrict__ n_tiles_ptr = nullptr)
 {
+    constexpr int M_TILE = MG * 8;
     __shared__ uint32_t sRaw[128][35]; // [0..31]=8 blocks*4 words (128B), [32..33]=8 scale bytes
-    __shared__ __half   sA[2][32][40]; // double-buffered A [32, K32], pad 40 for bank-conflict-free reads
+    __shared__ __half   sA[2][M_TILE][40]; // double-buffered A [M_TILE, K32], pad 40 for bank-conflict-free reads
     const int nt_tot = n_tiles_ptr ? *n_tiles_ptr : n_tiles;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -4411,14 +4412,14 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
         const MoETile tl = tiles[t_idx];
         const int n0 = tl.n_tile * 128;
         const int m_rem = tl.cnt - tl.m_local;
-        const int m_valid = m_rem < 32 ? m_rem : 32;
+        const int m_valid = m_rem < M_TILE ? m_rem : M_TILE;
         const int in_row0 = (IS_W1 ? tl.x_off : tl.h_off) + tl.m_local;
         const uint8_t* w_base = blob_base + tl.blob_off + w_byte_offset;
         const uint32_t* q32_base = reinterpret_cast<const uint32_t*>(w_base);
         const uint8_t* sc_base = w_base + soa_s_off;
-        float acc[4][8];
+        float acc[MG][8];
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < MG; ++g) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc[g][i] = 0.0f;
         }
@@ -4433,7 +4434,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                     __ldg(sc_base + blk_off + (uint64_t)lane);
             }
             #pragma unroll
-            for (int g = 0; g < 4; ++g) {
+            for (int g = 0; g < MG; ++g) {
                 const int ar = g * 8 + (tid >> 4);
                 const int col = (tid & 15) * 2;
                 if (ar < m_valid) {
@@ -4450,7 +4451,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                 if (sub + 1 < n_sub) {
                     const int kb_nxt = kb0 + sub + 1;
                     #pragma unroll
-                    for (int g = 0; g < 4; ++g) {
+                    for (int g = 0; g < MG; ++g) {
                         const int ar = g * 8 + (tid >> 4);
                         const int col = (tid & 15) * 2;
                         if (ar < m_valid) {
@@ -4482,7 +4483,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                         uint32_t b_reg[2] = {*reinterpret_cast<uint32_t*>(&hb0),
                                              *reinterpret_cast<uint32_t*>(&hb1)};
                         #pragma unroll
-                        for (int g = 0; g < 4; ++g) {
+                        for (int g = 0; g < MG; ++g) {
                             const uint2 a_raw = *reinterpret_cast<const uint2*>(&sA[cur][g * 8 + t_qp][k_off]);
                             uint32_t a_reg[2] = {a_raw.x, a_raw.y};
                             mma_m8n8k4_row_col(acc[g], a_reg, b_reg, acc[g]);
@@ -4494,7 +4495,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
         }
         const int out_row0 = (IS_W1 ? tl.h_off : tl.x_off) + tl.m_local;
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < MG; ++g) {
             #pragma unroll
             for (int e_i = 0; e_i < 8; ++e_i) {
                 const int m_loc = g * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
@@ -4607,6 +4608,85 @@ __global__ void moe_gpu_hist_and_plan_kernel(
             const int base2 = off_m16 * n_tiles_w2;
             for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_16[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
             for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_16[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
+        }
+    }
+}
+
+// 3-tier M16 / M32 / M64 GPU-resident MoE planner (for T >= 1024 prefill):
+// Experts with c in [33..64] run in ONE single M64 tile (halving MXFP4 weight reads & dequant ops!).
+__global__ void moe_gpu_hist_and_plan_m64_kernel(
+    const int32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ layer_slots,
+    int32_t* __restrict__ d_cursors,
+    int32_t* __restrict__ d_tile_cnts, // [6]: w1_16, w1_32, w2_16, w2_32, w1_64, w2_64
+    MoETile* __restrict__ tl_w1_16,
+    MoETile* __restrict__ tl_w1_32,
+    MoETile* __restrict__ tl_w1_64,
+    MoETile* __restrict__ tl_w2_16,
+    MoETile* __restrict__ tl_w2_32,
+    MoETile* __restrict__ tl_w2_64,
+    int n_pairs, int NE, int n_tiles_w1, int n_tiles_w2, uint64_t expert_bytes)
+{
+    __shared__ int s_cnt[512];
+    __shared__ int s_wsum[16];
+    __shared__ int s_woff[17];
+
+    const int tid = threadIdx.x;
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int tk = tid; tk < n_pairs; tk += 512) {
+        int e = top_idx[tk];
+        if (e < 0 || e >= NE) e = 0;
+        atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    const int c = (tid < NE) ? s_cnt[tid] : 0;
+    int tot_pairs = 0;
+    const int x_off = block_excl_scan_512(c, s_wsum, s_woff, tot_pairs);
+    if (tid < NE) d_cursors[tid] = x_off;
+
+    const int rem64 = c & 63;
+    const int n_m64 = (c >> 6) + ((rem64 > 32) ? 1 : 0);
+    const int n_m32 = (rem64 > 16 && rem64 <= 32) ? 1 : 0;
+    const int n_m16 = (rem64 > 0 && rem64 <= 16) ? 1 : 0;
+
+    int tot_m16 = 0, tot_m32 = 0, tot_m64 = 0;
+    const int off_m16 = block_excl_scan_512(n_m16, s_wsum, s_woff, tot_m16);
+    const int off_m32 = block_excl_scan_512(n_m32, s_wsum, s_woff, tot_m32);
+    const int off_m64 = block_excl_scan_512(n_m64, s_wsum, s_woff, tot_m64);
+
+    if (tid == 0) {
+        d_tile_cnts[0] = tot_m16 * n_tiles_w1;
+        d_tile_cnts[1] = tot_m32 * n_tiles_w1;
+        d_tile_cnts[2] = tot_m16 * n_tiles_w2;
+        d_tile_cnts[3] = tot_m32 * n_tiles_w2;
+        d_tile_cnts[4] = tot_m64 * n_tiles_w1;
+        d_tile_cnts[5] = tot_m64 * n_tiles_w2;
+    }
+
+    if (tid < NE && c > 0) {
+        const uint64_t boff = (uint64_t)layer_slots[tid] * expert_bytes;
+        for (int k = 0; k < n_m64; ++k) {
+            const int ml = k * 64;
+            const int base1 = (off_m64 + k) * n_tiles_w1;
+            const int base2 = (off_m64 + k) * n_tiles_w2;
+            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_64[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
+            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_64[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
+        }
+        const int tail_ml = n_m64 * 64;
+        if (n_m32) {
+            const int base1 = off_m32 * n_tiles_w1;
+            const int base2 = off_m32 * n_tiles_w2;
+            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_32[base1 + nt] = {boff, x_off, x_off, c, tail_ml, nt};
+            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_32[base2 + nt] = {boff, x_off, x_off, c, tail_ml, nt};
+        }
+        if (n_m16) {
+            const int base1 = off_m16 * n_tiles_w1;
+            const int base2 = off_m16 * n_tiles_w2;
+            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_16[base1 + nt] = {boff, x_off, x_off, c, tail_ml, nt};
+            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_16[base2 + nt] = {boff, x_off, x_off, c, tail_ml, nt};
         }
     }
 }
