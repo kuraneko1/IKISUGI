@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -30,6 +31,22 @@ class TekkenTokenizer {
     };
 
     static uint16_t unicode_flags(uint32_t cp) {
+        if (cp < 128u) {
+            static const uint16_t kAsciiFlags[128] = {
+                /* 0x00..0x08 */ 0,0,0,0,0,0,0,0,0,
+                /* 0x09..0x0D \t \n \v \f \r */ 0x100,0x100,0x100,0x100,0x100,
+                /* 0x0E..0x1F */ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /* 0x20 space */ 0x100,
+                /* 0x21..0x2F !..\/ */ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                /* 0x30..0x39 0..9 */ 0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,
+                /* 0x3A..0x40 :..@ */ 0,0,0,0,0,0,0,
+                /* 0x41..0x5A A..Z */ 0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03,
+                /* 0x5B..0x60 [..` */ 0,0,0,0,0,0,
+                /* 0x61..0x7A a..z */ 0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,0x21,
+                /* 0x7B..0x7F {..DEL */ 0,0,0,0,0
+            };
+            return kAsciiFlags[cp];
+        }
         size_t lo = 0, hi = kUnicodeRangesCount;
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
@@ -83,12 +100,13 @@ class TekkenTokenizer {
     // |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
     // |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
     // | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
-    std::vector<std::string> pretokenize_chunks(const std::string& buf) const {
-        std::vector<std::string> chunks;
+    std::vector<std::string_view> pretokenize_chunks(const std::string& buf) const {
+        std::vector<std::string_view> chunks;
         std::vector<CpInfo> cps;
         decode_codepoints(buf, cps);
         const size_t n = cps.size();
         if (n == 0) return chunks;
+        chunks.reserve(n / 4 + 8);
         auto fl = [&](size_t i) -> uint16_t { return cps[i].flags; };
         auto is_space = [&](size_t i) { return (fl(i) & 0x100u) != 0; };
         auto not_lno_opt = [&](size_t i) {
@@ -186,7 +204,9 @@ class TekkenTokenizer {
     }
 
     void pretokenize_encode(const std::string& buf, std::vector<int32_t>& ids) const {
-        for (const auto& chunk : pretokenize_chunks(buf)) bpe_encode_chunk(chunk, ids);
+        std::string scratch;
+        scratch.reserve(64);
+        for (std::string_view chunk : pretokenize_chunks(buf)) bpe_encode_chunk(chunk, ids, scratch);
     }
 
     static std::string b64_decode(const std::string& in) {
@@ -228,10 +248,11 @@ class TekkenTokenizer {
     }
 
     // Standard BPE merge on a single byte chunk using Tekken rank table.
-    void bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>& out) const {
+    void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out, std::string& cand) const {
         if (chunk.empty()) return;
         // Fast exact match
-        auto it = bytes_to_rank_.find(chunk);
+        cand.assign(chunk.data(), chunk.size());
+        auto it = bytes_to_rank_.find(cand);
         if (it != bytes_to_rank_.end()) {
             out.push_back(it->second + num_special_);
             return;
@@ -248,7 +269,7 @@ class TekkenTokenizer {
             int32_t best_rank = std::numeric_limits<int32_t>::max();
             size_t best_idx = std::string::npos;
             for (size_t i = 0; i + 1 < parts.size(); ++i) {
-                std::string cand(chunk.data() + parts[i].pos, parts[i].len + parts[i + 1].len);
+                cand.assign(chunk.data() + parts[i].pos, parts[i].len + parts[i + 1].len);
                 auto f = bytes_to_rank_.find(cand);
                 if (f != bytes_to_rank_.end() && f->second < best_rank) {
                     best_rank = f->second;
@@ -260,12 +281,12 @@ class TekkenTokenizer {
             parts.erase(parts.begin() + (ptrdiff_t)(best_idx + 1));
         }
         for (const auto& pt : parts) {
-            std::string s(chunk.data() + pt.pos, pt.len);
-            auto f = bytes_to_rank_.find(s);
+            cand.assign(chunk.data() + pt.pos, pt.len);
+            auto f = bytes_to_rank_.find(cand);
             if (f != bytes_to_rank_.end()) {
                 out.push_back(f->second + num_special_);
             } else {
-                for (unsigned char b : s) {
+                for (unsigned char b : cand) {
                     if (byte_to_id_[b] >= 0) out.push_back(byte_to_id_[b]);
                 }
             }
@@ -334,7 +355,13 @@ public:
     int32_t bos_id() const { return 1; }
     int32_t eos_id() const { return 2; }
     int vocab_size() const { return vocab_size_; }
-    std::vector<std::string> pretokenize(const std::string& text) const { return pretokenize_chunks(text); }
+    std::vector<std::string> pretokenize(const std::string& text) const {
+        auto views = pretokenize_chunks(text);
+        std::vector<std::string> out;
+        out.reserve(views.size());
+        for (auto sv : views) out.emplace_back(sv.data(), sv.size());
+        return out;
+    }
 
     // Pre-tokenize text into word/punctuation/whitespace chunks and apply BPE.
     // Handles special tokens like [INST], [/INST], <s>, </s> verbatim.

@@ -177,6 +177,12 @@ public:
                   const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
                   std::string& err);
 
+    // High-level text generation from pre-tokenized IDs (avoids double tokenization in HTTP server).
+    bool generate_ids(const std::vector<int32_t>& ids,
+                      const GenerateParams& params,
+                      const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
+                      std::string& err);
+
     // Multimodal generation with a Pixtral Vision input image (requires opts.enable_vision = true).
     bool generate_with_image(const std::string& prompt,
                              const std::string& image_path,

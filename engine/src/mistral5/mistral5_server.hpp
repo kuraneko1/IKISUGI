@@ -183,45 +183,81 @@ inline std::string strip_think_blocks(const std::string& s) {
     return out;
 }
 
-inline std::string json_stringify(const JsonVal& v) {
+inline void json_escape_into(const std::string& s, std::string& o) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\b': o += "\\b"; break;
+            case '\f': o += "\\f"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    o += buf;
+                } else {
+                    o.push_back((char)c);
+                }
+        }
+    }
+}
+
+inline void json_stringify_into(const JsonVal& v, std::string& out) {
     switch (v.type) {
-        case JsonVal::J_NULL: return "null";
-        case JsonVal::J_BOOL: return v.b ? "true" : "false";
+        case JsonVal::J_NULL: out += "null"; return;
+        case JsonVal::J_BOOL: out += (v.b ? "true" : "false"); return;
         case JsonVal::J_NUM: {
             char buf[64];
-            if (!std::isfinite(v.num)) return "null";
+            if (!std::isfinite(v.num)) { out += "null"; return; }
             if (v.num == std::floor(v.num) && std::fabs(v.num) < 9007199254740992.0) {
                 std::snprintf(buf, sizeof(buf), "%lld", (long long)v.num);
             } else {
                 std::snprintf(buf, sizeof(buf), "%.17g", v.num);
             }
-            return buf;
+            out += buf;
+            return;
         }
-        case JsonVal::J_STR: return "\"" + json_escape(v.str) + "\"";
-        case JsonVal::J_ARR: {
-            std::string out = "[";
+        case JsonVal::J_STR:
+            out.push_back('"');
+            json_escape_into(v.str, out);
+            out.push_back('"');
+            return;
+        case JsonVal::J_ARR:
+            out.push_back('[');
             for (size_t i = 0; i < v.arr.size(); ++i) {
-                if (i > 0) out += ",";
-                out += json_stringify(v.arr[i]);
+                if (i > 0) out.push_back(',');
+                json_stringify_into(v.arr[i], out);
             }
-            out += "]";
-            return out;
-        }
+            out.push_back(']');
+            return;
         case JsonVal::J_OBJ: {
-            std::string out = "{";
-            std::vector<std::string> keys;
+            out.push_back('{');
+            std::vector<const std::string*> keys;
             keys.reserve(v.obj.size());
-            for (const auto& kv : v.obj) keys.push_back(kv.first);
-            std::sort(keys.begin(), keys.end());
+            for (const auto& kv : v.obj) keys.push_back(&kv.first);
+            std::sort(keys.begin(), keys.end(), [](const std::string* a, const std::string* b) { return *a < *b; });
             for (size_t i = 0; i < keys.size(); ++i) {
-                if (i > 0) out += ",";
-                out += "\"" + json_escape(keys[i]) + "\":" + json_stringify(v.obj.at(keys[i]));
+                if (i > 0) out.push_back(',');
+                out.push_back('"');
+                json_escape_into(*keys[i], out);
+                out += "\":";
+                json_stringify_into(v.obj.at(*keys[i]), out);
             }
-            out += "}";
-            return out;
+            out.push_back('}');
+            return;
         }
     }
-    return "null";
+    out += "null";
+}
+
+inline std::string json_stringify(const JsonVal& v) {
+    std::string out;
+    out.reserve(256);
+    json_stringify_into(v, out);
+    return out;
 }
 
 inline std::string make_tool_call_id() {
@@ -977,7 +1013,8 @@ inline int run_http_server(Mistral5Engine& engine,
             auto cleanup_img = [&]() {
                 if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
             };
-            const int prompt_tokens = (int)engine.encode(prompt, true).size();
+            const std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
+            const int prompt_tokens = (int)prompt_ids.size();
             std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
                          stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
                          (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0,
@@ -1037,7 +1074,7 @@ inline int run_http_server(Mistral5Engine& engine,
                 if (has_img) {
                     ok = engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
                 } else {
-                    ok = engine.generate(prompt, gp, cb, err);
+                    ok = engine.generate_ids(prompt_ids, gp, cb, err);
                 }
                 if (!send_failed) splitter.flush(emit_delta, emit_tool);
                 cleanup_img();
@@ -1067,8 +1104,8 @@ inline int run_http_server(Mistral5Engine& engine,
                 bool ok = has_img
                     ? engine.generate_with_image(prompt, img_tmp_path, gp,
                                                  [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
-                    : engine.generate(prompt, gp,
-                                      [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
+                    : engine.generate_ids(prompt_ids, gp,
+                                          [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
                 cleanup_img();
                 if (!ok) {
                     std::fprintf(stderr, "[mistral5] NONSTREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",

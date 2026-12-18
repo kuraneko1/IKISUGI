@@ -94,6 +94,21 @@ __global__ void embed_replicate_f32_kernel(float* __restrict__ R_out,
     }
 }
 
+// ---- 1b. Embed replicate directly from raw u16 (FP16 or BF16) rows [T, E] -> R[T, WR, E] (#57) ----
+template <bool IsF16>
+__global__ void embed_replicate_u16_kernel(float* __restrict__ R_out,
+                                           const uint16_t* __restrict__ emb_u16,
+                                           uint32_t T, uint32_t E, uint32_t WR) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || d >= E) return;
+    const uint16_t u = emb_u16[(uint64_t)t * E + d];
+    const float v = IsF16 ? __half2float(__ushort_as_half(u)) : __uint_as_float((uint32_t)u << 16);
+    for (uint32_t s = 0; s < WR; ++s) {
+        R_out[((uint64_t)t * WR + s) * E + d] = v;
+    }
+}
+
 // ---- 2. Wide Residual fused reader + RMSNorm ----
 __global__ void wr_read_rms_kernel(float* __restrict__ out,
                                    const float* __restrict__ R,
@@ -3506,6 +3521,39 @@ __global__ void mtp_concat_norm_kernel(float* __restrict__ out,
     const float inv_h = rsqrtf(block_sum(sh2, sh) / (float)E + eps);
     for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) {
         yt[d] = et[d] * inv_e * e_norm[d];
+        yt[E + d] = ht[d] * inv_h * h_norm[d];
+    }
+}
+
+// Raw u16 (FP16 or BF16) embedding variant of mtp_concat_norm_kernel (#57: halves H2D & skips CPU conversion)
+template <bool IsF16>
+__global__ void mtp_concat_norm_u16_kernel(float* __restrict__ out,
+                                           const uint16_t* __restrict__ emb_u16,
+                                           const float* __restrict__ hid,
+                                           const float* __restrict__ e_norm,
+                                           const float* __restrict__ h_norm,
+                                           uint32_t T, uint32_t E, float eps) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    __shared__ float sh[32];
+    const uint16_t* et = emb_u16 + (uint64_t)t * E;
+    const float* ht = hid + (uint64_t)t * E;
+    float* yt = out + (uint64_t)t * (2u * E);
+
+    float se = 0.0f, sh2 = 0.0f;
+    for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) {
+        const uint16_t u = et[d];
+        const float ev = IsF16 ? __half2float(__ushort_as_half(u)) : __uint_as_float((uint32_t)u << 16);
+        const float hv = ht[d];
+        se += ev * ev;
+        sh2 += hv * hv;
+    }
+    const float inv_e = rsqrtf(block_sum(se, sh) / (float)E + eps);
+    const float inv_h = rsqrtf(block_sum(sh2, sh) / (float)E + eps);
+    for (uint32_t d = threadIdx.x; d < E; d += blockDim.x) {
+        const uint16_t u = et[d];
+        const float ev = IsF16 ? __half2float(__ushort_as_half(u)) : __uint_as_float((uint32_t)u << 16);
+        yt[d] = ev * inv_e * e_norm[d];
         yt[E + d] = ht[d] * inv_h * h_norm[d];
     }
 }

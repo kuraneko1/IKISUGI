@@ -447,7 +447,6 @@ struct Mistral5Engine::Impl {
     std::vector<std::pair<int, int>> phase_tail_owner; // [phase_backup_cap] -> (mi, e)
     kernels::MoETile* d_moe_tiles[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     kernels::MoETile* h_moe_tiles_pin[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
-    __half* d_exp_w_f16 = nullptr;          // kept only for fallback (6 MiB)
     __half* d_moe_x_f16 = nullptr;          // [T * K, LD] gathered FP16 latent inputs
     __half* d_moe_h_f16 = nullptr;          // [kMaxHBatchRows, FE] FP16 intermediate after fused W1+SqReLU
     float* d_moe_y_f32 = nullptr;           // [T * K, LD] FP32 W2 outputs before weighted scatter
@@ -477,7 +476,7 @@ struct Mistral5Engine::Impl {
     BatchPtrs base_ptrs{};
 
     // Multi-checkpoint Prefix Cache (GDP recurrent state 30.19 MiB + MTP h per checkpoint)
-    static constexpr int kPrefixCkptInterval = 2048;
+    static constexpr int kPrefixCkptInterval = 4096;
     static constexpr size_t kMaxPrefixCkpts = 24;
     struct PrefixCheckpoint {
         int pos = 0;
@@ -489,6 +488,9 @@ struct Mistral5Engine::Impl {
     std::vector<int32_t> prefix_tokens;
     std::vector<PrefixCheckpoint> prefix_ckpts;
     int last_ckpt_pos = 0;
+    float* h_ckpt_pin = nullptr;            // Pinned staging buffer for async copy_stream prefix checkpoint D2H (#56)
+    cudaEvent_t ev_ckpt_ready[2] = {nullptr, nullptr};
+    cudaEvent_t ev_ckpt_done[2] = {nullptr, nullptr};
 
     // 2-GPU Layer-Split (Pipeline-Parallel) context: Stage 0 = blocks [0..split_block-1] + Vision,
     // Stage 1 = blocks [split_block..43] + LMHead + MTP. Only d_R [T, 3, 3072] crosses PCIe once!
@@ -516,7 +518,6 @@ struct Mistral5Engine::Impl {
         float* d_dsa_scores = nullptr;
         float* d_moe_h = nullptr;
         __half* d_moe_h_f16 = nullptr;
-        __half* d_exp_w_f16 = nullptr;
         int32_t* d_pos = nullptr;
         int32_t* d_moe_u_cnt = nullptr;
         int32_t* d_moe_u_slots = nullptr;
@@ -569,7 +570,7 @@ struct Mistral5Engine::Impl {
         st.h_moe_tok_idx_pin = h_moe_tok_idx_pin;
         st.h_moe_tok_w_pin = h_moe_tok_w_pin;
         st.d_dsa_scores = d_dsa_scores; st.d_moe_h = d_moe_h;
-        st.d_moe_h_f16 = d_moe_h_f16; st.d_exp_w_f16 = d_exp_w_f16; st.d_pos = d_pos;
+        st.d_moe_h_f16 = d_moe_h_f16; st.d_pos = d_pos;
         st.d_moe_u_cnt = d_moe_u_cnt; st.d_moe_u_slots = d_moe_u_slots;
         st.d_moe_u_tmask = d_moe_u_tmask; st.d_moe_u_tk = d_moe_u_tk;
         st.d_gpu_moe_cursors = d_gpu_moe_cursors; st.d_gpu_moe_tile_cnts = d_gpu_moe_tile_cnts;
@@ -608,7 +609,7 @@ struct Mistral5Engine::Impl {
         h_moe_tok_idx_pin = st.h_moe_tok_idx_pin;
         h_moe_tok_w_pin = st.h_moe_tok_w_pin;
         d_dsa_scores = st.d_dsa_scores; d_moe_h = st.d_moe_h;
-        d_moe_h_f16 = st.d_moe_h_f16; d_exp_w_f16 = st.d_exp_w_f16; d_pos = st.d_pos;
+        d_moe_h_f16 = st.d_moe_h_f16; d_pos = st.d_pos;
         d_moe_u_cnt = st.d_moe_u_cnt; d_moe_u_slots = st.d_moe_u_slots;
         d_moe_u_tmask = st.d_moe_u_tmask; d_moe_u_tk = st.d_moe_u_tk;
         d_gpu_moe_cursors = st.d_gpu_moe_cursors; d_gpu_moe_tile_cnts = st.d_gpu_moe_tile_cnts;
@@ -1424,20 +1425,8 @@ struct Mistral5Engine::Impl {
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
         if (!upload_f32_tensor(st, "norm.weight", d_out_norm, (size_t)E, err)) return false;
         if (!upload_f16_matrix(st, "output.weight", d_lm_head, (size_t)cfg.vocab_size * E, f16_scratch, err)) return false;
-        // Build INT8 Draft-only LMHead copy on Stage 1 when VRAM headroom allows (2x faster MTP Draft, 100% lossless via FP16 Verify!)
-        {
-            size_t lm_i8_bytes = (size_t)cfg.vocab_size * (size_t)E * sizeof(int8_t);
-            size_t free_b = 0, tot_b = 0;
-            cudaMemGetInfo(&free_b, &tot_b);
-            if (free_b > lm_i8_bytes + (size_t)26 * 1024 * 1024 * 1024ull) {
-                if (gpu_alloc(d_lm_head_i8, (size_t)cfg.vocab_size * E, err) &&
-                    gpu_alloc(d_lm_head_scale, (size_t)cfg.vocab_size, err)) {
-                    kernels::fp16_to_int8_rowwise_kernel<<<(uint32_t)cfg.vocab_size, 256, 0, stream>>>(
-                        d_lm_head_i8, d_lm_head_scale, d_lm_head, (uint32_t)cfg.vocab_size, (uint32_t)E);
-                    M5_CUDA_CHECK(cudaStreamSynchronize(stream));
-                }
-            }
-        }
+        // Note (#55): d_lm_head_i8 (769 MiB) allocation is deferred until after Step 5 d_expert_cache
+        // so Stage 1 achieves 100% VRAM expert residency (ram_slots == 0) even at 1M ctx!
 
         blocks.resize(cfg.blocks.size());
         for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
@@ -1787,29 +1776,46 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
             if (!gpu_alloc(d_idx_k_tmp, (size_t)T * ID, err)) return false;
             if (!gpu_alloc(d_idx_wi, (size_t)T * IH, err)) return false;
-            if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
             if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false;
-            if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
             if (!gpu_alloc(d_router_logits, (size_t)T * NE, err)) return false;
             if (!gpu_alloc(d_top_idx, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_top_slot, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_top_w, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_latent, (size_t)T * LD, err)) return false;
-            if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
             if (!gpu_alloc(d_routed_lat, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_routed_lat_n, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false;
-            if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;
+            // Issue #55: Allocate 96 MiB d_moe_h_f16 first; on 2-GPU (fixed T <= 1024, no Phase-Split slab),
+            // alias strictly disjoint buffers (d_ffn_h [0..48 MiB], d_dsa_scores [0..48 MiB], d_moe_h [0..16 MiB],
+            // d_x_f16 [48..72 MiB]) onto d_moe_h_f16 to reclaim 120 MiB/GPU!
+            if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
+            const size_t dsa_scores_bytes = (size_t)dsa_batch * (size_t)opts.max_ctx * sizeof(float);
+            const size_t ffn_h_bytes = (size_t)T * (size_t)FD * sizeof(float);
+            const size_t x_f16_bytes = (size_t)T * (size_t)FD * sizeof(__half);
+            const size_t moe_h_f16_bytes = (size_t)kMaxHBatchRows * (size_t)FE * sizeof(__half);
+            if (n_stages == 2 && ffn_h_bytes + x_f16_bytes <= moe_h_f16_bytes &&
+                moe_h_rows * (size_t)FE * sizeof(float) <= moe_h_f16_bytes) {
+                d_ffn_h = reinterpret_cast<float*>(d_moe_h_f16);
+                d_moe_h = reinterpret_cast<float*>(d_moe_h_f16);
+                d_x_f16 = d_moe_h_f16 + (ffn_h_bytes / sizeof(__half));
+                if (dsa_scores_bytes <= ffn_h_bytes) {
+                    d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
+                } else {
+                    if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                }
+            } else {
+                if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
+                if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
+                if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;
+            }
             if (!gpu_alloc(d_pos, 1, err, true)) return false;
             if (!gpu_alloc(d_moe_u_cnt, 1, err, true)) return false;
             if (!gpu_alloc(d_moe_u_slots, 64, err, true)) return false;
             if (!gpu_alloc(d_moe_u_tmask, 64, err, true)) return false;
             if (!gpu_alloc(d_moe_u_tk, 256, err, true)) return false;
-            const int n_pp_bufs = (n_stages == 2) ? 1 : kPpStageBufs;
             for (int b = 0; b < kPpStageBufs; ++b) {
-                if (b < n_pp_bufs) {
-                    if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
-                }
+                d_pp_stage[b] = nullptr; // Deferred until after Step 5 d_expert_cache (#55)
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_copy[b], cudaEventDisableTiming));
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pp_used[b], cudaEventDisableTiming));
                 pp_slot_used[b] = false;
@@ -1817,16 +1823,21 @@ struct Mistral5Engine::Impl {
             for (int ts = 0; ts < kPpStageBufs + 1; ++ts) {
                 if (!gpu_alloc(d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
             }
-            if (!gpu_alloc(d_exp_w_f16, (size_t)FE * LD, err)) return false;
             if (!gpu_alloc(d_moe_x_f16, (size_t)T * cfg.top_k * LD, err)) return false;
-            if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
             if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
             if (!gpu_alloc(d_moe_tok_idx, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_moe_tok_w, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_gpu_moe_cursors, (size_t)cfg.n_experts, err, true)) return false;
             if (!gpu_alloc(d_gpu_moe_tile_cnts, 4, err, true)) return false;
-            if (!gpu_alloc(d_row_exp, (size_t)kMaxSlabT + 8, err, true)) return false;
-            if (!gpu_alloc(d_moe_x_exp, (size_t)kMaxSlabT * cfg.top_k + 8, err, true)) return false;
+            if (opts.use_scaled_f16) {
+                if (!gpu_alloc(d_row_exp, (size_t)kMaxSlabT + 8, err, true)) return false;
+                if (!gpu_alloc(d_moe_x_exp, (size_t)kMaxSlabT * cfg.top_k + 8, err, true)) return false;
+            } else {
+                d_row_exp = nullptr;
+                d_moe_x_exp = nullptr;
+            }
+            M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_ckpt_ready[s], cudaEventDisableTiming));
+            M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_ckpt_done[s], cudaEventDisableTiming));
             if (!gpu_alloc(d_verify_state, 1, err, true)) return false;
             kernels::verify_init_kernel<<<1, 1, 0, stream>>>(d_verify_state);
             if (s == 0 && n_stages == 2) {
@@ -1915,6 +1926,45 @@ struct Mistral5Engine::Impl {
         }
         if (!switch_stage(0, err)) return false;
         ram_slots = total_experts - vram_slots;
+
+        // Issue #55: Allocate d_pp_stage only on stages with RAM overflow (saves 102 MiB/GPU when 100% VRAM-resident!)
+        const int n_pp_bufs_alloc = (n_stages == 2) ? 1 : kPpStageBufs;
+        for (int s = 0; s < n_stages; ++s) {
+            const int stage_total_exp = stage_moe_layers[s] * NE;
+            if (stages[s].vram_slots < stage_total_exp) {
+                if (!switch_stage(s, err)) return false;
+                for (int b = 0; b < n_pp_bufs_alloc; ++b) {
+                    if (!gpu_alloc(d_pp_stage[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+                }
+                save_stage_state(s);
+            }
+        }
+        // Issue #55: Deferred INT8 Draft LMHead (769 MiB) on Stage (n_stages - 1) ONLY if 100% experts fit in VRAM with headroom!
+        if (ram_slots == 0 && d_lm_head != nullptr) {
+            if (!switch_stage(n_stages - 1, err)) return false;
+            size_t lm_i8_bytes = (size_t)cfg.vocab_size * (size_t)E * sizeof(int8_t);
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            if (free_b > lm_i8_bytes + (512ull << 20)) {
+                if (gpu_alloc(d_lm_head_i8, (size_t)cfg.vocab_size * E, err) &&
+                    gpu_alloc(d_lm_head_scale, (size_t)cfg.vocab_size, err)) {
+                    kernels::fp16_to_int8_rowwise_kernel<<<(uint32_t)cfg.vocab_size, 256, 0, stream>>>(
+                        d_lm_head_i8, d_lm_head_scale, d_lm_head, (uint32_t)cfg.vocab_size, (uint32_t)E);
+                    M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+            }
+        }
+        // Issue #56: Pinned staging buffer for async copy_stream Prefix Checkpoint D2H (~30.2 MiB)
+        {
+            const int ht_ck = std::max(1, cfg.gdp_conv_kernel - 1);
+            const size_t per_l = (size_t)cfg.gdp_v_heads * cfg.gdp_qk_head_dim * cfg.gdp_v_head_dim
+                               + (size_t)ht_ck * QK_DIM
+                               + (size_t)ht_ck * NH * QK_DIM
+                               + (size_t)ht_ck * NH * V_DIM;
+            const size_t ck_floats = (size_t)cfg.n_gdp_layers * per_l + (size_t)E;
+            if (!pin_alloc(h_ckpt_pin, ck_floats, err)) return false;
+        }
+        if (!switch_stage(0, err)) return false;
 
         stats.vram_expert_cache_bytes = (size_t)vram_slots * expert_bytes;
         stats.vram_expert_slots = vram_slots;
@@ -2109,18 +2159,24 @@ struct Mistral5Engine::Impl {
             for (int s = 0; s < n_stages; ++s) {
                 if (!switch_stage(s, err)) return false;
                 const int n_slots = stages[s].vram_slots;
-                for (int sl = 0; sl < n_slots; sl += kPpStageSlots) {
-                    const int cnt = std::min(kPpStageSlots, n_slots - sl);
+                uint8_t* repack_buf = (d_pp_stage[0] != nullptr)
+                    ? d_pp_stage[0]
+                    : reinterpret_cast<uint8_t*>(d_moe_h_f16);
+                const int repack_batch = (d_pp_stage[0] != nullptr)
+                    ? kPpStageSlots
+                    : std::max(1, (int)(((size_t)kMaxHBatchRows * (size_t)FE * sizeof(__half)) / expert_bytes));
+                for (int sl = 0; sl < n_slots; sl += repack_batch) {
+                    const int cnt = std::min(repack_batch, n_slots - sl);
                     for (int i = 0; i < cnt; ++i) {
                         const uint8_t* src_e = d_expert_cache + (size_t)(sl + i) * expert_bytes;
-                        uint8_t* dst_e = d_pp_stage[0] + (size_t)i * expert_bytes;
+                        uint8_t* dst_e = repack_buf + (size_t)i * expert_bytes;
                         kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w1_blks + 255ull) / 256ull), 256u, 0, stream>>>(
                             dst_e, src_e, w1_blks);
                         kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w2_blks + 255ull) / 256ull), 256u, 0, stream>>>(
                             dst_e + w1_bytes, src_e + w1_bytes, w2_blks);
                     }
                     M5_CUDA_CHECK(cudaMemcpyAsync(
-                        d_expert_cache + (size_t)sl * expert_bytes, d_pp_stage[0],
+                        d_expert_cache + (size_t)sl * expert_bytes, repack_buf,
                         (size_t)cnt * expert_bytes, cudaMemcpyDeviceToDevice, stream));
                 }
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2522,23 +2578,38 @@ struct Mistral5Engine::Impl {
         PrefixCheckpoint cp;
         cp.pos = pos;
         cp.mtp_pos = mtp_pos;
-        cp.gdp_blob.resize((size_t)cfg.n_gdp_layers * per_layer);
+        const size_t total_gdp_floats = (size_t)cfg.n_gdp_layers * per_layer;
+        cp.gdp_blob.resize(total_gdp_floats);
+        // Issue #56: Async pinned D2H on copy_stream (overlaps PCIe D2H without stalling compute stream)
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
-            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            M5_CUDA_CHECK(cudaEventRecord(ev_ckpt_ready[s], stream));
+            M5_CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_ckpt_ready[s], 0));
         }
+        float* pin_base = h_ckpt_pin;
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
             if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
-            float* dst = cp.gdp_blob.data() + (size_t)i * per_layer;
-            M5_CUDA_CHECK(cudaMemcpy(dst, gdp_S[(size_t)i], s_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += s_el;
-            M5_CUDA_CHECK(cudaMemcpy(dst, gdp_q_hist[(size_t)i], qh_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += qh_el;
-            M5_CUDA_CHECK(cudaMemcpy(dst, gdp_k_hist[(size_t)i], kh_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += kh_el;
-            M5_CUDA_CHECK(cudaMemcpy(dst, gdp_v_hist[(size_t)i], vh_el * sizeof(float), cudaMemcpyDeviceToHost));
+            float* dst = pin_base + (size_t)i * per_layer;
+            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_S[(size_t)i], s_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += s_el;
+            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_q_hist[(size_t)i], qh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += qh_el;
+            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_k_hist[(size_t)i], kh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream)); dst += kh_el;
+            M5_CUDA_CHECK(cudaMemcpyAsync(dst, gdp_v_hist[(size_t)i], vh_el * sizeof(float), cudaMemcpyDeviceToHost, copy_stream));
         }
         if (mtp.loaded) {
             if (!switch_stage(n_stages - 1, err)) return false;
             cp.mtp_h.resize((size_t)cfg.dim);
-            M5_CUDA_CHECK(cudaMemcpy(cp.mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost));
+            M5_CUDA_CHECK(cudaMemcpyAsync(pin_base + total_gdp_floats, d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost, copy_stream));
+        }
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaEventRecord(ev_ckpt_done[s], copy_stream));
+        }
+        for (int s = 0; s < n_stages; ++s) {
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_ckpt_done[s]));
+        }
+        std::memcpy(cp.gdp_blob.data(), pin_base, total_gdp_floats * sizeof(float));
+        if (mtp.loaded) {
+            std::memcpy(cp.mtp_h.data(), pin_base + total_gdp_floats, (size_t)cfg.dim * sizeof(float));
         }
         if (!prefix_ckpts.empty() && prefix_ckpts.back().pos == cp.pos) {
             prefix_ckpts.back() = std::move(cp);
@@ -3021,30 +3092,52 @@ struct Mistral5Engine::Impl {
             emb_buf_idx ^= 1;
         }
         float* emb_host_buf = (use_emb_pipe && emb_slot == 1) ? h_emb_pin_alt : h_emb_pin;
-        for (int t = 0; t < T; ++t) {
-            int32_t id = toks[t];
-            float* dst = emb_host_buf + (size_t)t * E;
-            if (img_embeds && img_cursor && id == cfg.image_token_id && *img_cursor < img_embed_count) {
-                std::memcpy(dst, img_embeds + (size_t)(*img_cursor) * E, (size_t)E * sizeof(float));
-                ++(*img_cursor);
-            } else {
+        const bool raw_u16_emb = (img_embeds == nullptr);
+        if (raw_u16_emb) {
+            // Issue #57: Copy raw FP16/BF16 rows (halves H2D bandwidth 600 -> 300 MiB, skips CPU conversion!)
+            uint16_t* dst_u16 = reinterpret_cast<uint16_t*>(emb_host_buf);
+            for (int t = 0; t < T; ++t) {
+                int32_t id = toks[t];
                 if (id < 0 || id >= cfg.vocab_size) id = 0;
-                const uint16_t* row = h_tok_embd_bf16.data() + (size_t)id * E;
-                if (tok_embd_is_f16) {
-                    for (int d = 0; d < E; ++d) dst[d] = f16_bits_to_f32(row[d]);
+                std::memcpy(dst_u16 + (size_t)t * E, h_tok_embd_bf16.data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            }
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_x, dst_u16, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+        } else {
+            for (int t = 0; t < T; ++t) {
+                int32_t id = toks[t];
+                float* dst = emb_host_buf + (size_t)t * E;
+                if (img_embeds && img_cursor && id == cfg.image_token_id && *img_cursor < img_embed_count) {
+                    std::memcpy(dst, img_embeds + (size_t)(*img_cursor) * E, (size_t)E * sizeof(float));
+                    ++(*img_cursor);
                 } else {
-                    for (int d = 0; d < E; ++d) dst[d] = bf16_to_f32(row[d]);
+                    if (id < 0 || id >= cfg.vocab_size) id = 0;
+                    const uint16_t* row = h_tok_embd_bf16.data() + (size_t)id * E;
+                    if (tok_embd_is_f16) {
+                        for (int d = 0; d < E; ++d) dst[d] = f16_bits_to_f32(row[d]);
+                    } else {
+                        for (int d = 0; d < E; ++d) dst[d] = bf16_to_f32(row[d]);
+                    }
                 }
             }
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_x, emb_host_buf, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
-        M5_CUDA_CHECK(cudaMemcpyAsync(d_x, emb_host_buf, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
         if (use_emb_pipe) {
             M5_CUDA_CHECK(cudaEventRecord(ev_emb_done[emb_slot], stream));
             emb_buf_busy[emb_slot] = true;
         }
         if (!use_verify_graph) {
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
-            kernels::embed_replicate_f32_kernel<<<grid, 256, 0, stream>>>(d_R, d_x, (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+            if (raw_u16_emb) {
+                if (tok_embd_is_f16) {
+                    kernels::embed_replicate_u16_kernel<true><<<grid, 256, 0, stream>>>(
+                        d_R, reinterpret_cast<const uint16_t*>(d_x), (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+                } else {
+                    kernels::embed_replicate_u16_kernel<false><<<grid, 256, 0, stream>>>(
+                        d_R, reinterpret_cast<const uint16_t*>(d_x), (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+                }
+            } else {
+                kernels::embed_replicate_f32_kernel<<<grid, 256, 0, stream>>>(d_R, d_x, (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+            }
         }
 
         // Helper lambdas to emit mixer + FFN ops (used both directly and inside CUDA Graph capture).
@@ -3363,7 +3456,13 @@ struct Mistral5Engine::Impl {
             if (n_stages == 1 && !upload_gpu_verify_inputs()) return false;
             M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
-            kernels::embed_replicate_f32_kernel<<<grid, 256, 0, stream>>>(d_R, d_x, (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+            if (tok_embd_is_f16) {
+                kernels::embed_replicate_u16_kernel<true><<<grid, 256, 0, stream>>>(
+                    d_R, reinterpret_cast<const uint16_t*>(d_x), (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+            } else {
+                kernels::embed_replicate_u16_kernel<false><<<grid, 256, 0, stream>>>(
+                    d_R, reinterpret_cast<const uint16_t*>(d_x), (uint32_t)T, (uint32_t)E, (uint32_t)WR);
+            }
         }
 
         // 2. Execute all 44 physical blocks (with 1 single d_R handoff at split_block in 2-GPU mode!).
@@ -3803,21 +3902,57 @@ struct Mistral5Engine::Impl {
             mtp_emb_busy = false;
         }
         float* mtp_emb_host = use_mtp_buf ? h_mtp_emb_pin : h_emb_pin;
+        uint16_t* mtp_emb_u16 = reinterpret_cast<uint16_t*>(mtp_emb_host);
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
-            const uint16_t* row = h_tok_embd_bf16.data() + (size_t)id * E;
-            float* dst = mtp_emb_host + (size_t)t * E;
-            if (tok_embd_is_f16) {
-                for (int d = 0; d < E; ++d) dst[d] = f16_bits_to_f32(row[d]);
-            } else {
-                for (int d = 0; d < E; ++d) dst[d] = bf16_to_f32(row[d]);
-            }
+            std::memcpy(mtp_emb_u16 + (size_t)t * E, h_tok_embd_bf16.data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
         }
-        M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, mtp_emb_host, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, mtp_emb_u16, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         if (use_mtp_buf) {
             M5_CUDA_CHECK(cudaEventRecord(ev_mtp_emb_done, stream));
             mtp_emb_busy = true;
+        }
+
+        // Issue #65: Prefill KV-only fast path! When MTP only needs to populate its KV + DSA indexer caches
+        // (no next token, no hidden output, no logits), skip wq, DSA scoring/Top-K, attention, wo, router,
+        // shared expert, and all 512 routed experts (100% lossless because MTP attention is causal).
+        const bool kv_only_prefill = (!compute_next_tok && d_h_out == nullptr && draft_logits_out == nullptr && gpu_stoch_slot < 0);
+        if (kv_only_prefill) {
+            NvtxScope _nv_mkv("MTP_Prefill_KV_Only");
+            if (tok_embd_is_f16) {
+                kernels::mtp_concat_norm_u16_kernel<true><<<(uint32_t)T, 256, 0, stream>>>(
+                    d_mtp_cat, reinterpret_cast<const uint16_t*>(d_mtp_emb), d_h_in, mtp.norm_e, mtp.norm_h,
+                    (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+            } else {
+                kernels::mtp_concat_norm_u16_kernel<false><<<(uint32_t)T, 256, 0, stream>>>(
+                    d_mtp_cat, reinterpret_cast<const uint16_t*>(d_mtp_emb), d_h_in, mtp.norm_e, mtp.norm_h,
+                    (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+            }
+            if (!linear_fp16(d_mtp_res, mtp.linear, d_mtp_cat, T, E, 2 * E, err)) return false;
+            const auto& a = mtp.mqa;
+            kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+            if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err)) return false;
+            if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+            if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
+            if (opts.kv_q8) {
+                dim3 kvg((uint32_t)(KV_DIM / 32), (uint32_t)T);
+                kernels::kv_store_q8_kernel<<<kvg, 32u, 0, stream>>>(
+                    mtp_kv_k_q8, mtp_kv_k_s, mtp_kv_v_q8, mtp_kv_v_s,
+                    d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)start_mtp_pos, nullptr);
+                kernels::layernorm_to_q8_cache_kernel<<<(uint32_t)T, 128u, 0, stream>>>(
+                    mtp_idx_k_q8, mtp_idx_k_s, d_idx_k_tmp, a.idx_k_norm_w, a.idx_k_norm_b,
+                    (uint32_t)T, (uint32_t)ID, (uint32_t)start_mtp_pos, nullptr, cfg.dsa_norm_eps);
+            } else {
+                dim3 kvg((uint32_t)((KV_DIM + 255) / 256), (uint32_t)T);
+                kernels::kv_store_fp16_kernel<<<kvg, 256, 0, stream>>>(
+                    mtp_kv_k, mtp_kv_v, d_k, d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)start_mtp_pos, nullptr);
+                kernels::layernorm_to_fp16_cache_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                    mtp_idx_k, d_idx_k_tmp, a.idx_k_norm_w, a.idx_k_norm_b,
+                    (uint32_t)T, (uint32_t)ID, (uint32_t)start_mtp_pos, nullptr, cfg.dsa_norm_eps);
+            }
+            return true;
         }
 
         const bool mtp_need_dsa = (start_mtp_pos + T > cfg.dsa_top_k);
@@ -3868,8 +4003,15 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
         }
 
-        kernels::mtp_concat_norm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-            d_mtp_cat, d_mtp_emb, d_h_in, mtp.norm_e, mtp.norm_h, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+        if (tok_embd_is_f16) {
+            kernels::mtp_concat_norm_u16_kernel<true><<<(uint32_t)T, 256, 0, stream>>>(
+                d_mtp_cat, reinterpret_cast<const uint16_t*>(d_mtp_emb), d_h_in, mtp.norm_e, mtp.norm_h,
+                (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+        } else {
+            kernels::mtp_concat_norm_u16_kernel<false><<<(uint32_t)T, 256, 0, stream>>>(
+                d_mtp_cat, reinterpret_cast<const uint16_t*>(d_mtp_emb), d_h_in, mtp.norm_e, mtp.norm_h,
+                (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+        }
         if (!linear_fp16(d_mtp_res, mtp.linear, d_mtp_cat, T, E, 2 * E, err)) return false;
 
         // 2. Shortcut MoE early routing (reads d_mtp_res BEFORE attention!)
@@ -4942,7 +5084,13 @@ bool Mistral5Engine::generate(const std::string& prompt,
                               const GenerateParams& params,
                               const std::function<void(int32_t, const std::string&)>& on_token,
                               std::string& err) {
-    auto ids = impl_->tokenizer.encode(prompt, true);
+    return generate_ids(impl_->tokenizer.encode(prompt, true), params, on_token, err);
+}
+
+bool Mistral5Engine::generate_ids(const std::vector<int32_t>& ids,
+                                  const GenerateParams& params,
+                                  const std::function<void(int32_t, const std::string&)>& on_token,
+                                  std::string& err) {
     std::vector<float> logits;
     const bool sync_mtp = (params.use_mtp && impl_->mtp.loaded && params.max_tokens > 1);
 
