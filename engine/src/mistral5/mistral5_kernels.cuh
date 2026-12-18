@@ -7772,10 +7772,15 @@ __global__ void attn_nope_mqa_q8_sparse_wmma_kernel(float* __restrict__ out,
 //  - 8 warps/SM (2 per scheduler) instead of 4, doubling copy/rescale/PV parallelism and hiding latency
 //  - V copy overlapped with softmax (both run between QK and the next barrier)
 //  - padded sS/sO strides to cut WMMA shared-memory bank conflicts
+template <bool UseQ8>
 __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
                                                         const float* __restrict__ q,
                                                         const __half* __restrict__ k16,
                                                         const __half* __restrict__ v16,
+                                                        const int8_t* __restrict__ kv_k_q8,
+                                                        const __half* __restrict__ kv_k_s,
+                                                        const int8_t* __restrict__ kv_v_q8,
+                                                        const __half* __restrict__ kv_v_s,
                                                         const int32_t* __restrict__ sel,
                                                         uint32_t T, uint32_t pos0,
                                                         uint32_t dsa_top_k) {
@@ -7832,9 +7837,27 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
             }
             uint4* d4 = reinterpret_cast<uint4*>(&sKV[r][d0]);
             if (kp >= 0) {
-                const uint4* s4 = reinterpret_cast<const uint4*>(k16 + (uint64_t)kp * 256u + d0);
-                uint4 v0 = __ldg(s4 + 0), v1 = __ldg(s4 + 1), v2 = __ldg(s4 + 2), v3 = __ldg(s4 + 3);
-                d4[0] = v0; d4[1] = v1; d4[2] = v2; d4[3] = v3;
+                if constexpr (UseQ8) {
+                    // Issue #145: dequantize only the selected row, bit-identical to kv_dequant_q8_to_f16_kernel
+                    // (__hmul2(__floats2half2_rn(int8, int8), half2(scale)), no clamp).
+                    const uint64_t row_off = (uint64_t)kp * 256u + d0;
+                    const __half2 ks2 = __half2half2(__ldg(kv_k_s + (uint64_t)kp * 8u + (d0 >> 5)));
+                    #pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(kv_k_q8 + row_off + (uint32_t)(sub * 8)));
+                        const int8_t* qb = reinterpret_cast<const int8_t*>(&qv);
+                        __half2 hk[4];
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            hk[k] = __hmul2(__floats2half2_rn((float)qb[2 * k], (float)qb[2 * k + 1]), ks2);
+                        }
+                        d4[sub] = *reinterpret_cast<const uint4*>(hk);
+                    }
+                } else {
+                    const uint4* s4 = reinterpret_cast<const uint4*>(k16 + (uint64_t)kp * 256u + d0);
+                    uint4 v0 = __ldg(s4 + 0), v1 = __ldg(s4 + 1), v2 = __ldg(s4 + 2), v3 = __ldg(s4 + 3);
+                    d4[0] = v0; d4[1] = v1; d4[2] = v2; d4[3] = v3;
+                }
             } else {
                 uint4 z = make_uint4(0u, 0u, 0u, 0u);
                 d4[0] = z; d4[1] = z; d4[2] = z; d4[3] = z;
@@ -7890,7 +7913,19 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
                 const int32_t kp = s_kp[r];
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (kp >= 0) {
-                    v = __ldg(reinterpret_cast<const uint4*>(v16 + (uint64_t)kp * 256u + (c << 3)));
+                    if constexpr (UseQ8) {
+                        const __half2 vs2 = __half2half2(__ldg(kv_v_s + (uint64_t)kp * 8u + (c >> 2)));
+                        const uint2 qv = __ldg(reinterpret_cast<const uint2*>(kv_v_q8 + (uint64_t)kp * 256u + (c << 3)));
+                        const int8_t* qb = reinterpret_cast<const int8_t*>(&qv);
+                        __half2 hv[4];
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            hv[k] = __hmul2(__floats2half2_rn((float)qb[2 * k], (float)qb[2 * k + 1]), vs2);
+                        }
+                        v = *reinterpret_cast<const uint4*>(hv);
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(v16 + (uint64_t)kp * 256u + (c << 3)));
+                    }
                 }
                 *reinterpret_cast<uint4*>(&sKV[r][c << 3]) = v;
             }

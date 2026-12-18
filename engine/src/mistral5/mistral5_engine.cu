@@ -4605,15 +4605,26 @@ struct Mistral5Engine::Impl {
                     const bool prefill_16h = (T >= 16 && cfg.head_dim == 256 && cfg.n_heads == 16 &&
                                               cfg.n_kv_heads == 1 && pos_dev == nullptr);
                     if (prefill_16h && (size_t)seq_max <= scratch_tokens) {
-                        // Pre-dequantize KV prefix once into the free d_dsa_scores scratch (FP16 K + V) and run
-                        // attention directly on FP16 with coalesced uint4 copies (no per-tile Q8 dequant).
-                        __half* k16 = reinterpret_cast<__half*>(d_dsa_scores);
-                        __half* v16 = k16 + (size_t)seq_max * 256u;
-                        kernels::kv_dequant_q8_to_f16_kernel<<<(seq_max + 7u) / 8u, 256u, 0, stream>>>(
-                            k16, v16, kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
-                            kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai], seq_max);
-                        kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<<<(uint32_t)T, 256u, 0, stream>>>(
-                            d_k, d_q, k16, v16, sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                        // Issue #145: sparse prefill dequantizes only the selected rows inside the attention kernel
+                        // (bit-identical __hmul2 dequant), skipping the full-prefix pre-dequant pass.
+                        if (sel_ptr != nullptr) {
+                            kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<true><<<(uint32_t)T, 256u, 0, stream>>>(
+                                d_k, d_q, nullptr, nullptr,
+                                kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
+                                kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai],
+                                sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                        } else {
+                            // Pre-dequantize KV prefix once into the free d_dsa_scores scratch (FP16 K + V) and run
+                            // attention directly on FP16 with coalesced uint4 copies (no per-tile Q8 dequant).
+                            __half* k16 = reinterpret_cast<__half*>(d_dsa_scores);
+                            __half* v16 = k16 + (size_t)seq_max * 256u;
+                            kernels::kv_dequant_q8_to_f16_kernel<<<(seq_max + 7u) / 8u, 256u, 0, stream>>>(
+                                k16, v16, kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
+                                kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai], seq_max);
+                            kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<false><<<(uint32_t)T, 256u, 0, stream>>>(
+                                d_k, d_q, k16, v16, nullptr, nullptr, nullptr, nullptr,
+                                sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                        }
                     } else if (T >= 64 && cfg.head_dim == 256 && sel_ptr == nullptr && pos_dev == nullptr) {
                         dim3 ag((uint32_t)cfg.n_heads, (uint32_t)((T + 15) / 16));
                         kernels::attn_nope_mqa_q8_wmma_prefill_kernel<<<ag, 128u, 0, stream>>>(
