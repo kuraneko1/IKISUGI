@@ -294,12 +294,46 @@ class TekkenTokenizer {
         }
     }
 
+    static constexpr int kMaxVocabSize = 1 << 20;
+
+    static bool read_config_int(const JsonVal& cfg, const char* key, int def, int& out) {
+        if (!cfg.has(key)) { out = def; return true; }
+        const JsonVal& v = cfg[key];
+        if (v.type != JsonVal::J_NUM || !(v.num >= 0.0) ||
+            !(v.num <= (double)std::numeric_limits<int>::max())) return false;
+        int iv = (int)v.num;
+        if ((double)iv != v.num) return false;
+        out = iv;
+        return true;
+    }
+
 public:
-    bool load_from_json(const JsonVal& root) {
+    bool load_from_json(const JsonVal& root, std::string& err) {
+        int num_special = 1000;
+        int vocab_size = 262144;
         if (root.has("config")) {
-            num_special_ = root["config"]["default_num_special_tokens"].as_int(1000);
-            vocab_size_ = root["config"]["default_vocab_size"].as_int(262144);
+            const JsonVal& cfg = root["config"];
+            if (cfg.type != JsonVal::J_OBJ) {
+                err = "tekken.json: config must be an object";
+                return false;
+            }
+            if (!read_config_int(cfg, "default_num_special_tokens", 1000, num_special)) {
+                err = "tekken.json: invalid config.default_num_special_tokens";
+                return false;
+            }
+            if (!read_config_int(cfg, "default_vocab_size", 262144, vocab_size)) {
+                err = "tekken.json: invalid config.default_vocab_size";
+                return false;
+            }
         }
+        if (num_special < 0 || vocab_size <= 0 || num_special > vocab_size ||
+            vocab_size > kMaxVocabSize) {
+            err = "tekken.json: invalid tokenizer vocab metadata (num_special=" +
+                  std::to_string(num_special) + ", vocab_size=" + std::to_string(vocab_size) + ")";
+            return false;
+        }
+        num_special_ = num_special;
+        vocab_size_ = vocab_size;
         id_to_bytes_.assign((size_t)vocab_size_, "");
         bytes_to_rank_.clear();
         bytes_to_rank_.reserve((size_t)vocab_size_);
@@ -311,7 +345,7 @@ public:
             for (const auto& sp : root["special_tokens"].arr) {
                 int rank = sp["rank"].as_int(-1);
                 std::string tok = sp["token_str"].as_str();
-                if (rank >= 0 && rank < num_special_) {
+                if (rank >= 0 && rank < num_special_ && rank < (int)id_to_bytes_.size()) {
                     id_to_bytes_[(size_t)rank] = tok;
                     if (!tok.empty()) special_to_id_[tok] = rank;
                 }
@@ -320,15 +354,16 @@ public:
         if (root.has("vocab")) {
             for (const auto& v : root["vocab"].arr) {
                 int rank = v["rank"].as_int(-1);
-                int id = rank + num_special_;
-                if (rank < 0 || id >= vocab_size_) continue;
+                if (rank < 0) continue;
+                long long id = (long long)rank + (long long)num_special_;
+                if (id < 0 || id >= vocab_size_) continue;
                 std::string raw = b64_decode(v["token_bytes"].as_str());
                 id_to_bytes_[(size_t)id] = raw;
                 if (bytes_to_rank_.find(raw) == bytes_to_rank_.end()) {
                     bytes_to_rank_.emplace(raw, rank);
                 }
                 if (raw.size() == 1) {
-                    byte_to_id_[(unsigned char)raw[0]] = id;
+                    byte_to_id_[(unsigned char)raw[0]] = (int32_t)id;
                 }
             }
         }
@@ -344,13 +379,13 @@ public:
     bool load(const std::string& tekken_path, std::string& err) {
         JsonVal root;
         if (!parse_json_file(tekken_path, root, err)) return false;
-        return load_from_json(root);
+        return load_from_json(root, err);
     }
 
     bool load_from_string(const std::string& json_str, std::string& err) {
         JsonVal root;
         if (!parse_json_string(json_str, root)) { err = "failed to parse tekken_json from GGUF"; return false; }
-        return load_from_json(root);
+        return load_from_json(root, err);
     }
 
     int32_t bos_id() const { return 1; }
