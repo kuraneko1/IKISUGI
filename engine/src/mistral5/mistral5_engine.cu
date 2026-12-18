@@ -2814,6 +2814,17 @@ struct Mistral5Engine::Impl {
             }
             prefill_gpipe_chunk = chunk;
         }
+        // Issue #131: opt-in smaller base activation workspace for 2-GPU layer-split. Tying the
+        // workspace/prefill chunk T to the actual configured chunk shrinks the T*T-sized activation
+        // buffers (default 2048 unchanged).
+        int workspace_tokens_opt = 0;
+        if (!read_env_int_strict("STRATA_WORKSPACE_TOKENS", 0, 2048, workspace_tokens_opt, err)) return false;
+        if (workspace_tokens_opt != 0 &&
+            (workspace_tokens_opt < 64 || (workspace_tokens_opt % 64) != 0)) {
+            err = "invalid STRATA_WORKSPACE_TOKENS=" + std::to_string(workspace_tokens_opt) +
+                  " (expected 0 or 64..2048 in multiples of 64)";
+            return false;
+        }
         if (const char* e = std::getenv("STRATA_GEMV_1R")) gemv_1r_mode = std::atoi(e);
         if (const char* e = std::getenv("STRATA_INT8_VERIFY")) verify_int8_lm = (std::atoi(e) != 0);
         auto t0 = std::chrono::steady_clock::now();
@@ -2821,6 +2832,18 @@ struct Mistral5Engine::Impl {
         const bool allow_any_gpu = (std::getenv("STRATA_ALLOW_ANY_GPU") != nullptr &&
                                     std::getenv("STRATA_ALLOW_ANY_GPU")[0] == '1');
         n_stages = (opts.gpu2_id >= 0 && opts.gpu2_id != opts.gpu_id) ? 2 : 1;
+        if (workspace_tokens_opt > 0) {
+            if (n_stages != 2 || opts.tp_size == 2) {
+                err = "STRATA_WORKSPACE_TOKENS is an opt-in 2-GPU layer-split workspace cap (not TP=2 / 1-GPU)";
+                return false;
+            }
+            max_batch_T = std::min(kBaseBatchT, workspace_tokens_opt);
+            if (opts.verbose) {
+                std::fprintf(stderr,
+                    "[mistral5] Workspace cap active: max_batch_T=%d (STRATA_WORKSPACE_TOKENS, Issue #131 opt-in)\n",
+                    max_batch_T);
+            }
+        }
         stages[0].gpu_id = opts.gpu_id;
         stages[1].gpu_id = (n_stages == 2) ? opts.gpu2_id : opts.gpu_id;
         active_stage = 0;
