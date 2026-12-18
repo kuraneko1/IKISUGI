@@ -332,6 +332,39 @@ __global__ void layernorm_kernel(float* __restrict__ out,
     __shared__ float sh[32];
     const float* xt = x + (uint64_t)t * D;
     float* yt = out + (uint64_t)t * D;
+    // Issue #184: keep each thread's strided row values in registers across mean/var/write.
+    // The strided element assignment and summation order are unchanged, so mean/var and output stay bit-identical.
+    if (blockDim.x == 256u && D <= 3072u) {
+        float v[12];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            const uint32_t d = threadIdx.x + k * 256u;
+            v[k] = (d < D) ? xt[d] : 0.0f;
+        }
+        float s1 = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            const uint32_t d = threadIdx.x + k * 256u;
+            if (d < D) s1 += v[k];
+        }
+        const float mean = block_sum(s1, sh) / (float)D;
+        float s2 = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            const uint32_t d = threadIdx.x + k * 256u;
+            if (d < D) {
+                const float diff = v[k] - mean;
+                s2 += diff * diff;
+            }
+        }
+        const float inv = rsqrtf(block_sum(s2, sh) / (float)D + eps);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 12u; ++k) {
+            const uint32_t d = threadIdx.x + k * 256u;
+            if (d < D) yt[d] = (v[k] - mean) * inv * g[d] + b[d];
+        }
+        return;
+    }
     float s1 = 0.0f;
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) s1 += xt[d];
     const float mean = block_sum(s1, sh) / (float)D;
