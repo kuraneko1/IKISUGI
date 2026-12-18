@@ -150,6 +150,7 @@ static void launch_dsa_scores_prefill_persist(float* scores, const float* qi, co
 } while (0)
 
 struct GdpWeights {
+    __half* w_qkvg = nullptr;   // Fused [QK + NH*QK + NH*V + V + VH + NH*VH, E] contiguous FP16
     __half* wq = nullptr;       // [3072, 3072]
     __half* wk = nullptr;       // [9216, 3072]
     __half* wv = nullptr;       // [4608, 3072]
@@ -465,6 +466,7 @@ struct Mistral5Engine::Impl {
     cudaEvent_t ev_aux_dep = nullptr;
     cudaEvent_t ev_aux_done = nullptr;
     bool moe_overlap_enabled = true;
+    bool alias_2gpu_active = false;
     cublasHandle_t cublas = nullptr;
     std::unique_ptr<Mxfp4CpuPool> cpu_pool;
 
@@ -1338,7 +1340,9 @@ struct Mistral5Engine::Impl {
                 return false;
             }
         }
-        if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
+        if (!d_ptr) {
+            if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
+        }
         M5_CUDA_CHECK(cudaMemcpy(d_ptr, host_scratch.data(), expected_elems * sizeof(__half), cudaMemcpyHostToDevice));
         stats.vram_dense_bytes += expected_elems * sizeof(__half);
         return true;
@@ -2180,6 +2184,17 @@ struct Mistral5Engine::Impl {
             }
             if (spec.mixer == 'M') {
                 auto& g = bw.gdp;
+                const size_t qkvg_rows = (size_t)(NH * QK_DIM) + (size_t)(NH * V_DIM)
+                                       + (size_t)QK_DIM + (size_t)V_DIM + (size_t)cfg.gdp_v_heads + (size_t)(NH * cfg.gdp_v_heads);
+                if (!gpu_alloc(g.w_qkvg, qkvg_rows * (size_t)E, err)) return false;
+                __half* p = g.w_qkvg;
+                // Layout: [wk (9216), wv (4608)] (13824 rows = 108 MiB) + [wq (3072), wo_gate (1536), w_decay (24), w_beta (72)] (4704 rows = 36.75 MiB)
+                g.wk = p;      p += (size_t)(NH * QK_DIM) * E;
+                g.wv = p;      p += (size_t)(NH * V_DIM) * E;
+                g.wq = p;      p += (size_t)QK_DIM * E;
+                g.wo_gate = p; p += (size_t)V_DIM * E;
+                g.w_decay = p; p += (size_t)cfg.gdp_v_heads * E;
+                g.w_beta = p;
                 if (!upload_f16_matrix(st, lp + ".attention.wq.weight", g.wq, (size_t)QK_DIM * E, f16_scratch, err)) return false;
                 if (!upload_f16_matrix(st, lp + ".attention.wk.weight", g.wk, (size_t)(NH * QK_DIM) * E, f16_scratch, err)) return false;
                 if (!upload_f16_matrix(st, lp + ".attention.wv.weight", g.wv, (size_t)(NH * V_DIM) * E, f16_scratch, err)) return false;
@@ -2580,16 +2595,36 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
                 stages[active_stage].d_R_base = d_R;
             }
-            if (!gpu_alloc(d_x, (size_t)T * E, err)) return false;
-            if (!ws_alias) { if (!gpu_alloc(d_rx, (size_t)T * E, err)) return false; }
+            const size_t dsa_scores_bytes = (size_t)dsa_batch * (size_t)opts.max_ctx * sizeof(float);
+            const size_t q_bytes = (size_t)T * (size_t)std::max(Q_DIM, QK_DIM) * sizeof(float);
+            const size_t qgdb_dim_chk = (size_t)QK_DIM + (size_t)V_DIM + (size_t)cfg.gdp_v_heads + (size_t)(NH * cfg.gdp_v_heads);
+            const bool alias_2gpu = (n_stages == 2 && !ws_alias &&
+                                     ffn_h_bytes + x_f16_bytes <= moe_h_f16_bytes &&
+                                     dsa_scores_bytes + q_bytes + x_f16_bytes <= moe_h_f16_bytes &&
+                                     moe_h_rows * (size_t)FE * sizeof(float) <= moe_h_f16_bytes &&
+                                     qgdb_dim_chk <= (size_t)(NH * QK_DIM - QK_DIM) &&
+                                     (size_t)FE * 6u <= (size_t)(NH * QK_DIM) * 4u &&
+                                     (size_t)(NH * QK_DIM) >= (size_t)(E + cfg.dsa_top_k + IH * ID + E) &&
+                                     (size_t)(NH * V_DIM) >= (size_t)E);
+            if (alias_2gpu) alias_2gpu_active = true;
+            if (!alias_2gpu) {
+                if (!gpu_alloc(d_x, (size_t)T * E, err)) return false;
+            }
+            if (!ws_alias && !alias_2gpu) { if (!gpu_alloc(d_rx, (size_t)T * E, err)) return false; }
             if (!gpu_alloc(d_sx, (size_t)T * E, err)) return false;
             if (!gpu_alloc(d_u, (size_t)T * E, err)) return false;
             if (!gpu_alloc(d_u2, (size_t)T * E, err)) return false;
-            if (!gpu_alloc(d_q, (size_t)T * std::max(Q_DIM, QK_DIM), err)) return false;
+            if (!alias_2gpu) {
+                if (!gpu_alloc(d_q, (size_t)T * std::max(Q_DIM, QK_DIM), err)) return false;
+            }
             if (!gpu_alloc(d_k, (size_t)T * (NH * QK_DIM), err)) return false;
-            if (!gpu_alloc(d_v, (size_t)T * (NH * V_DIM), err)) return false;
+            if (!alias_2gpu) {
+                if (!gpu_alloc(d_v, (size_t)T * (NH * V_DIM), err)) return false;
+            }
             if (!ws_alias) {
-                if (!gpu_alloc(d_qc, (size_t)T * QK_DIM, err)) return false;
+                if (!alias_2gpu) {
+                    if (!gpu_alloc(d_qc, (size_t)T * QK_DIM, err)) return false;
+                }
                 if (!gpu_alloc(d_kc, (size_t)T * (NH * QK_DIM), err)) return false;
                 if (!gpu_alloc(d_vc, (size_t)T * (NH * V_DIM), err)) return false;
             }
@@ -2597,15 +2632,12 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_beta, (size_t)T * (NH * cfg.gdp_v_heads), err)) return false;
             if (!ws_alias) {
                 if (!gpu_alloc(d_gate, (size_t)T * V_DIM, err)) return false;
-                if (!gpu_alloc(d_gdp_o, (size_t)T * V_DIM, err)) return false;
-                if (!gpu_alloc(d_gdp_on, (size_t)T * V_DIM, err)) return false;
+                if (!alias_2gpu) {
+                    if (!gpu_alloc(d_gdp_o, (size_t)T * V_DIM, err)) return false;
+                    if (!gpu_alloc(d_gdp_on, (size_t)T * V_DIM, err)) return false;
+                }
             }
-            if (n_stages == 2 && !ws_alias) {
-                // GDP and MQA never coexist in the same block (100% disjoint even with routed_stream overlap) -> +48 MiB/GPU!
-                d_idx_qn = d_vc;                              // [T, 3072] == [T, 2*1536]
-                d_dsa_sel = reinterpret_cast<int32_t*>(d_kc); // [T, 2048] == [T, 2*1024]
-                d_idx_qi = d_gate;                            // [T, 1024] <= [T, 1536]
-            } else {
+            if (!alias_2gpu) {
                 if (!gpu_alloc(d_idx_qn, (size_t)T * E, err)) return false;
                 if (!gpu_alloc(d_idx_qi, (size_t)T * IH * ID, err)) return false;
                 if (!ws_alias) { if (!gpu_alloc(d_dsa_sel, (size_t)T * cfg.dsa_top_k, err)) return false; }
@@ -2619,17 +2651,16 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_latent, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_routed_lat, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_routed_lat_n, (size_t)T * LD, err)) return false;
-            if (!ws_alias) { if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false; }
+            if (!ws_alias && !alias_2gpu) { if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false; }
             // Issue #55: Allocate 96 MiB d_moe_h_f16 first; on 2-GPU (fixed T <= 1024, no Phase-Split slab),
             // alias strictly disjoint buffers (d_ffn_h [0..48 MiB], d_dsa_scores [0..48 MiB], d_moe_h [0..16 MiB],
             // d_x_f16 [48..72 MiB]) onto d_moe_h_f16 to reclaim 120 MiB/GPU!
             if (!gpu_alloc(d_moe_h_f16, (size_t)kMaxHBatchRows * FE, err)) return false;
-            const size_t dsa_scores_bytes = (size_t)dsa_batch * (size_t)opts.max_ctx * sizeof(float);
             if (n_stages == 2 && ffn_h_bytes + x_f16_bytes <= moe_h_f16_bytes &&
                 moe_h_rows * (size_t)FE * sizeof(float) <= moe_h_f16_bytes) {
                 d_ffn_h = reinterpret_cast<float*>(d_moe_h_f16);
                 d_moe_h = reinterpret_cast<float*>(d_moe_h_f16);
-                d_x_f16 = d_moe_h_f16 + (ffn_h_bytes / sizeof(__half));
+                d_x_f16 = d_moe_h_f16 + ((moe_h_f16_bytes - x_f16_bytes) / sizeof(__half)); // top 48 MiB -> leaves 112 MiB [0..112 MiB)!
                 if (dsa_scores_bytes <= ffn_h_bytes) {
                     d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
                 } else {
@@ -2666,6 +2697,24 @@ struct Mistral5Engine::Impl {
             }
             if (!ws_alias) { if (!gpu_alloc(d_moe_x_f16, (size_t)T * cfg.top_k * LD, err)) return false; }
             if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
+            if (alias_2gpu) {
+                // Disjoint aux-stream-safe aliasing (+194 MiB Stage 1 / +170 MiB Stage 0):
+                // d_k (72 MiB) is the private aux_stream scratchpad (NEVER touches d_moe_h_f16 / d_moe_y_f32!).
+                // Enables 100.0% VRAM experts + 408 MiB MXFP4 Draft LMHead + >=46 MiB CUDA Graph headroom + full aux_stream overlap!
+                uint8_t* mh = reinterpret_cast<uint8_t*>(d_moe_h_f16);
+                d_x      = d_u;                                             // [0..24 MiB) (d_x dead before d_u written)
+                d_rx     = d_u2;                                            // [0..24 MiB) (d_rx dead before ev_aux_dep; d_u2 written at end of aux_stream)
+                d_q      = reinterpret_cast<float*>(mh + dsa_scores_bytes); // [64..96 MiB) (MQA & GDP T<16 only; NEVER touched by aux_stream!)
+                d_v      = d_k + (size_t)T * std::max(Q_DIM, QK_DIM);       // d_k[32..36 MiB) (MQA [T,256] or GDP T<16)
+                d_qc     = d_k + (size_t)T * (NH * QK_DIM - QK_DIM);        // d_k[48..72 MiB) (GDP-only, disjoint from d_k[0..36.75 MiB) qgdb & d_gdp_o/on!)
+                d_gdp_o  = d_k;                                             // d_k[0..12 MiB) (GDP-only, after conv1d)
+                d_gdp_on = d_k + (size_t)T * V_DIM;                         // d_k[12..24 MiB) (GDP-only, after conv1d)
+                d_cpu_lat_sum = d_moe_y_f32;                                // unused when 100% VRAM resident
+                // MQA-only buffers [48 MiB total] aliased onto GDP-only d_kc (72 MiB), leaving [48..72 MiB) for d_mtp_h!
+                d_idx_qn  = d_kc;                                           // [0..24 MiB)
+                d_dsa_sel = reinterpret_cast<int32_t*>(d_kc + (size_t)T * E); // [24..40 MiB)
+                d_idx_qi  = d_kc + (size_t)T * E + (size_t)T * cfg.dsa_top_k; // [40..48 MiB)
+            }
             if (ws_alias) {
                 uint8_t* my = reinterpret_cast<uint8_t*>(d_moe_y_f32);
                 d_cpu_lat_sum = reinterpret_cast<float*>(my + off_cpu_lat);
@@ -2709,7 +2758,13 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_argmax_best_v, (size_t)mtp_max_verify, err, true)) return false;
                 if (!gpu_alloc(d_argmax_conf_parts, 16, err)) return false;
                 if (mtp.loaded) {
-                    if (!ws_alias) { if (!gpu_alloc(d_mtp_h, (size_t)T * E, err)) return false; }
+                    if (!ws_alias) {
+                        if (alias_2gpu) {
+                            d_mtp_h = d_kc + (size_t)T * (E + cfg.dsa_top_k + IH * ID); // d_kc[48..72 MiB)
+                        } else {
+                            if (!gpu_alloc(d_mtp_h, (size_t)T * E, err)) return false;
+                        }
+                    }
                     if (!gpu_alloc(d_mtp_h_next, (size_t)E, err)) return false;
                     if (!ws_alias) {
                         if (n_stages == 2) {
@@ -2717,7 +2772,9 @@ struct Mistral5Engine::Impl {
                             // the bottom 80 KiB of 160 MiB d_moe_h_f16 (Prefill KV-only skips MoE) -> +84 MiB!
                             if (!gpu_alloc(d_mtp_emb, (size_t)T * E / 2, err)) return false;
                             d_mtp_cat = d_moe_y_f32;
-                            d_mtp_res = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_moe_h_f16) + moe_h_f16_bytes - (size_t)T * E * sizeof(float));
+                            d_mtp_res = alias_2gpu
+                                ? d_vc
+                                : reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_moe_h_f16) + moe_h_f16_bytes - x_f16_bytes - (size_t)T * E * sizeof(float));
                         } else {
                             if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
                             if (!gpu_alloc(d_mtp_cat, (size_t)T * 2 * E, err)) return false;
@@ -2840,7 +2897,7 @@ struct Mistral5Engine::Impl {
             const bool allow_mx = (opts.draft_lmhead == 0 || opts.draft_lmhead == 3);
             const bool allow_i8 = (opts.draft_lmhead == 0 || opts.draft_lmhead == 2);
             const bool need_mx = allow_mx || opts.target_lmhead_mx;
-            if (need_mx && opts.mxfp4_split_half == false && (E & 31) == 0 && free_b > lm_mx_bytes + (48ull << 20)) {
+            if (need_mx && opts.mxfp4_split_half == false && (E & 31) == 0 && free_b > lm_mx_bytes + (40ull << 20)) {
                 if (gpu_alloc(d_lm_head_mx, lm_mx_bytes, err)) {
                     kernels::fp16_to_mxfp4_soa_kernel<<<(uint32_t)((mx_blocks + 255ull) / 256ull), 256u, 0, stream>>>(
                         d_lm_head_mx, d_lm_head, mx_blocks);
@@ -4171,6 +4228,9 @@ struct Mistral5Engine::Impl {
                 const int gi = spec.gdp_idx;
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                const int qgdb_dim = QK_DIM + V_DIM + cfg.gdp_v_heads + NH * cfg.gdp_v_heads;
+                const bool use_fused_qkvg = (!save_gdp_snap && T >= 16 && g.w_qkvg != nullptr &&
+                                             n_stages == 2 && qgdb_dim <= (NH * QK_DIM - QK_DIM));
                 if (T <= 4 && (E & 7) == 0) {
                     kernels::FusedGemvSpec<6> sp{};
                     const uint32_t d0 = (uint32_t)QK_DIM, d1 = (uint32_t)(NH * QK_DIM), d2 = (uint32_t)(NH * V_DIM);
@@ -4182,6 +4242,23 @@ struct Mistral5Engine::Impl {
                     sp.W[4] = g.w_beta; sp.out[4] = d_beta; sp.out_dim[4] = d4; sp.blk_end[4] = sp.blk_end[3] + (d4 + 7u) / 8u;
                     sp.W[5] = g.wo_gate; sp.out[5] = d_gate; sp.out_dim[5] = d5; sp.blk_end[5] = sp.blk_end[4] + (d5 + 7u) / 8u;
                     linear_fp16_fused(sp, d_x, T, E);
+                } else if (use_fused_qkvg) {
+                    // 3-GEMM aux-stream-safe fused GDP in private d_k (72 MiB): wk (9216) + wv (4608) + fused qgdb (4704).
+                    // Never touches d_moe_h_f16 / d_moe_y_f32 / d_q, so aux_stream overlaps routed MoE with zero races!
+                    const uint32_t ty = (uint32_t)((T + 63) / 64);
+                    if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err)) return false;
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel);
+                    if (!linear_fp16(d_k, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * V_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_vc, gdp_v_hist[(size_t)gi], d_k, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel);
+                    if (!linear_fp16(d_k, g.wq, d_x, T, qgdb_dim, E, err, /*reuse_f16_in=*/true)) return false;
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_qc, gdp_q_hist[(size_t)gi], d_k, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel, (uint32_t)qgdb_dim, 0u);
+                    const uint32_t gdb_tot = (uint32_t)(V_DIM + cfg.gdp_v_heads + NH * cfg.gdp_v_heads);
+                    kernels::gdp_unpack_gdb_kernel<<<dim3((gdb_tot + 255u) / 256u, (uint32_t)T), 256, 0, stream>>>(
+                        d_gate, d_dec, d_beta, d_k, (uint32_t)T, (uint32_t)qgdb_dim, (uint32_t)QK_DIM,
+                        (uint32_t)V_DIM, (uint32_t)cfg.gdp_v_heads, (uint32_t)(NH * cfg.gdp_v_heads));
                 } else {
                     if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err)) return false;
                     if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/true)) return false;
@@ -4196,7 +4273,9 @@ struct Mistral5Engine::Impl {
                 float* vh_snap = save_gdp_snap ? gdp_v_hist_snap[(size_t)gi] : nullptr;
                 float* s_snap  = save_gdp_snap ? gdp_S_snap[(size_t)gi] : nullptr;
 
-                if (!save_gdp_snap && T >= 64) {
+                if (use_fused_qkvg) {
+                    // conv1d + gdb unpack already launched inline above!
+                } else if (!save_gdp_snap && T >= 64) {
                     uint32_t ty = (uint32_t)((T + 63) / 64);
                     kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
                         d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel);
@@ -4596,7 +4675,7 @@ struct Mistral5Engine::Impl {
                 const bool mixer_overlap_ok = (moe_overlap_enabled && spec.mixer != '*' &&
                                               aux_stream != nullptr && ev_aux_dep != nullptr &&
                                               ev_aux_done != nullptr && d_sx != nullptr && d_R != nullptr &&
-                                              d_k != nullptr && d_q != nullptr);
+                                              d_k != nullptr && (alias_2gpu_active || d_q != nullptr));
                 if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err)) return false;
                 kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                     d_top_idx, d_top_slot, d_top_w,
@@ -4641,7 +4720,9 @@ struct Mistral5Engine::Impl {
                             // dead once the mixer is enqueued (stream-ordered), so reuse them for the shared
                             // expert hidden buffer / FP16 input scratch instead of the aliased d_ffn_h/d_x_f16.
                             NvtxScope _nv_sh("MoE_Shared_Expert");
-                            d_x_f16 = reinterpret_cast<__half*>(d_q);
+                            d_x_f16 = alias_2gpu_active
+                                ? reinterpret_cast<__half*>(d_k + (size_t)T * FE)
+                                : reinterpret_cast<__half*>(d_q);
                             float* sh_h = reinterpret_cast<float*>(d_k);
                             ok_mix = linear_fp16(sh_h, m.sh_w1, d_sx, T, FE, E, err);
                             if (ok_mix) ok_mix = sqrelu_and_linear_fp16(d_u2, m.sh_w2, sh_h, T, E, FE, err);

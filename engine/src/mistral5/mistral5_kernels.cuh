@@ -981,9 +981,12 @@ __global__ void conv1d_silu_2d_kernel(float* __restrict__ out,
                                       float* __restrict__ hist,
                                       const float* __restrict__ x,
                                       const float* __restrict__ cw,
-                                      uint32_t T, uint32_t C, uint32_t K) {
+                                      uint32_t T, uint32_t C, uint32_t K,
+                                      uint32_t x_stride = 0u, uint32_t x_col_off = 0u) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
+    const uint32_t xs = (x_stride > 0u) ? x_stride : C;
+    const uint32_t xc = x_col_off + c;
     const uint32_t ht = K > 1u ? K - 1u : 0u;
     const uint32_t t0 = blockIdx.y * 64u;
     if (t0 >= T) return;
@@ -994,12 +997,12 @@ __global__ void conv1d_silu_2d_kernel(float* __restrict__ out,
         const int32_t st0 = (int32_t)t0 - 3;
         const int32_t st1 = (int32_t)t0 - 2;
         const int32_t st2 = (int32_t)t0 - 1;
-        float h0 = (st0 < 0) ? hist[(uint64_t)t0 * C + c] : x[(uint64_t)st0 * C + c];
-        float h1 = (st1 < 0) ? hist[(uint64_t)(t0 + 1u) * C + c] : x[(uint64_t)st1 * C + c];
-        float h2 = (st2 < 0) ? hist[(uint64_t)(t0 + 2u) * C + c] : x[(uint64_t)st2 * C + c];
+        float h0 = (st0 < 0) ? hist[(uint64_t)t0 * C + c] : x[(uint64_t)st0 * xs + xc];
+        float h1 = (st1 < 0) ? hist[(uint64_t)(t0 + 1u) * C + c] : x[(uint64_t)st1 * xs + xc];
+        float h2 = (st2 < 0) ? hist[(uint64_t)(t0 + 2u) * C + c] : x[(uint64_t)st2 * xs + xc];
         const float w0 = __ldg(wc + 0), w1 = __ldg(wc + 1), w2 = __ldg(wc + 2), w3 = __ldg(wc + 3);
         for (uint32_t t = t0; t < t1; ++t) {
-            const float cur = x[(uint64_t)t * C + c];
+            const float cur = x[(uint64_t)t * xs + xc];
             float acc = 0.0f;
             acc += h0 * w0;
             acc += h1 * w1;
@@ -1021,14 +1024,14 @@ __global__ void conv1d_silu_2d_kernel(float* __restrict__ out,
         if (src_t < 0) {
             hbuf[j] = hist[(uint64_t)(ht + src_t) * C + c];
         } else {
-            hbuf[j] = x[(uint64_t)src_t * C + c];
+            hbuf[j] = x[(uint64_t)src_t * xs + xc];
         }
     }
     float wreg[8];
     for (uint32_t j = 0; j < K; ++j) wreg[j] = __ldg(wc + j);
 
     for (uint32_t t = t0; t < t1; ++t) {
-        const float cur = x[(uint64_t)t * C + c];
+        const float cur = x[(uint64_t)t * xs + xc];
         float acc = 0.0f;
         for (uint32_t j = 0; j < ht; ++j) acc += hbuf[j] * wreg[j];
         acc += cur * wreg[ht];
@@ -1038,6 +1041,27 @@ __global__ void conv1d_silu_2d_kernel(float* __restrict__ out,
     }
     if (t1 == T) {
         for (uint32_t j = 0; j < ht; ++j) hist[(uint64_t)j * C + c] = hbuf[j];
+    }
+}
+
+__global__ void gdp_unpack_gdb_kernel(float* __restrict__ d_gate,
+                                      float* __restrict__ d_dec,
+                                      float* __restrict__ d_beta,
+                                      const float* __restrict__ fused,
+                                      uint32_t T, uint32_t stride,
+                                      uint32_t gate_off, uint32_t v_dim,
+                                      uint32_t dec_dim, uint32_t beta_dim) {
+    const uint32_t t = blockIdx.y;
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tot = v_dim + dec_dim + beta_dim;
+    if (t >= T || i >= tot) return;
+    const float v = fused[(uint64_t)t * stride + gate_off + i];
+    if (i < v_dim) {
+        d_gate[(uint64_t)t * v_dim + i] = v;
+    } else if (i < v_dim + dec_dim) {
+        d_dec[(uint64_t)t * dec_dim + (i - v_dim)] = v;
+    } else {
+        d_beta[(uint64_t)t * beta_dim + (i - v_dim - dec_dim)] = v;
     }
 }
 
