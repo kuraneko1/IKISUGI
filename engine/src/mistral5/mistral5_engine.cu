@@ -2608,7 +2608,9 @@ struct Mistral5Engine::Impl {
         if (!pin_alloc(h_draft_sample_pin, 1, err)) return false;
         if (!pin_alloc(h_mtp_verify_res_pin, 1, err)) return false;
         if (n_stages == 2 && !p2p_ok) {
-            if (!pin_alloc(h_handoff_R_pin, (size_t)kMaxSlabT * WR * E, err)) return false;
+            // Issue #129: 2-GPU layer-split never uses the Phase-Split slab (T <= max_batch_T),
+            // so size the host bounce buffer to the real chunk limit instead of kMaxSlabT.
+            if (!pin_alloc(h_handoff_R_pin, (size_t)max_batch_T * (size_t)WR * (size_t)E, err)) return false;
         }
         h_cpu_job_outs.resize((size_t)T * cfg.top_k * LD);
         cpu_jobs.reserve((size_t)T * cfg.top_k);
