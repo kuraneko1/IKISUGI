@@ -3197,31 +3197,36 @@ struct Mistral5Engine::Impl {
         // Pre-capture the decode CUDA graphs (MTP verify T=2..4 + MTP draft) once at load time
         // instead of paying lazy capture/instantiate on the first decode iterations (counted in decode_ms!).
         if (opts.use_cuda_graph && opts.enable_mtp && mtp.loaded && ram_slots == 0) {
-            auto saved_stats = stats;
             const int warm_pos = cfg.dsa_top_k + 16;
-            pos = warm_pos;
-            mtp_pos = warm_pos;
-            int32_t dummy_toks[4] = {0, 0, 0, 0};
-            int32_t dummy_draft[3] = {0, 0, 0};
             const int maxT = std::min(DecodeGraphs::kMaxVerifyT, mtp_max_verify);
-            for (int T = 2; T <= maxT; ++T) {
-                kernels::MtpVerifyResult vres{};
-                if (!forward_chunk(dummy_toks, T, false, nullptr, err, nullptr, 0, nullptr,
-                                   /*save_gdp_snap=*/true, /*all_logits_argmax=*/false, nullptr,
-                                   /*save_mtp_h=*/true, nullptr, &vres, dummy_draft, nullptr, false,
-                                   0.0f, 0.0f, 0)) return false;
-            }
-            if (!switch_stage(n_stages - 1, err)) return false;
-            M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h, 0, (size_t)cfg.dim * sizeof(float), stream));
-            M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h_next, 0, (size_t)cfg.dim * sizeof(float), stream));
-            int32_t draft_tok = 0;
-            float draft_conf = 0.0f;
-            if (!mtp_forward(dummy_toks, d_mtp_h, 1, warm_pos, /*compute_next_tok=*/true,
-                             d_mtp_h_next, &draft_tok, err, nullptr, &draft_conf)) return false;
-            stats = saved_stats;
-            reset();
-            if (opts.verbose) {
-                std::fprintf(stderr, "[mistral5] Decode CUDA graphs pre-warmed (MTP verify T=2..%d + MTP draft).\n", maxT);
+            if (warm_pos + maxT <= opts.max_ctx) {
+                auto saved_stats = stats;
+                pos = warm_pos;
+                mtp_pos = warm_pos;
+                int32_t dummy_toks[4] = {0, 0, 0, 0};
+                int32_t dummy_draft[3] = {0, 0, 0};
+                for (int T = 2; T <= maxT; ++T) {
+                    kernels::MtpVerifyResult vres{};
+                    if (!forward_chunk(dummy_toks, T, false, nullptr, err, nullptr, 0, nullptr,
+                                       /*save_gdp_snap=*/true, /*all_logits_argmax=*/false, nullptr,
+                                       /*save_mtp_h=*/true, nullptr, &vres, dummy_draft, nullptr, false,
+                                       0.0f, 0.0f, 0)) return false;
+                }
+                if (!switch_stage(n_stages - 1, err)) return false;
+                M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h, 0, (size_t)cfg.dim * sizeof(float), stream));
+                M5_CUDA_CHECK(cudaMemsetAsync(d_mtp_h_next, 0, (size_t)cfg.dim * sizeof(float), stream));
+                int32_t draft_tok = 0;
+                float draft_conf = 0.0f;
+                if (!mtp_forward(dummy_toks, d_mtp_h, 1, warm_pos, /*compute_next_tok=*/true,
+                                 d_mtp_h_next, &draft_tok, err, nullptr, &draft_conf)) return false;
+                stats = saved_stats;
+                reset();
+                if (opts.verbose) {
+                    std::fprintf(stderr, "[mistral5] Decode CUDA graphs pre-warmed (MTP verify T=2..%d + MTP draft).\n", maxT);
+                }
+            } else if (opts.verbose) {
+                std::fprintf(stderr, "[mistral5] Skipping decode CUDA graph prewarm (max_ctx=%d < warm_pos=%d + maxT=%d).\n",
+                             opts.max_ctx, warm_pos, maxT);
             }
         }
 
