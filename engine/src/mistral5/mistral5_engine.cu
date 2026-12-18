@@ -2740,6 +2740,18 @@ struct Mistral5Engine::Impl {
         if (opts.verbose && !opts.moe_m64) {
             std::fprintf(stderr, "[mistral5] MoE M64 (MG=8) tier disabled by opt-in (#166); M16/M32 only.\n");
         }
+        // Issue #189: opt-in decode Q8 MQA mh_splitkv S override (default stays 32 at T=1, 16 otherwise;
+        // partial-sum merge order changes FP32 rounding, so default is unchanged).
+        if (opts.decode_mqa_splitkv_s == 0) {
+            int ev = 0;
+            if (!read_env_int_strict("STRATA_MQA_SPLITKV_S", 0, 512, ev, err)) return false;
+            if (ev != 0) opts.decode_mqa_splitkv_s = ev;
+        }
+        if (opts.decode_mqa_splitkv_s < 0 || opts.decode_mqa_splitkv_s > 512) {
+            err = "invalid decode MQA mh_splitkv S " + std::to_string(opts.decode_mqa_splitkv_s) +
+                  " (expected 0 for default or 1..512)";
+            return false;
+        }
         // Issue #141: resolve d_R double-buffer mode (CLI > STRATA_DR_DOUBLE > legacy STRATA_NO_DR_DOUBLE > default).
         {
             int m = opts.dr_double_mode;
@@ -3305,6 +3317,23 @@ struct Mistral5Engine::Impl {
         // j < seq_len (sparse selections are only consumed when seq_len > top_k and contain written indices;
         // split-KV scratch parts with no keys write l=0 and are skipped by the reduce).
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
+        if (opts.decode_mqa_splitkv_s > 0 && cfg.n_heads == 16 && cfg.n_kv_heads == 1) {
+            const size_t splitkv_floats = 258ull * 16ull * 64ull;
+            const size_t part_cap = std::max((size_t)dsa_batch * (size_t)opts.max_ctx, splitkv_floats);
+            // The splitkv decode path only handles T<=4; validate worst-case part-buffer usage.
+            const size_t need_part_floats = 4ull * 16ull * (size_t)opts.decode_mqa_splitkv_s * 258ull;
+            if (need_part_floats > part_cap) {
+                err = "decode MQA mh_splitkv S=" + std::to_string(opts.decode_mqa_splitkv_s) +
+                      " needs " + std::to_string(need_part_floats) + " floats at T=4 but d_dsa_scores scratch holds " +
+                      std::to_string(part_cap) + " at max_ctx=" + std::to_string(opts.max_ctx);
+                return false;
+            }
+            if (opts.verbose) {
+                std::fprintf(stderr,
+                             "[mistral5] Decode Q8 MQA mh_splitkv S=%d override (opt-in #189; default 32 at T=1, 16 else).\n",
+                             opts.decode_mqa_splitkv_s);
+            }
+        }
         if (opts.kv_q8) {
             kv_k_q8.resize((size_t)cfg.n_attn_layers);
             kv_k_s.resize((size_t)cfg.n_attn_layers);
@@ -5766,7 +5795,7 @@ struct Mistral5Engine::Impl {
                             d_k, d_dsa_scores, d_q, kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
                             kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai], sel_ptr,
                             (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                            (uint32_t)cfg.dsa_top_k, stream);
+                            (uint32_t)cfg.dsa_top_k, stream, (uint32_t)opts.decode_mqa_splitkv_s);
                     } else {
                         dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                         kernels::attn_nope_mqa_q8_d256_kernel<<<ag, 256u, 0, stream>>>(
@@ -6799,7 +6828,7 @@ struct Mistral5Engine::Impl {
                     kernels::launch_attn_q8_decode_splitkv(
                         d_k, d_dsa_scores, d_q, mtp_kv_k_q8, mtp_kv_k_s, mtp_kv_v_q8, mtp_kv_v_s, sel_ptr,
                         (uint32_t)T, (uint32_t)start_mtp_pos, mpos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                        (uint32_t)cfg.dsa_top_k, stream);
+                        (uint32_t)cfg.dsa_top_k, stream, (uint32_t)opts.decode_mqa_splitkv_s);
                 } else {
                     dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                     kernels::attn_nope_mqa_q8_d256_kernel<<<ag, 256u, 0, stream>>>(

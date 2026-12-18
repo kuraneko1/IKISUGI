@@ -6788,10 +6788,12 @@ __host__ inline uint32_t launch_attn_q8_decode_splitkv(float* out, float* part, 
                                                        const int8_t* kv_v_q8, const __half* kv_v_s,
                                                        const int32_t* sel, uint32_t T, uint32_t pos,
                                                        const int32_t* pos_dev, uint32_t n_heads, uint32_t n_kv_heads,
-                                                       uint32_t dsa_top_k, cudaStream_t stream) {
+                                                       uint32_t dsa_top_k, cudaStream_t stream,
+                                                       uint32_t mh_s_override = 0u) {
     uint32_t S;
     if (n_heads == 16u && n_kv_heads == 1u) {
-        S = (T == 1u) ? 32u : 16u;
+        // Issue #189 opt-in: override S for A/B; default stays 32 at T=1 / 16 otherwise.
+        S = (mh_s_override != 0u) ? mh_s_override : ((T == 1u) ? 32u : 16u);
         dim3 ag(S, T);
         attn_nope_mqa_q8_d256_mh_splitkv_kernel<<<ag, 512u, 0, stream>>>(
             part, q, kv_k_q8, kv_k_s, kv_v_q8, kv_v_s, sel, T, pos, pos_dev, dsa_top_k, S);

@@ -37,6 +37,7 @@ struct Mistral5Options {
     bool split_lm_draft_partial = false; // Issue #140: opt-in 2-GPU draft partial max/sum-exp merge (drops hi-logits P2P copy; confidence grouping differs)
     int dr_double_mode = 0;          // Issue #141: 0=default legacy (2-GPU P2P on unless STRATA_NO_DR_DOUBLE=1), 1=on, 2=off, 3=auto (free-VRAM aware)
     bool moe_m64 = true;             // Issue #166: allow M64 (MG=8) MoE tier at T>=1024 (default true; --no-moe-m64 / STRATA_NO_MOE_M64=1)
+    int decode_mqa_splitkv_s = 0;    // Issue #189: opt-in decode Q8 MQA mh_splitkv S override (0 = default: 32 at T=1, 16 otherwise)
     bool verbose = true;
 };
 
