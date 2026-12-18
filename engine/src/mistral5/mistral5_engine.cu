@@ -3476,6 +3476,8 @@ struct Mistral5Engine::Impl {
             (n_stages == 2) ? (stages[1].vram_slots % std::max(1, stage_moe_layers[1])) : 0
         };
         const int load_threads = std::max(1, cpu_pool->num_threads());
+        int load_pp_seq[2] = {0, 0};
+        bool load_pp_pending[2][2] = {{false, false}, {false, false}};
 
         auto load_moe_layer_experts = [&](int m, const std::string& lp) -> bool {
             const int stg = moe_stage[(size_t)m];
@@ -3532,29 +3534,29 @@ struct Mistral5Engine::Impl {
                 int e0 = w * kPpStageSlots;
                 int e1 = std::min(layer_vram, e0 + kPpStageSlots);
                 int cnt = e1 - e0;
-                int b = w & 1;
-                if (w >= 2) {
+                const int b = load_pp_seq[stg] & 1;
+                ++load_pp_seq[stg];
+                if (load_pp_pending[stg][b]) {
                     M5_CUDA_CHECK(cudaEventSynchronize(ev_pp_copy[b]));
+                    load_pp_pending[stg][b] = false;
                 }
                 uint8_t* h_dst = h_pp_stage_pin[b];
                 std::atomic<bool> io_ok{true};
-                std::vector<std::thread> ths;
-                ths.reserve((size_t)load_threads);
-                for (int tid = 0; tid < load_threads; ++tid) {
-                    ths.emplace_back([&, tid]() {
-                        for (int i = tid; i < cnt; i += load_threads) {
-                            int e = e0 + i;
-                            uint8_t* dst = h_dst + (size_t)i * expert_bytes;
-                            if (use_gguf) {
-                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) io_ok.store(false);
-                            } else {
-                                pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
-                                pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
+                dense_loader->pool.run(load_threads, [&](int tid) {
+                    for (int i = tid; i < cnt; i += load_threads) {
+                        int e = e0 + i;
+                        uint8_t* dst = h_dst + (size_t)i * expert_bytes;
+                        if (use_gguf) {
+                            if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
+                                io_ok.store(false);
+                                return;
                             }
+                        } else {
+                            pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
                         }
-                    });
-                }
-                for (auto& th : ths) th.join();
+                    }
+                });
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for VRAM experts layer " + std::to_string(m); return false; }
                 int slot0 = next_vram_slot_s[stg];
                 const int tail_start = stages[stg].vram_slots - phase_backup_cap;
@@ -3572,6 +3574,7 @@ struct Mistral5Engine::Impl {
                                               h_dst, (size_t)cnt * expert_bytes,
                                               cudaMemcpyHostToDevice, copy_stream));
                 M5_CUDA_CHECK(cudaEventRecord(ev_pp_copy[b], copy_stream));
+                load_pp_pending[stg][b] = true;
             }
 
             // 2. Parallel pack/pread RAM experts directly into h_ram_experts (overlaps with last VRAM PCIe wave!)
@@ -3580,26 +3583,23 @@ struct Mistral5Engine::Impl {
                 int rslot0 = next_ram_slot;
                 for (int i = 0; i < ram_cnt; ++i) h_ram_slot_of[(size_t)m][(size_t)(layer_vram + i)] = next_ram_slot++;
                 std::atomic<bool> io_ok{true};
-                std::vector<std::thread> ths;
-                ths.reserve((size_t)load_threads);
-                for (int tid = 0; tid < load_threads; ++tid) {
-                    ths.emplace_back([&, tid]() {
-                        for (int i = tid; i < ram_cnt; i += load_threads) {
-                            int e = layer_vram + i;
-                            uint8_t* dst = h_ram_experts.data() + (size_t)(rslot0 + i) * expert_bytes;
-                            if (use_gguf) {
-                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) io_ok.store(false);
-                            } else {
-                                pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
-                                pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
+                dense_loader->pool.run(load_threads, [&](int tid) {
+                    for (int i = tid; i < ram_cnt; i += load_threads) {
+                        int e = layer_vram + i;
+                        uint8_t* dst = h_ram_experts.data() + (size_t)(rslot0 + i) * expert_bytes;
+                        if (use_gguf) {
+                            if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
+                                io_ok.store(false);
+                                return;
                             }
+                        } else {
+                            pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
                         }
-                    });
-                }
-                for (auto& th : ths) th.join();
+                    }
+                });
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for RAM experts layer " + std::to_string(m); return false; }
             }
-            M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
             return true;
         };
 
@@ -3610,6 +3610,13 @@ struct Mistral5Engine::Impl {
         if (mtp.loaded) {
             if (!load_moe_layer_experts(mtp.moe_idx, "mtp_layers.0")) return false;
         }
+        // Finish all pipelined expert H2D transfers once at the end of loading (not per layer).
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        }
+        if (!switch_stage(0, err)) return false;
+        dense_loader.reset();
         // Drop page cache once after every weight has been consumed (never per MoE layer:
         // per-layer DONTNEED discarded readahead pages needed by the following layers).
         if (use_gguf) gguf_reader.advise_dontneed();
