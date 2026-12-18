@@ -60,6 +60,8 @@ class JsonParser {
     const char* s_;
     size_t len_;
     size_t p_ = 0;
+    size_t max_nodes_;
+    size_t nodes_ = 0;
 
     void skip_ws() {
         while (p_ < len_ && (s_[p_] == ' ' || s_[p_] == '\t' || s_[p_] == '\r' || s_[p_] == '\n')) ++p_;
@@ -142,6 +144,7 @@ class JsonParser {
 
     bool parse_value(JsonVal& v, int depth = 0) {
         if (depth > 64) return false;
+        if (max_nodes_ != 0 && ++nodes_ > max_nodes_) return false;
         skip_ws();
         if (p_ >= len_) return false;
         char c = s_[p_];
@@ -230,7 +233,8 @@ class JsonParser {
     }
 
 public:
-    JsonParser(const char* s, size_t len) : s_(s), len_(len) {}
+    JsonParser(const char* s, size_t len, size_t max_nodes = 0)
+        : s_(s), len_(len), max_nodes_(max_nodes) {}
     bool parse(JsonVal& out) {
         if (!parse_value(out, 0)) return false;
         skip_ws();
@@ -240,6 +244,11 @@ public:
 
 inline bool parse_json_string(const std::string& text, JsonVal& out) {
     JsonParser p(text.data(), text.size());
+    return p.parse(out);
+}
+
+inline bool parse_json_string_limited(const std::string& text, JsonVal& out, size_t max_nodes) {
+    JsonParser p(text.data(), text.size(), max_nodes);
     return p.parse(out);
 }
 

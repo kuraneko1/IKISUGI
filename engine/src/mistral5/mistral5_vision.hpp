@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -54,11 +56,30 @@ inline bool pixtral_preprocess_image(const std::string& path,
                                      std::vector<float>& patches_out,
                                      int& gh_out, int& gw_out,
                                      std::string& err) {
+    constexpr unsigned long long kMaxImagePixels = 32ull * 1024ull * 1024ull;
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (!stbi_info(path.c_str(), &info_w, &info_h, &info_comp) || info_w <= 0 || info_h <= 0) {
+        err = "failed to read image header '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    if ((unsigned long long)info_w * (unsigned long long)info_h > kMaxImagePixels) {
+        err = "image too large '" + path + "' (" + std::to_string(info_w) + "x" + std::to_string(info_h) +
+              ", max " + std::to_string(kMaxImagePixels) + " pixels)";
+        return false;
+    }
+
     int orig_w = 0, orig_h = 0, comp = 0;
     // Load as RGBA so images with alpha can be composited over white like the reference.
-    unsigned char* img = stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 4);
+    struct StbiImageFree { void operator()(unsigned char* p) const { stbi_image_free(p); } };
+    std::unique_ptr<unsigned char, StbiImageFree> img_guard(stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 4));
+    unsigned char* img = img_guard.get();
     if (!img || orig_w <= 0 || orig_h <= 0) {
         err = "failed to load image '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    if ((unsigned long long)orig_w * (unsigned long long)orig_h > kMaxImagePixels) {
+        err = "image too large '" + path + "' (" + std::to_string(orig_w) + "x" + std::to_string(orig_h) +
+              ", max " + std::to_string(kMaxImagePixels) + " pixels)";
         return false;
     }
     for (size_t i = 0; i < (size_t)orig_w * (size_t)orig_h; ++i) {
@@ -74,7 +95,6 @@ inline bool pixtral_preprocess_image(const std::string& path,
     const int mult = P * M;                       // 28
     const int max_sz = (cfg.vis_max_image_size / mult) * mult; // 1540
     if (max_sz < mult) {
-        stbi_image_free(img);
         err = "invalid vision max_image_size";
         return false;
     }
@@ -95,7 +115,13 @@ inline bool pixtral_preprocess_image(const std::string& path,
     static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
     static constexpr float kStd[3]  = {0.26862954f, 0.26130258f, 0.27577711f};
 
-    std::vector<float> chw((size_t)3 * new_h * new_w);
+    std::vector<float> chw;
+    try {
+        chw.resize((size_t)3 * (size_t)new_h * (size_t)new_w);
+    } catch (const std::bad_alloc&) {
+        err = "out of memory while preparing image '" + path + "'";
+        return false;
+    }
     const float sx = (float)orig_w / (float)new_w;
     const float sy = (float)orig_h / (float)new_h;
 
@@ -122,12 +148,17 @@ inline bool pixtral_preprocess_image(const std::string& path,
             }
         }
     }
-    stbi_image_free(img);
+    img_guard.reset();
 
     const int gh = new_h / P;
     const int gw = new_w / P;
     const int patch_dim = 3 * P * P;
-    patches_out.resize((size_t)gh * gw * patch_dim);
+    try {
+        patches_out.resize((size_t)gh * (size_t)gw * (size_t)patch_dim);
+    } catch (const std::bad_alloc&) {
+        err = "out of memory while preparing image patches for '" + path + "'";
+        return false;
+    }
 
     for (int py = 0; py < gh; ++py) {
         for (int px = 0; px < gw; ++px) {

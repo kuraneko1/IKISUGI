@@ -177,6 +177,10 @@ int main(int argc, char** argv) {
             if (!parse_int_arg("--tp", need("--tp"), 1, 2, opts.tp_size)) return 2;
         } else if (a == "--split-block") {
             if (!parse_int_arg("--split-block", need("--split-block"), -1, 1024, opts.split_block)) return 2;
+            if (opts.split_block == 0) {
+                std::fprintf(stderr, "invalid value for --split-block: '0' (expected -1 or 1..1024)\n");
+                return 2;
+            }
         } else if (a == "--vram-cache-gb") {
             double v = 0.0;
             if (!parse_double_arg("--vram-cache-gb", need("--vram-cache-gb"), 0.0, 4096.0, v)) return 2;
@@ -210,7 +214,9 @@ int main(int argc, char** argv) {
         else if (a == "--scaled-f16") opts.use_scaled_f16 = true;
         else if (a == "--gpu-verify") opts.enable_gpu_verify = true;
         else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
-        else if (a == "--logits-chunk") opts.logits_chunk_vocab = std::atoi(need("--logits-chunk"));
+        else if (a == "--logits-chunk") {
+            if (!parse_int_arg("--logits-chunk", need("--logits-chunk"), 0, 10000000, opts.logits_chunk_vocab)) return 2;
+        }
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {
             double v = 1.5;
@@ -374,11 +380,21 @@ int main(int argc, char** argv) {
             }
             if (f.size() < 6) { std::fprintf(stderr, "bad sweep item: %s\n", item.c_str()); return 2; }
             strata::mistral5::GenerateParams g = gen;
-            g.use_mtp = std::atoi(f[1].c_str()) != 0;
-            g.mtp_depth = std::max(1, std::atoi(f[2].c_str()));
-            g.mtp_conf_threshold = (float)std::atof(f[3].c_str());
-            g.temperature = (float)std::atof(f[4].c_str());
-            g.max_tokens = std::atoi(f[5].c_str());
+            int v_use_mtp = 0, v_depth = 0, v_max_tokens = 0;
+            double v_conf = 0.0, v_temp = 0.0;
+            if (!parse_int_arg("STRATA_SWEEP use_mtp", f[1].c_str(), 0, 1, v_use_mtp) ||
+                !parse_int_arg("STRATA_SWEEP mtp_depth", f[2].c_str(), 1, 8, v_depth) ||
+                !parse_double_arg("STRATA_SWEEP mtp_conf_threshold", f[3].c_str(), 0.0, 0.999999, v_conf) ||
+                !parse_double_arg("STRATA_SWEEP temperature", f[4].c_str(), 0.0, 1000.0, v_temp) ||
+                !parse_int_arg("STRATA_SWEEP max_tokens", f[5].c_str(), 1, 10000000, v_max_tokens)) {
+                std::fprintf(stderr, "bad sweep item: %s\n", item.c_str());
+                return 2;
+            }
+            g.use_mtp = v_use_mtp != 0;
+            g.mtp_depth = v_depth;
+            g.mtp_conf_threshold = (float)v_conf;
+            g.temperature = (float)v_temp;
+            g.max_tokens = v_max_tokens;
             std::string run_prompt = prompt;
             if (f.size() > 6 && !f[6].empty()) {
                 std::string ppath = f[6];
@@ -403,14 +419,21 @@ int main(int argc, char** argv) {
                 }
             }
             if (f.size() > 7 && !f[7].empty()) {
-                if (std::atoi(f[7].c_str()) == 0) setenv("STRATA_NO_ADAPTIVE_DEPTH", "1", 1);
+                int v_adaptive = 0;
+                if (!parse_int_arg("STRATA_SWEEP use_adaptive_depth", f[7].c_str(), 0, 1, v_adaptive)) {
+                    std::fprintf(stderr, "bad sweep item: %s\n", item.c_str());
+                    return 2;
+                }
+                if (v_adaptive == 0) setenv("STRATA_NO_ADAPTIVE_DEPTH", "1", 1);
                 else unsetenv("STRATA_NO_ADAPTIVE_DEPTH");
             }
             auto before = engine.stats();
             std::vector<int32_t> ids;
             std::string text;
             auto cb = [&](int32_t id, const std::string& piece) { ids.push_back(id); text += piece; };
-            bool ok = engine.generate(run_prompt, g, cb, err);
+            bool ok = image_path.empty()
+                ? engine.generate(run_prompt, g, cb, err)
+                : engine.generate_with_image(run_prompt, image_path, g, cb, err);
             auto after = engine.stats();
             double pf_ms = after.prefill_ms - before.prefill_ms;
             double dc_ms = after.decode_ms - before.decode_ms;

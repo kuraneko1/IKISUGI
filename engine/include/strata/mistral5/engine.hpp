@@ -212,7 +212,7 @@ public:
     std::string decode_token(int32_t id) const;
 
     const Mistral5Config& config() const;
-    Mistral5Stats stats() const;
+    Mistral5Stats stats(bool include_gpu_verify = true) const;
     int current_pos() const;
 
 private:

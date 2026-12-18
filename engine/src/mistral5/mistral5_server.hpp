@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -75,14 +76,15 @@ inline std::string base64_decode_bytes(const std::string& in) {
     };
     std::string out;
     out.reserve((in.size() * 3) / 4);
-    int val = 0, valb = -8;
+    uint32_t val = 0;
+    int valb = -8;
     for (unsigned char c : in) {
         int8_t d = T[c];
         if (d == -1) {
             if (c == '=') break;
             continue;
         }
-        val = (val << 6) + d;
+        val = (val << 6) + (uint32_t)d;
         valb += 6;
         if (valb >= 0) {
             out.push_back((char)((val >> valb) & 0xFF));
@@ -517,25 +519,51 @@ struct ThinkStreamSplitter {
     std::string tool_buf;
     int tool_call_index = 0;
 
+    // Returns 1..4 for a complete valid UTF-8 sequence starting at i,
+    // 0 for an incomplete but still-valid prefix at the end of s, and -1 for invalid bytes.
+    static int utf8_seq_status(const std::string& s, size_t i) {
+        const size_t n = s.size();
+        const unsigned char c = (unsigned char)s[i];
+        auto cont = [&](size_t k) {
+            return k < n && ((unsigned char)s[k] & 0xC0) == 0x80;
+        };
+        if (c < 0x80) return 1;
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n) return 0;
+            return cont(i + 1) ? 2 : -1;
+        }
+        if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 1 >= n) return 0;
+            const unsigned char b1 = (unsigned char)s[i + 1];
+            if (c == 0xE0) { if (b1 < 0xA0 || b1 > 0xBF) return -1; }        // no 3-byte overlong
+            else if (c == 0xED) { if (b1 < 0x80 || b1 > 0x9F) return -1; }   // no UTF-16 surrogates
+            else if (b1 < 0x80 || b1 > 0xBF) return -1;
+            if (i + 2 >= n) return 0;
+            return cont(i + 2) ? 3 : -1;
+        }
+        if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 1 >= n) return 0;
+            const unsigned char b1 = (unsigned char)s[i + 1];
+            if (c == 0xF0) { if (b1 < 0x90 || b1 > 0xBF) return -1; }        // no 4-byte overlong
+            else if (c == 0xF4) { if (b1 < 0x80 || b1 > 0x8F) return -1; }   // no > U+10FFFF
+            else if (b1 < 0x80 || b1 > 0xBF) return -1;
+            if (i + 2 >= n) return 0;
+            if (!cont(i + 2)) return -1;
+            if (i + 3 >= n) return 0;
+            return cont(i + 3) ? 4 : -1;
+        }
+        return -1;
+    }
+
     // Length of the prefix of s that is not a truncated trailing UTF-8 sequence.
     static size_t complete_utf8_len(const std::string& s) {
         size_t i = 0, last = 0;
         const size_t n = s.size();
         while (i < n) {
-            unsigned char c = (unsigned char)s[i];
-            if (c < 0x80) { ++i; last = i; continue; }
-            int need = 0;
-            if ((c & 0xE0) == 0xC0) need = 2;
-            else if ((c & 0xF0) == 0xE0) need = 3;
-            else if ((c & 0xF8) == 0xF0) need = 4;
-            else { ++i; last = i; continue; } // invalid lead; sanitize later
-            if (i + (size_t)need > n) break;
-            bool ok = true;
-            for (int k = 1; k < need; ++k) {
-                if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
-            }
-            if (!ok) { ++i; last = i; continue; }
-            i += (size_t)need;
+            int st = utf8_seq_status(s, i);
+            if (st < 0) { ++i; last = i; continue; } // invalid byte; sanitize later
+            if (st == 0) break;                      // truncated valid prefix; hold
+            i += (size_t)st;
             last = i;
         }
         return last;
@@ -548,20 +576,8 @@ struct ThinkStreamSplitter {
         size_t i = 0;
         const size_t n = s.size();
         while (i < n) {
-            unsigned char c = (unsigned char)s[i];
-            if (c < 0x80) { out.push_back((char)c); ++i; continue; }
-            int need = 0;
-            if ((c & 0xE0) == 0xC0) need = 2;
-            else if ((c & 0xF0) == 0xE0) need = 3;
-            else if ((c & 0xF8) == 0xF0) need = 4;
-            bool ok = need > 0 && i + (size_t)need <= n;
-            if (ok) {
-                for (int k = 1; k < need; ++k) {
-                    if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
-                }
-            }
-            if (ok && need == 2 && c < 0xC2) ok = false; // overlong
-            if (ok) { out.append(s, i, (size_t)need); i += (size_t)need; }
+            int st = utf8_seq_status(s, i);
+            if (st > 0) { out.append(s, i, (size_t)st); i += (size_t)st; }
             else { out += "\xEF\xBF\xBD"; ++i; }
         }
         return out;
@@ -732,18 +748,24 @@ inline int run_http_server(Mistral5Engine& engine,
 
     std::mutex eng_mu;
     std::mutex settings_mu;
+    std::mutex image_decode_mu;
     std::string saved_settings = "{}";
     std::atomic<bool> is_generating{false};
     std::atomic<int> active_conns{0};
-    constexpr int kMaxConns = 64;
+    constexpr int kMaxConns = 16;
     constexpr size_t kMaxHeader = 64u * 1024u;
     constexpr size_t kMaxBody = 32u * 1024u * 1024u;
+    constexpr size_t kMaxJsonNodes = 262144u;
 
     auto handle_client = [&](int fd) {
+        bool fd_closed = false;
         auto close_fd = [&]() {
+            if (fd_closed) return;
+            fd_closed = true;
             ::close(fd);
             active_conns.fetch_sub(1, std::memory_order_relaxed);
         };
+        try {
         timeval rtv{30, 0}, stv{30, 0};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
@@ -839,6 +861,7 @@ inline int run_http_server(Mistral5Engine& engine,
         auto qpos = path.find('?');
         if (qpos != std::string::npos) path = path.substr(0, qpos);
         std::string body = req.substr(header_end + 4, content_len);
+        std::string().swap(req); // release the raw request buffer before parsing/generation
         const long long created = (long long)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
         if (method == "OPTIONS") {
@@ -879,7 +902,7 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/settings") {
             JsonVal sj;
-            if (!parse_json_string(body, sj) || sj.type != JsonVal::J_OBJ) {
+            if (!parse_json_string_limited(body, sj, kMaxJsonNodes) || sj.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":\"settings body must be a JSON object\"}}");
                 close_fd();
@@ -896,7 +919,8 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "GET" && path == "/metrics") {
-            auto s = engine.stats();
+            // Host-only stats: avoid CUDA verify-state readback while generation may be running.
+            auto s = engine.stats(false);
             uint64_t tot = s.expert_hits + s.expert_misses;
             double hit = tot ? (100.0 * (double)s.expert_hits / (double)tot) : 0.0;
             double dtps = s.decode_ms > 0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0;
@@ -915,7 +939,7 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "GET" && path == "/api/stats") {
-            auto s = engine.stats();
+            auto s = engine.stats(false);
             uint64_t tot = s.expert_hits + s.expert_misses;
             double hit = tot ? (100.0 * (double)s.expert_hits / (double)tot) : 0.0;
             double dtps = s.decode_ms > 0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0;
@@ -947,7 +971,7 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             JsonVal j;
-            if (!parse_json_string(body, j) || j.type != JsonVal::J_OBJ) {
+            if (!parse_json_string_limited(body, j, kMaxJsonNodes) || j.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"invalid JSON\"}}");
                 close_fd();
@@ -977,6 +1001,18 @@ inline int run_http_server(Mistral5Engine& engine,
             gp.mtp_depth = default_mtp_depth;
             gp.mtp_conf_threshold = j.has("mtp_conf") ? j["mtp_conf"].as_float(default_mtp_conf) : default_mtp_conf;
             gp.use_mtp = mtp_enabled;
+            if (!std::isfinite(gp.temperature)) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"temperature must be a finite number\"}}");
+                close_fd();
+                return;
+            }
+            if (!std::isfinite(gp.mtp_conf_threshold)) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"mtp_conf must be a finite number\"}}");
+                close_fd();
+                return;
+            }
             bool stream = j.has("stream") ? j["stream"].as_bool(false) : false;
             std::string reasoning_effort = j.has("reasoning_effort") ? j["reasoning_effort"].as_str("low") : "low";
             bool strip_hist_think = j.has("strip_think") ? j["strip_think"].as_bool(true) : true;
@@ -985,8 +1021,11 @@ inline int run_http_server(Mistral5Engine& engine,
             int img_count = 0;
             const JsonVal* tools_ptr = j.has("tools") ? &j["tools"] : nullptr;
             const JsonVal* tool_choice_ptr = j.has("tool_choice") ? &j["tool_choice"] : nullptr;
+            const int tools_count = (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0;
             std::string prompt = format_mistral_chat_prompt(
                 j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count, tools_ptr, tool_choice_ptr);
+            j = JsonVal{};
+            std::string().swap(body);
             if (img_count > 1) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"only one image per request is supported\"}}");
@@ -1002,7 +1041,14 @@ inline int run_http_server(Mistral5Engine& engine,
             std::string img_tmp_path;
             bool has_img = false;
             if (!img_uri.empty()) {
-                if (!save_data_uri_to_tmp(img_uri, img_tmp_path)) {
+                bool saved = false;
+                {
+                    // Serialize base64 decode + temp file write to cap peak host RAM.
+                    std::lock_guard<std::mutex> ilk(image_decode_mu);
+                    saved = save_data_uri_to_tmp(img_uri, img_tmp_path);
+                }
+                std::string().swap(img_uri);
+                if (!saved) {
                     send_http_response(fd, 400, "Bad Request", "application/json",
                         "{\"error\":{\"message\":\"invalid or unsupported image data URI\"}}");
                     close_fd();
@@ -1013,12 +1059,17 @@ inline int run_http_server(Mistral5Engine& engine,
             auto cleanup_img = [&]() {
                 if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
             };
-            const std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
+            std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
             const int prompt_tokens = (int)prompt_ids.size();
+            if (has_img) {
+                // generate_with_image tokenizes the prompt internally; drop the duplicate id list.
+                std::vector<int32_t>().swap(prompt_ids);
+            } else {
+                std::string().swap(prompt);
+            }
             std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
                          stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
-                         (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0,
-                         has_img ? 1 : 0, engine.current_pos());
+                         tools_count, has_img ? 1 : 0, engine.current_pos());
 
             std::lock_guard<std::mutex> lk(eng_mu);
             if (has_img) engine.reset();
@@ -1163,6 +1214,19 @@ inline int run_http_server(Mistral5Engine& engine,
 
         send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":{\"message\":\"Not Found\"}}");
         close_fd();
+        } catch (const std::bad_alloc&) {
+            try {
+                send_http_response(fd, 503, "Service Unavailable", "application/json",
+                                   "{\"error\":{\"message\":\"out of memory\"}}");
+            } catch (...) {}
+            close_fd();
+        } catch (...) {
+            try {
+                send_http_response(fd, 500, "Internal Server Error", "application/json",
+                                   "{\"error\":{\"message\":\"internal server error\"}}");
+            } catch (...) {}
+            close_fd();
+        }
     };
 
     while (true) {
