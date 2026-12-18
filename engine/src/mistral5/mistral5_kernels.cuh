@@ -4331,14 +4331,8 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                 const int m_loc = g * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
                 const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
                 if (m_loc < m_valid && n0 + n_loc < N) {
-                    if constexpr (IS_W1) {
-                        __half* ho = static_cast<__half*>(out_ptr);
-                        ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
-                            __float2half_rn(clamp_f16_range(clamp_sqreluf(acc[g][e_i], clamp_scale)));
-                    } else {
-                        float* yo = static_cast<float*>(out_ptr);
-                        yo[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] = acc[g][e_i];
-                    }
+                    moe_grouped_write_out<IS_W1>(out_ptr, out_row0, m_loc, N, n0 + n_loc,
+                                                 acc[g][e_i], clamp_scale, tok_idx, tok_w);
                 }
             }
         }
