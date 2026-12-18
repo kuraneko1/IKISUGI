@@ -1055,7 +1055,7 @@ struct Mistral5Engine::Impl {
     // MTP activation buffers
     float* d_mtp_h = nullptr;               // [max_batch_T, E]
     float* d_mtp_h_next = nullptr;          // [E]
-    float* d_mtp_emb = nullptr;             // [max_batch_T, E] (uint16 storage; see allocations)
+    float* d_mtp_emb = nullptr;             // T*E uint16 values stored in T*E/2 floats ([max_batch_T, E] u16)
     float* d_mtp_res = nullptr;             // [max_batch_T, E]
     // GPU-resident MTP Draft/Verify state buffers (Stage n_stages-1)
     kernels::MtpDraftSample* d_draft_sample = nullptr;   // [1] {tok, prob}
@@ -2842,7 +2842,7 @@ struct Mistral5Engine::Impl {
                                 ? d_vc
                                 : reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_moe_h_f16) + moe_h_f16_bytes - x_f16_bytes - (size_t)T * E * sizeof(float));
                         } else {
-                            if (!gpu_alloc(d_mtp_emb, (size_t)T * E, err)) return false;
+                            if (!gpu_alloc(d_mtp_emb, (size_t)T * E / 2, err)) return false;
                             if (!gpu_alloc(d_mtp_res, (size_t)T * E, err)) return false;
                         }
                     } else {
@@ -3443,7 +3443,7 @@ struct Mistral5Engine::Impl {
             add((size_t)T * K * LD * 2);    // moe_x_f16
             add((size_t)T * K * LD * 4);    // moe_y_f32
             add((size_t)T * K * 4 * 2);     // moe_tok_idx, moe_tok_w
-            if (mtp.loaded) add((size_t)T * E * 4 * 3); // mtp_h, emb, res
+            if (mtp.loaded) add((size_t)T * E * (4 + 2 + 4)); // mtp_h (f32), emb (u16), res (f32)
             return b + 4096;
         };
 
@@ -3530,7 +3530,7 @@ struct Mistral5Engine::Impl {
         bump(d_moe_tok_w, (size_t)T * K);
         if (mtp.loaded) {
             bump(d_mtp_h, (size_t)T * E);
-            bump(d_mtp_emb, (size_t)T * E);
+            bump(d_mtp_emb, (size_t)T * E / 2);
             bump(d_mtp_res, (size_t)T * E);
         }
         max_batch_T = T;
