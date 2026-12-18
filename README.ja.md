@@ -1,5 +1,11 @@
 # IKISUGI
 
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-12.x-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
+[![GPU](https://img.shields.io/badge/GPU-Volta%20sm__70-76B900.svg)](docs/NVIDIA_V100.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg)]()
+
 [English](README.md) | [日本語](README.ja.md) · [論文・アルゴリズム](docs/PAPERS.ja.md) · [Credits](CREDITS.md) · [上流Strata README](README_STRATA_UPSTREAM.md) · [License](LICENSE)
 
 **IKISUGI** は [Niko1221/Strata](https://github.com/Niko1221/Strata)（MIT）のフォークで、
@@ -8,6 +14,9 @@
 1モデルファミリー＝1ディレクトリ＝1専用バイナリで、カーネル内ではモデル判別をしません
 （[docs/MODEL_ADDITION.md](docs/MODEL_ADDITION.md) 参照）。
 
+> **Mistral 5 Nano（NemoChonk 95B-A7B）、Tesla V100級2枚：prefill 4,499 tok/s、decode 103.4 tok/s**（9,746トークン、MTP、bit-exact、2026-12-18）
+
+> [!WARNING]
 > 個人rig専用エンジンで、汎用ランタイムではありません。カーネルはVolta専用
 > （FP16 Tensor Core、`mma.sync` PTX、SM数調整グリッド）で、**CUDA 12.x必須**
 > （CUDA 13でsm_70は削除）。他GPUではビルドできても最適化・検証はされていません。
@@ -46,6 +55,29 @@ python3 tools/convert_mistral5_to_gguf.py \
   --gpus 0,1 --split-block -1 --serve 8085 --host 127.0.0.1 \
   --webui-dir terminal/serve/web
 ```
+
+## アーキテクチャ
+
+```mermaid
+flowchart LR
+    subgraph Models[モデル]
+        M5[Mistral 5 / NemoChonk]
+        QW[Qwen3.8 QSA]
+        GC[GigaChat4]
+    end
+    subgraph Binaries["専用バイナリ (sm_70)"]
+        B1[strata-mistral5]
+        B2[strata-qsa27b]
+        B3[strata-gigachat4]
+    end
+    M5 --> B1
+    QW --> B2
+    GC --> B3
+    B1 --> VRAM[VRAM expert]
+    B1 --> RAM[pinned RAM expert]
+    B1 --> SSD[SSD階層]
+```
+
 
 ## 設計ルール
 

@@ -1,5 +1,11 @@
 # IKISUGI
 
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CUDA](https://img.shields.io/badge/CUDA-12.x-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
+[![GPU](https://img.shields.io/badge/GPU-Volta%20sm__70-76B900.svg)](docs/NVIDIA_V100.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux-blue.svg)]()
+
 [English](README.md) | [日本語](README.ja.md) · [Papers & Algorithms](docs/PAPERS.md) · [Credits](CREDITS.md) · [Upstream Strata README](README_STRATA_UPSTREAM.md) · [License](LICENSE)
 
 **IKISUGI** is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) with native CUDA
@@ -7,6 +13,9 @@ inference engines tuned for **NVIDIA Volta (`sm_70`, Tesla V100 / PG500-216 32GB
 One model family = one directory = one dedicated binary; kernels never branch on model identity
 (see [docs/MODEL_ADDITION.md](docs/MODEL_ADDITION.md)).
 
+> **Mistral 5 Nano (NemoChonk 95B-A7B) on 2x Tesla V100-class: prefill 4,499 tok/s, decode 103.4 tok/s** (9,746-token prompt, MTP, bit-exact, 2026-12-18)
+
+> [!WARNING]
 > This is a personal-rig engine, not a general-purpose runtime. Kernels are Volta-specific
 > (FP16 tensor cores, `mma.sync` PTX, SM-count-tuned grids) and require **CUDA 12.x**
 > (sm_70 was dropped in CUDA 13). Other GPUs may build but are not tuned or tested.
@@ -45,6 +54,29 @@ python3 tools/convert_mistral5_to_gguf.py \
   --gpus 0,1 --split-block -1 --serve 8085 --host 127.0.0.1 \
   --webui-dir terminal/serve/web
 ```
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Models
+        M5[Mistral 5 / NemoChonk]
+        QW[Qwen3.8 QSA]
+        GC[GigaChat4]
+    end
+    subgraph Binaries["Dedicated binaries (sm_70)"]
+        B1[strata-mistral5]
+        B2[strata-qsa27b]
+        B3[strata-gigachat4]
+    end
+    M5 --> B1
+    QW --> B2
+    GC --> B3
+    B1 --> VRAM[VRAM experts]
+    B1 --> RAM[pinned RAM experts]
+    B1 --> SSD[SSD tier]
+```
+
 
 ## Design rules
 
