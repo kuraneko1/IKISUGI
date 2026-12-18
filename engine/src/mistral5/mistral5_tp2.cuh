@@ -687,13 +687,31 @@ struct Tp2Runner {
 
         // Parallel GGUF expert sharding + SOA repack
         constexpr int kWave = 64;
-        uint8_t* h_full = nullptr;
-        uint8_t* h_half[2] = {nullptr, nullptr};
-        if (cudaHostAlloc(&h_full, (size_t)kWave * expert_bytes_full, cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc(&h_half[0], (size_t)kWave * expert_bytes_loc, cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc(&h_half[1], (size_t)kWave * expert_bytes_loc, cudaHostAllocDefault) != cudaSuccess) {
+        struct PinnedStaging {
+            uint8_t* full = nullptr;
+            uint8_t* half[2] = {nullptr, nullptr};
+            ~PinnedStaging() { release(); }
+            void release() {
+                if (full) { cudaFreeHost(full); full = nullptr; }
+                for (int i = 0; i < 2; ++i) {
+                    if (half[i]) { cudaFreeHost(half[i]); half[i] = nullptr; }
+                }
+            }
+        } staging;
+        auto alloc_staging = [](uint8_t*& p, size_t bytes) -> cudaError_t {
+            p = nullptr;
+            void* raw = nullptr;
+            cudaError_t ce = cudaHostAlloc(&raw, bytes, cudaHostAllocDefault);
+            if (ce == cudaSuccess) p = static_cast<uint8_t*>(raw);
+            return ce;
+        };
+        if (alloc_staging(staging.full, (size_t)kWave * expert_bytes_full) != cudaSuccess ||
+            alloc_staging(staging.half[0], (size_t)kWave * expert_bytes_loc) != cudaSuccess ||
+            alloc_staging(staging.half[1], (size_t)kWave * expert_bytes_loc) != cudaSuccess) {
             err = "TP2 pinned expert staging alloc failed"; return false;
         }
+        uint8_t* const h_full = staging.full;
+        uint8_t* const h_half[2] = {staging.half[0], staging.half[1]};
         const int load_th = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
         const uint64_t w1_blks_loc = (uint64_t)FE_loc * (uint64_t)(LD / 32);
         const uint64_t w2_blks_loc = (uint64_t)LD * (uint64_t)(FE_loc / 32);
@@ -769,7 +787,7 @@ struct Tp2Runner {
                 for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
             }
         }
-        cudaFreeHost(h_full); cudaFreeHost(h_half[0]); cudaFreeHost(h_half[1]);
+        staging.release();
         reset();
         initialized = true;
         if (opts.verbose) {

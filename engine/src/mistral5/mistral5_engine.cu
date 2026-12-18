@@ -837,6 +837,7 @@ struct Mistral5Engine::Impl {
     cudaEvent_t ev_hbuf_ready[2] = {nullptr, nullptr};
     cudaEvent_t ev_hbuf_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_s1buf_done[2] = {nullptr, nullptr};
+    int ev_s1buf_done_gpu = -1;
     bool hbuf_stage0_used[2] = {false, false};
     bool hbuf_stage1_used[2] = {false, false};
     cudaEvent_t ev_emb_done[kMainEmbRing] = {}; // GPU 0 finished H2D from h_emb_pin ring slot
@@ -1200,7 +1201,11 @@ struct Mistral5Engine::Impl {
         for (int p = 0; p < 2; ++p) {
             if (ev_hbuf_ready[p]) { cudaSetDevice(stages[0].gpu_id); cudaEventDestroy(ev_hbuf_ready[p]); ev_hbuf_ready[p] = nullptr; }
             if (ev_hbuf_done[p]) { cudaSetDevice(stages[0].gpu_id); cudaEventDestroy(ev_hbuf_done[p]); ev_hbuf_done[p] = nullptr; }
-            if (ev_s1buf_done[p]) { cudaSetDevice(stages[n_stages - 1].gpu_id); cudaEventDestroy(ev_s1buf_done[p]); ev_s1buf_done[p] = nullptr; }
+            if (ev_s1buf_done[p]) {
+                cudaSetDevice(ev_s1buf_done_gpu >= 0 ? ev_s1buf_done_gpu : stages[n_stages - 1].gpu_id);
+                cudaEventDestroy(ev_s1buf_done[p]);
+                ev_s1buf_done[p] = nullptr;
+            }
         }
         for (int s = 0; s < n_stages; ++s) {
             cudaSetDevice(stages[s].gpu_id);
@@ -2021,8 +2026,9 @@ struct Mistral5Engine::Impl {
         }
         if (!validate_config(err)) return false;
 
-        // Create streams & cuBLAS handle on each stage
-        for (int s = 0; s < n_stages; ++s) {
+        // Create streams & cuBLAS handle on each stage (TP=2 uses Tp2Runner's own per-rank resources)
+        const int n_init_stages = (opts.tp_size == 2) ? 1 : n_stages;
+        for (int s = 0; s < n_init_stages; ++s) {
             M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
             M5_CUDA_CHECK(cudaStreamCreate(&stages[s].stream));
             M5_CUDA_CHECK(cudaStreamCreate(&stages[s].copy_stream));
@@ -2040,7 +2046,7 @@ struct Mistral5Engine::Impl {
         ev_aux_dep = stages[0].ev_aux_dep;
         ev_aux_done = stages[0].ev_aux_done;
         cublas = stages[0].cublas;
-        dR_double = (n_stages == 2 && p2p_ok &&
+        dR_double = (n_stages == 2 && p2p_ok && opts.tp_size != 2 &&
                      !(std::getenv("STRATA_NO_DR_DOUBLE") != nullptr && std::getenv("STRATA_NO_DR_DOUBLE")[0] == '1'));
         if (dR_double) {
             M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
@@ -2050,6 +2056,7 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_hbuf_done[p], cudaEventDisableTiming));
             }
             M5_CUDA_CHECK(cudaSetDevice(stages[1].gpu_id));
+            ev_s1buf_done_gpu = stages[1].gpu_id;
             for (int p = 0; p < 2; ++p) {
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_s1buf_done[p], cudaEventDisableTiming));
             }
