@@ -255,10 +255,18 @@ public:
         if (fd_ < 0) return false;
         if (e.file_offset > file_size_ || e.nbytes > file_size_ - e.file_offset) return false;
         if (e.nbytes > 0 && !dst) return false;
+        return read_bytes_range(e.file_offset, dst, e.nbytes);
+    }
+
+    // Thread-safe pread() of an arbitrary byte range inside the GGUF file.
+    bool read_bytes_range(uint64_t file_offset, void* dst, uint64_t nbytes) const {
+        if (fd_ < 0) return false;
+        if (file_offset > file_size_ || nbytes > file_size_ - file_offset) return false;
+        if (nbytes > 0 && !dst) return false;
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
-        while (done < e.nbytes) {
-            ssize_t r = ::pread(fd_, p + done, (size_t)(e.nbytes - done), (off_t)(e.file_offset + done));
+        while (done < (size_t)nbytes) {
+            ssize_t r = ::pread(fd_, p + done, (size_t)(nbytes - done), (off_t)(file_offset + done));
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             done += (size_t)r;

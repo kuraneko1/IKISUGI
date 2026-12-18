@@ -436,6 +436,264 @@ struct P2PAllReduceCtx {
 #include "mistral5_tp2.cuh"
 namespace strata::mistral5 {
 
+// Host-side buffer that allocates without value-initializing (zeroing) on growth.
+// Only use when every element that will be read is written before the first read.
+template <typename T>
+struct UninitHostBuffer {
+    std::unique_ptr<T[]> p_;
+    size_t n_ = 0;
+    void ensure(size_t n) {
+        if (n <= n_) return;
+        p_ = std::make_unique_for_overwrite<T[]>(n);
+        n_ = n;
+    }
+    T* data() { return p_.get(); }
+    const T* data() const { return p_.get(); }
+    T& operator[](size_t i) { return p_[i]; }
+    const T& operator[](size_t i) const { return p_[i]; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+};
+
+// Persistent tiny worker pool for host-side weight conversion and expert packing.
+// The caller thread participates, so n_threads = total parallelism.
+struct LoaderWorkerPool {
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_, cv_done_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+    int n_threads_ = 1;
+    int parts_ = 0;
+    const std::function<void(int)>* fn_ = nullptr;
+    std::atomic<int> next_{0};
+    std::atomic<int> done_{0};
+
+    int num_threads() const { return n_threads_; }
+
+    bool init(int n_threads, std::string& err) {
+        shutdown();
+        n_threads_ = std::max(1, n_threads);
+        try {
+            workers_.reserve((size_t)(n_threads_ - 1));
+            for (int i = 0; i + 1 < n_threads_; ++i) {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+        } catch (...) {
+            err = "failed to start dense loader threads";
+            shutdown();
+            return false;
+        }
+        return true;
+    }
+
+    void work_parts(const std::function<void(int)>* fn, int parts) {
+        for (;;) {
+            int i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= parts) break;
+            (*fn)(i);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_start_.wait(lk, [&]() { return stop_ || epoch_ != seen; });
+            if (stop_) return;
+            seen = epoch_;
+            const std::function<void(int)>* fn = fn_;
+            int parts = parts_;
+            lk.unlock();
+            work_parts(fn, parts);
+            if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads_) {
+                std::lock_guard<std::mutex> l2(mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    void run(int parts, const std::function<void(int)>& fn) {
+        if (parts <= 0) return;
+        if (n_threads_ <= 1 || parts == 1) {
+            for (int i = 0; i < parts; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        parts_ = parts;
+        fn_ = &fn;
+        next_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        ++epoch_;
+        lk.unlock();
+        cv_start_.notify_all();
+        work_parts(&fn, parts);
+        if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == n_threads_) {
+            std::lock_guard<std::mutex> l2(mu_);
+            cv_done_.notify_one();
+        }
+        lk.lock();
+        cv_done_.wait(lk, [&]() {
+            return done_.load(std::memory_order_acquire) == n_threads_;
+        });
+        fn_ = nullptr;
+    }
+
+    void shutdown() {
+        if (workers_.empty()) {
+            n_threads_ = 1;
+            fn_ = nullptr;
+            parts_ = 0;
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
+        stop_ = false;
+        epoch_ = 0;
+        fn_ = nullptr;
+        parts_ = 0;
+        n_threads_ = 1;
+    }
+};
+
+// Pinned staging ring for asynchronous dense/Vision H2D uploads.
+// Four 8 MiB slots let conversion/read of chunk N+1 overlap the PCIe DMA of chunk N.
+struct DenseStageRing {
+    static constexpr int kSlots = 4;
+    static constexpr size_t kSlotBytes = 8ull << 20;
+    struct Slot {
+        uint8_t* host = nullptr;
+        cudaEvent_t ev = nullptr;
+        int dev = -1;
+        int ev_dev = -1;
+        bool pending = false;
+    };
+    Slot slots[kSlots];
+    LoaderWorkerPool pool;
+    int next = 0;
+    int cur_dev = -1;
+    bool ready = false;
+
+    ~DenseStageRing() { shutdown(); }
+
+    bool init(int threads, std::string& err) {
+        shutdown();
+        if (!pool.init(threads, err)) return false;
+        for (int i = 0; i < kSlots; ++i) {
+            cudaError_t ce = cudaHostAlloc(reinterpret_cast<void**>(&slots[i].host), kSlotBytes, cudaHostAllocPortable);
+            if (ce != cudaSuccess) {
+                err = std::string("dense loader pinned ring alloc failed: ") + cudaGetErrorString(ce);
+                shutdown();
+                return false;
+            }
+            slots[i].ev = nullptr;
+            slots[i].dev = -1;
+            slots[i].ev_dev = -1;
+            slots[i].pending = false;
+        }
+        cur_dev = -1;
+        next = 0;
+        ready = true;
+        return true;
+    }
+
+    bool drain(std::string& err) {
+        int was = -1;
+        cudaGetDevice(&was);
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (!s.pending) continue;
+            M5_CUDA_CHECK(cudaSetDevice(s.dev));
+            M5_CUDA_CHECK(cudaEventSynchronize(s.ev));
+            s.pending = false;
+        }
+        if (was >= 0) M5_CUDA_CHECK(cudaSetDevice(was));
+        return true;
+    }
+
+    bool ensure_device(int dev, std::string& err) {
+        if (cur_dev == dev) return true;
+        if (cur_dev >= 0 && !drain(err)) return false;
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (!s.ev) continue;
+            if (s.ev_dev >= 0) M5_CUDA_CHECK(cudaSetDevice(s.ev_dev));
+            M5_CUDA_CHECK(cudaEventDestroy(s.ev));
+            s.ev = nullptr;
+            s.ev_dev = -1;
+        }
+        M5_CUDA_CHECK(cudaSetDevice(dev));
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            M5_CUDA_CHECK(cudaEventCreateWithFlags(&s.ev, cudaEventDisableTiming));
+            s.ev_dev = dev;
+        }
+        cur_dev = dev;
+        return true;
+    }
+
+    Slot* acquire(int dev, std::string& err) {
+        if (!ready) { err = "dense loader ring not initialized"; return nullptr; }
+        if (!ensure_device(dev, err)) return nullptr;
+        Slot& s = slots[next];
+        next = (next + 1) % kSlots;
+        if (s.pending) {
+            int was = -1;
+            cudaGetDevice(&was);
+            cudaError_t ce = cudaSetDevice(s.dev);
+            if (ce != cudaSuccess) { err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce); return nullptr; }
+            ce = cudaEventSynchronize(s.ev);
+            if (ce != cudaSuccess) { err = std::string("cudaEventSynchronize failed: ") + cudaGetErrorString(ce); return nullptr; }
+            s.pending = false;
+            if (was >= 0) { ce = cudaSetDevice(was); if (ce != cudaSuccess) { err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce); return nullptr; } }
+        }
+        s.dev = dev;
+        return &s;
+    }
+
+    bool copy_to_device(Slot& s, void* dst, size_t bytes, cudaStream_t stream, std::string& err) {
+        if (bytes > kSlotBytes) { err = "dense loader chunk exceeds pinned slot"; return false; }
+        M5_CUDA_CHECK(cudaMemcpyAsync(dst, s.host, bytes, cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaEventRecord(s.ev, stream));
+        s.pending = true;
+        return true;
+    }
+
+    void shutdown() {
+        if (cur_dev >= 0) {
+            std::string ignored;
+            (void)drain(ignored);
+        }
+        for (int i = 0; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (s.ev) {
+                if (s.ev_dev >= 0) cudaSetDevice(s.ev_dev);
+                cudaEventDestroy(s.ev);
+                s.ev = nullptr;
+                s.ev_dev = -1;
+            }
+            if (s.host) {
+                cudaFreeHost(s.host);
+                s.host = nullptr;
+            }
+            s.dev = -1;
+            s.pending = false;
+        }
+        cur_dev = -1;
+        next = 0;
+        ready = false;
+        pool.shutdown();
+    }
+};
+
 struct Mistral5Engine::Impl {
     std::unique_ptr<Tp2Runner> tp2; // Active when opts.tp_size == 2 (#66-#70)
     Mistral5Config cfg;
@@ -503,7 +761,7 @@ struct Mistral5Engine::Impl {
     size_t vision_temp_peak_bytes = 0;
 
     // Host-resident tok_embeddings [vocab_size, dim] in BF16 (safetensors) or FP16 (GGUF)
-    std::vector<uint16_t> h_tok_embd_bf16;
+    UninitHostBuffer<uint16_t> h_tok_embd_bf16;
     bool tok_embd_is_f16 = false;
     GgufReader gguf_reader;
     bool use_gguf = false;
@@ -595,7 +853,7 @@ struct Mistral5Engine::Impl {
     int n_moe_total = 0;     // 28 (or 29 with MTP)
     int vram_slots = 0;
     uint8_t* d_expert_cache = nullptr;      // [vram_slots * expert_bytes] on V100 VRAM
-    std::vector<uint8_t> h_ram_experts;     // contiguous Host RAM arena for non-VRAM experts
+    UninitHostBuffer<uint8_t> h_ram_experts;     // contiguous Host RAM arena for non-VRAM experts
     int ram_slots = 0;
 
     // Residency maps:
@@ -677,6 +935,7 @@ struct Mistral5Engine::Impl {
         }
     };
     std::unique_ptr<WaveCopyPool> wave_copy_pool;
+    std::unique_ptr<DenseStageRing> dense_loader;
 
     // Pre-allocated host scratch for MoE prefill grouping (zero per-layer heap allocs)
     struct ExpGrp { int exp; int slot; int off; int cnt; };
@@ -1107,7 +1366,7 @@ struct Mistral5Engine::Impl {
     int32_t* h_argmax_pin = nullptr;        // [mtp_max_verify]
     kernels::MtpDraftSample* h_draft_sample_pin = nullptr;   // [1]
     kernels::MtpVerifyResult* h_mtp_verify_res_pin = nullptr; // [1]
-    std::vector<float> h_cpu_job_outs;      // [T * 10 * 768]
+    UninitHostBuffer<float> h_cpu_job_outs;      // [T * 10 * 768]
     std::vector<Mxfp4CpuPool::Job> cpu_jobs;
 
     // Issue #37: On-demand Pixtral Vision slab in pinned Host RAM + hysteresis VRAM cache
@@ -1321,6 +1580,7 @@ struct Mistral5Engine::Impl {
     }
 
     ~Impl() {
+        if (dense_loader) dense_loader.reset();
         {
             std::string dummy_err;
             flush_pending_checkpoint(false, dummy_err);
@@ -1500,59 +1760,221 @@ struct Mistral5Engine::Impl {
         return align256(ws_off);
     }
 
-    bool upload_f32_tensor(const SafetensorsStore& st, const std::string& key,
-                           float*& d_ptr, size_t expected_elems, std::string& err) {
-        std::vector<float> tmp(expected_elems);
+    enum class DenseSrcKind { ST_F32, ST_F16, ST_BF16, GGUF_F32, GGUF_F16, GGUF_BF16 };
+    struct DenseSrc {
+        DenseSrcKind kind = DenseSrcKind::ST_F32;
+        const uint8_t* st_ptr = nullptr;
+        const GgufTensorEntry* ge = nullptr;
+    };
+
+    bool resolve_f32_src(const SafetensorsStore& st, const std::string& key, size_t expected_elems,
+                         DenseSrc& out, std::string& err) {
         if (use_gguf) {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
             if (ge->ggml_type == 0) {
-                if (ge->nbytes != expected_elems * 4) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
+                if (ge->nbytes != expected_elems * 4) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F32;
             } else if (ge->ggml_type == 1) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                std::vector<uint16_t> h16(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f16_bits_to_f32(h16[i]);
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F16;
             } else if (ge->ggml_type == 30) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                std::vector<uint16_t> h16(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(h16[i]);
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_BF16;
             } else {
                 err = "unsupported GGUF type for f32 tensor " + key; return false;
             }
-        } else {
-            const TensorEntry* te = st.find(key);
-            if (!te) { err = "missing tensor: " + key; return false; }
-            if (!tensor_shape_elems(*te, expected_elems)) {
-                err = "tensor shape mismatch for " + key;
-                return false;
-            }
-            const uint8_t* src = st.ptr(*te);
-            if (te->dtype == "F32") {
-                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
-                std::memcpy(tmp.data(), src, expected_elems * 4);
-            } else if (te->dtype == "BF16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(s16[i]);
-            } else {
-                err = "unsupported dtype " + te->dtype + " for f32 tensor " + key;
-                return false;
-            }
+            out.ge = ge;
+            return true;
         }
+        const TensorEntry* te = st.find(key);
+        if (!te) { err = "missing tensor: " + key; return false; }
+        if (!tensor_shape_elems(*te, expected_elems)) {
+            err = "tensor shape mismatch for " + key;
+            return false;
+        }
+        out.st_ptr = st.ptr(*te);
+        if (te->dtype == "F32") {
+            if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F32;
+        } else if (te->dtype == "BF16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_BF16;
+        } else {
+            err = "unsupported dtype " + te->dtype + " for f32 tensor " + key;
+            return false;
+        }
+        return true;
+    }
+
+    bool resolve_f16_src(const SafetensorsStore& st, const std::string& key, size_t expected_elems,
+                         DenseSrc& out, std::string& err) {
+        if (use_gguf) {
+            const GgufTensorEntry* ge = gguf_reader.find(key);
+            if (!ge) { err = "missing GGUF tensor: " + key; return false; }
+            if (ge->ggml_type == 1) {
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F16;
+            } else if (ge->ggml_type == 0) {
+                if (ge->nbytes != expected_elems * 4) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_F32;
+            } else if (ge->ggml_type == 30) {
+                if (ge->nbytes != expected_elems * 2) { err = "GGUF tensor size mismatch for " + key; return false; }
+                out.kind = DenseSrcKind::GGUF_BF16;
+            } else {
+                err = "unsupported GGUF type for f16 matrix " + key; return false;
+            }
+            out.ge = ge;
+            return true;
+        }
+        const TensorEntry* te = st.find(key);
+        if (!te) { err = "missing tensor: " + key; return false; }
+        if (!tensor_shape_elems(*te, expected_elems)) {
+            err = "tensor shape mismatch for " + key;
+            return false;
+        }
+        out.st_ptr = st.ptr(*te);
+        if (te->dtype == "BF16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_BF16;
+        } else if (te->dtype == "F16") {
+            if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F16;
+        } else if (te->dtype == "F32") {
+            if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
+            out.kind = DenseSrcKind::ST_F32;
+        } else {
+            err = "unsupported dtype " + te->dtype + " for f16 matrix " + key;
+            return false;
+        }
+        return true;
+    }
+
+    void parallel_elems(size_t n, const std::function<void(size_t, size_t)>& fn) {
+        if (n == 0) return;
+        const int parts = dense_loader ? dense_loader->pool.num_threads() : 1;
+        if (parts <= 1 || n < 262144u) { fn(0, n); return; }
+        dense_loader->pool.run(parts, [&](int tid) {
+            const size_t i0 = n * (size_t)tid / (size_t)parts;
+            const size_t i1 = n * (size_t)(tid + 1) / (size_t)parts;
+            if (i0 < i1) fn(i0, i1);
+        });
+    }
+
+    bool fill_f32_from_src(const DenseSrc& src, size_t off, size_t count, float* dst,
+                           const std::string& key, std::string& err) {
+        switch (src.kind) {
+            case DenseSrcKind::ST_F32: {
+                const float* sf = reinterpret_cast<const float*>(src.st_ptr) + off;
+                std::memcpy(dst, sf, count * sizeof(float));
+                return true;
+            }
+            case DenseSrcKind::ST_BF16: {
+                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = bf16_to_f32(s16[i]);
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F32: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 4, dst, count * 4)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                return true;
+            }
+            case DenseSrcKind::GGUF_F16:
+            case DenseSrcKind::GGUF_BF16: {
+                uint8_t* p = reinterpret_cast<uint8_t*>(dst);
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, p, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                for (size_t i = count; i-- > 0;) {
+                    uint16_t bits = 0;
+                    std::memcpy(&bits, p + i * 2, 2);
+                    const float f = (src.kind == DenseSrcKind::GGUF_F16) ? f16_bits_to_f32(bits) : bf16_to_f32(bits);
+                    std::memcpy(p + i * 4, &f, 4);
+                }
+                return true;
+            }
+            default: err = "unsupported source for f32 tensor " + key; return false;
+        }
+    }
+
+    bool fill_f16_from_src(const DenseSrc& src, size_t off, size_t count, uint16_t* dst,
+                           float* f32_scratch, const std::string& key, std::string& err) {
+        switch (src.kind) {
+            case DenseSrcKind::ST_F16: {
+                std::memcpy(dst, src.st_ptr + off * 2, count * 2);
+                return true;
+            }
+            case DenseSrcKind::ST_BF16: {
+                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(bf16_to_f32(s16[i]));
+                });
+                return true;
+            }
+            case DenseSrcKind::ST_F32: {
+                const float* sf = reinterpret_cast<const float*>(src.st_ptr) + off;
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(sf[i]);
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F16: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, dst, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                return true;
+            }
+            case DenseSrcKind::GGUF_BF16: {
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 2, dst, count * 2)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                parallel_elems(count, [&](size_t a, size_t b) {
+                    for (size_t i = a; i < b; ++i) dst[i] = f32_to_f16(bf16_to_f32(dst[i]));
+                });
+                return true;
+            }
+            case DenseSrcKind::GGUF_F32: {
+                float* tmp = f32_scratch ? f32_scratch : reinterpret_cast<float*>(dst);
+                uint8_t* tmp_bytes = reinterpret_cast<uint8_t*>(tmp);
+                if (!gguf_reader.read_bytes_range(src.ge->file_offset + off * 4, tmp_bytes, count * 4)) {
+                    err = "failed reading GGUF tensor: " + key;
+                    return false;
+                }
+                uint8_t* dst_bytes = reinterpret_cast<uint8_t*>(dst);
+                for (size_t i = 0; i < count; ++i) {
+                    float v = 0.0f;
+                    std::memcpy(&v, tmp_bytes + i * 4, 4);
+                    const uint16_t h = f32_to_f16(v);
+                    std::memcpy(dst_bytes + i * 2, &h, 2);
+                }
+                return true;
+            }
+            default: err = "unsupported source for f16 matrix " + key; return false;
+        }
+    }
+
+    bool upload_f32_tensor(const SafetensorsStore& st, const std::string& key,
+                           float*& d_ptr, size_t expected_elems, std::string& err) {
+        DenseSrc src;
+        if (!resolve_f32_src(st, key, expected_elems, src, err)) return false;
         if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
-        M5_CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), expected_elems * sizeof(float), cudaMemcpyHostToDevice));
+        if (!dense_loader) { err = "dense loader not initialized"; return false; }
+        const int dev = stages[active_stage].gpu_id;
+        const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            DenseStageRing::Slot* slot = dense_loader->acquire(dev, err);
+            if (!slot) return false;
+            if (!fill_f32_from_src(src, off, count, reinterpret_cast<float*>(slot->host), key, err)) return false;
+            if (!dense_loader->copy_to_device(*slot, d_ptr + off, count * sizeof(float), stream, err)) return false;
+        }
         stats.vram_dense_bytes += expected_elems * sizeof(float);
         stage_mem[active_stage].dense += expected_elems * sizeof(float);
         return true;
@@ -1560,81 +1982,61 @@ struct Mistral5Engine::Impl {
 
     bool upload_f16_matrix(const SafetensorsStore& st, const std::string& key,
                            __half*& d_ptr, size_t expected_elems,
-                           std::vector<uint16_t>& host_scratch, std::string& err) {
-        if (host_scratch.size() < expected_elems) host_scratch.resize(expected_elems);
-        if (use_gguf) {
-            const GgufTensorEntry* ge = gguf_reader.find(key);
-            if (!ge) { err = "missing GGUF tensor: " + key; return false; }
-            if (ge->ggml_type == 1) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-            } else if (ge->ggml_type == 0) {
-                if (ge->nbytes != expected_elems * 4) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                std::vector<float> tmp(expected_elems);
-                if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(tmp[i]);
-            } else if (ge->ggml_type == 30) {
-                if (ge->nbytes != expected_elems * 2) {
-                    err = "GGUF tensor size mismatch for " + key;
-                    return false;
-                }
-                if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(host_scratch[i]));
-            } else {
-                err = "unsupported GGUF type for f16 matrix " + key; return false;
-            }
-        } else {
-            const TensorEntry* te = st.find(key);
-            if (!te) { err = "missing tensor: " + key; return false; }
-            if (!tensor_shape_elems(*te, expected_elems)) {
-                err = "tensor shape mismatch for " + key;
-                return false;
-            }
-            const uint8_t* src = st.ptr(*te);
-            if (te->dtype == "BF16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                const uint16_t* s16 = reinterpret_cast<const uint16_t*>(src);
-                const int nth = (expected_elems >= 262144 && cpu_pool) ? std::max(1, cpu_pool->num_threads()) : 1;
-                if (nth == 1) {
-                    for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(s16[i]));
-                } else {
-                    std::vector<std::thread> ths;
-                    ths.reserve((size_t)nth);
-                    size_t chunk = (expected_elems + (size_t)nth - 1) / (size_t)nth;
-                    for (int tid = 0; tid < nth; ++tid) {
-                        size_t i0 = (size_t)tid * chunk;
-                        size_t i1 = std::min(expected_elems, i0 + chunk);
-                        ths.emplace_back([&, i0, i1]() {
-                            for (size_t i = i0; i < i1; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(s16[i]));
-                        });
-                    }
-                    for (auto& th : ths) th.join();
-                }
-            } else if (te->dtype == "F16") {
-                if (te->nbytes != expected_elems * 2) { err = "tensor size mismatch for " + key; return false; }
-                std::memcpy(host_scratch.data(), src, expected_elems * 2);
-            } else if (te->dtype == "F32") {
-                if (te->nbytes != expected_elems * 4) { err = "tensor size mismatch for " + key; return false; }
-                const float* sf = reinterpret_cast<const float*>(src);
-                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(sf[i]);
-            } else {
-                err = "unsupported dtype " + te->dtype + " for f16 matrix " + key;
-                return false;
-            }
-        }
+                           UninitHostBuffer<uint16_t>& host_scratch, std::string& err) {
+        (void)host_scratch;
+        DenseSrc src;
+        if (!resolve_f16_src(st, key, expected_elems, src, err)) return false;
         if (!d_ptr) {
             if (!gpu_alloc(d_ptr, expected_elems, err)) return false;
         }
-        M5_CUDA_CHECK(cudaMemcpy(d_ptr, host_scratch.data(), expected_elems * sizeof(__half), cudaMemcpyHostToDevice));
+        if (!dense_loader) { err = "dense loader not initialized"; return false; }
+        const int dev = stages[active_stage].gpu_id;
+        const size_t chunk_elems = (src.kind == DenseSrcKind::GGUF_F32)
+            ? (DenseStageRing::kSlotBytes / 4) : (DenseStageRing::kSlotBytes / 2);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            DenseStageRing::Slot* slot = dense_loader->acquire(dev, err);
+            if (!slot) return false;
+            uint16_t* dst = reinterpret_cast<uint16_t*>(slot->host);
+            float* f32_scratch = (src.kind == DenseSrcKind::GGUF_F32) ? reinterpret_cast<float*>(slot->host) : nullptr;
+            if (!fill_f16_from_src(src, off, count, dst, f32_scratch, key, err)) return false;
+            if (!dense_loader->copy_to_device(*slot, reinterpret_cast<uint8_t*>(d_ptr) + off * 2,
+                                              count * 2, stream, err)) return false;
+        }
         stats.vram_dense_bytes += expected_elems * sizeof(__half);
         stage_mem[active_stage].dense += expected_elems * sizeof(__half);
         return true;
+    }
+
+    // Direct host conversions used by --vision-ondemand (no GPU round trip).
+    bool upload_f32_tensor_to_host(const SafetensorsStore& st, const std::string& key,
+                                   float* dst, size_t expected_elems, std::string& err) {
+        if (!dst) { err = "null host destination for " + key; return false; }
+        DenseSrc src;
+        if (!resolve_f32_src(st, key, expected_elems, src, err)) return false;
+        const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+        for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+            const size_t count = std::min(chunk_elems, expected_elems - off);
+            if (!fill_f32_from_src(src, off, count, dst + off, key, err)) return false;
+        }
+        return true;
+    }
+
+    bool upload_f16_matrix_to_host(const SafetensorsStore& st, const std::string& key,
+                                   uint16_t* dst, size_t expected_elems, std::string& err) {
+        if (!dst) { err = "null host destination for " + key; return false; }
+        DenseSrc src;
+        if (!resolve_f16_src(st, key, expected_elems, src, err)) return false;
+        if (src.kind == DenseSrcKind::GGUF_F32) {
+            const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
+            std::unique_ptr<float[]> tmp(new float[chunk_elems]);
+            for (size_t off = 0; off < expected_elems; off += chunk_elems) {
+                const size_t count = std::min(chunk_elems, expected_elems - off);
+                if (!fill_f16_from_src(src, off, count, dst + off, tmp.get(), key, err)) return false;
+            }
+            return true;
+        }
+        return fill_f16_from_src(src, 0, expected_elems, dst, nullptr, key, err);
     }
 
     bool linear_fp16(float* d_out, const __half* d_W, const float* d_in,
@@ -1982,11 +2384,25 @@ struct Mistral5Engine::Impl {
             if (stage_mem[stage].total >= bytes) stage_mem[stage].total -= bytes;
         };
 
-        // Copy tail rows from Stage 1 to Stage 0 through a pinned staging buffer.
-        bool ok = true;
+        // Copy tail rows from Stage 1 to Stage 0. Prefer direct P2P D2D (both directions already verified);
+        // fall back to the pinned-host bounce only if the peer copy itself fails.
+        bool ok = false;
         {
+            const size_t bytes = (size_t)hi_rows * (size_t)E * sizeof(__half);
+            cudaSetDevice(g1);
+            cudaError_t ce = cudaMemcpyPeerAsync(w_hi, g0, d_lm_head + (size_t)v_split * (size_t)E, g1,
+                                                 bytes, stages[1].copy_stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(stages[1].copy_stream);
+            if (ce == cudaSuccess) {
+                ok = true;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        if (!ok) {
             const size_t chunk_rows = std::max<size_t>(1, (32ull << 20) / ((size_t)E * sizeof(__half)));
             uint16_t* hstage = nullptr;
+            cudaSetDevice(g0);
             if (cudaHostAlloc(reinterpret_cast<void**>(&hstage), chunk_rows * (size_t)E * sizeof(__half), cudaHostAllocDefault) != cudaSuccess) {
                 cudaGetLastError();
                 ok = false;
@@ -2455,7 +2871,7 @@ struct Mistral5Engine::Impl {
         // 1. Copy tok_embeddings to Host RAM (1.5 GiB BF16 or FP16) so VRAM stays free for experts.
         {
             size_t elems = (size_t)cfg.vocab_size * (size_t)E;
-            h_tok_embd_bf16.resize(elems);
+            h_tok_embd_bf16.ensure(elems);
             if (use_gguf) {
                 const GgufTensorEntry* ge = gguf_reader.find("tok_embeddings.weight");
                 if (!ge) { err = "tok_embeddings.weight missing in GGUF"; return false; }
@@ -2483,7 +2899,7 @@ struct Mistral5Engine::Impl {
             if (opts.gpu2_id < 0) { err = "--tp 2 requires --gpus <id0,id1> (or --gpu2)"; return false; }
             if (!use_gguf) { err = "--tp 2 currently requires native GGUF model"; return false; }
             tp2 = std::make_unique<Tp2Runner>();
-            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16, tok_embd_is_f16, err)) {
+            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16.data(), tok_embd_is_f16, err)) {
                 tp2.reset();
                 return false;
             }
@@ -2497,7 +2913,9 @@ struct Mistral5Engine::Impl {
         }
 
         // 2. Upload top-level + per-block Dense weights to Stage 0 / Stage 1 in FP16/FP32.
-        std::vector<uint16_t> f16_scratch;
+        dense_loader = std::make_unique<DenseStageRing>();
+        if (!dense_loader->init(cpu_pool->num_threads(), err)) return false;
+        UninitHostBuffer<uint16_t> f16_scratch;
         if (!switch_stage(n_stages - 1, err)) return false;
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
         if (!upload_f32_tensor(st, "norm.weight", d_out_norm, (size_t)E, err)) return false;
@@ -2630,28 +3048,10 @@ struct Mistral5Engine::Impl {
             const int VF = cfg.vis_ff;
             const int VP = cfg.vis_patch;
             const int VM = cfg.vis_spatial_merge;
-            if (!upload_f16_matrix(st, "vision_encoder.patch_conv.weight", vision.patch_conv, (size_t)VD * 3 * VP * VP, f16_scratch, err)) return false;
-            if (!upload_f32_tensor(st, "vision_encoder.ln_pre.weight", vision.ln_pre, (size_t)VD, err)) return false;
             vision.layers.resize((size_t)cfg.vis_layers);
-            for (int vl = 0; vl < cfg.vis_layers; ++vl) {
-                auto& vw = vision.layers[(size_t)vl];
-                std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
-                if (!upload_f32_tensor(st, vp + ".attention_norm.weight", vw.attn_norm, (size_t)VD, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wq.weight", vw.wq, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wk.weight", vw.wk, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wv.weight", vw.wv, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wo.weight", vw.wo, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f32_tensor(st, vp + ".ffn_norm.weight", vw.ffn_norm, (size_t)VD, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w1.weight", vw.w1, (size_t)VF * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w2.weight", vw.w2, (size_t)VD * VF, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w3.weight", vw.w3, (size_t)VF * VD, f16_scratch, err)) return false;
-            }
-            if (!upload_f32_tensor(st, "pre_mm_projector_norm.weight", vision.pre_proj_norm, (size_t)VD, err)) return false;
-            if (!upload_f16_matrix(st, "patch_merger.merging_layer.weight", vision.patch_merge, (size_t)VD * (VD * VM * VM), f16_scratch, err)) return false;
-            if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
-            if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
             if (opts.vision_ondemand) {
-                // Issue #37: Pack all Vision weights into a single contiguous pinned Host RAM slab and free VRAM!
+                // Issue #37/#86: load Vision weights directly into one contiguous pinned Host RAM slab
+                // (no temporary VRAM upload + D2H round trip). Layout/256B alignment is unchanged.
                 auto add_slot = [&](auto*& p, size_t cnt) {
                     size_t nb = cnt * sizeof(*p);
                     size_t off = (vision_slab_bytes + 255ull) & ~255ull;
@@ -2686,32 +3086,85 @@ struct Mistral5Engine::Impl {
                     return false;
                 }
                 h_vision_blob_pin = static_cast<uint8_t*>(hraw);
-                for (const auto& sl : vision_slab_slots) {
-                    void* dptr = *sl.ptr_field;
-                    M5_CUDA_CHECK(cudaMemcpy(h_vision_blob_pin + sl.offset, dptr, sl.nbytes, cudaMemcpyDeviceToHost));
-                    // Free individual GPU allocation & remove from stage alloc list
-                    auto& allocs = stages[0].gpu_allocs;
-                    auto it = std::find(allocs.begin(), allocs.end(), dptr);
-                    if (it != allocs.end()) allocs.erase(it);
-                    cudaFree(dptr);
-                    *sl.ptr_field = nullptr;
-                    if (stats.vram_dense_bytes >= sl.nbytes) stats.vram_dense_bytes -= sl.nbytes;
-                    if (stage_mem[0].dense >= sl.nbytes) stage_mem[0].dense -= sl.nbytes;
-                    if (stage_mem[0].total >= sl.nbytes) stage_mem[0].total -= sl.nbytes;
+                size_t si = 0;
+                auto slab_u16 = [&](size_t nb) -> uint16_t* {
+                    if (si >= vision_slab_slots.size() || vision_slab_slots[si].nbytes != nb) {
+                        err = "on-demand Vision slab layout mismatch";
+                        return nullptr;
+                    }
+                    return reinterpret_cast<uint16_t*>(h_vision_blob_pin + vision_slab_slots[si++].offset);
+                };
+                auto slab_f32 = [&](size_t nb) -> float* {
+                    if (si >= vision_slab_slots.size() || vision_slab_slots[si].nbytes != nb) {
+                        err = "on-demand Vision slab layout mismatch";
+                        return nullptr;
+                    }
+                    return reinterpret_cast<float*>(h_vision_blob_pin + vision_slab_slots[si++].offset);
+                };
+                const size_t kBlk = (size_t)VD * 3 * VP * VP;
+                if (!upload_f16_matrix_to_host(st, "vision_encoder.patch_conv.weight", slab_u16(kBlk * 2), kBlk, err)) return false;
+                if (!upload_f32_tensor_to_host(st, "vision_encoder.ln_pre.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                for (int vl = 0; vl < cfg.vis_layers; ++vl) {
+                    auto& vw = vision.layers[(size_t)vl];
+                    std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
+                    const size_t nvd2 = (size_t)VD * VD * 2, nvdf = (size_t)VF * VD * 2;
+                    if (!upload_f32_tensor_to_host(st, vp + ".attention_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wq.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wk.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wv.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wo.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f32_tensor_to_host(st, vp + ".ffn_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w1.weight", slab_u16(nvdf), (size_t)VF * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w2.weight", slab_u16(nvdf), (size_t)VD * VF, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w3.weight", slab_u16(nvdf), (size_t)VF * VD, err)) return false;
+                    (void)vw;
                 }
+                const size_t nmerge = (size_t)VD * (VD * VM * VM) * 2;
+                const size_t nin = (size_t)E * VD * 2;
+                const size_t nout = (size_t)E * E * 2;
+                if (!upload_f32_tensor_to_host(st, "pre_mm_projector_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                if (!upload_f16_matrix_to_host(st, "patch_merger.merging_layer.weight", slab_u16(nmerge), (size_t)VD * (VD * VM * VM), err)) return false;
+                if (!upload_f16_matrix_to_host(st, "vision_language_adapter.w_in.weight", slab_u16(nin), (size_t)E * VD, err)) return false;
+                if (!upload_f16_matrix_to_host(st, "vision_language_adapter.w_out.weight", slab_u16(nout), (size_t)E * E, err)) return false;
+                if (si != vision_slab_slots.size()) {
+                    err = "on-demand Vision slab layout mismatch";
+                    return false;
+                }
+                for (const auto& sl : vision_slab_slots) *sl.ptr_field = nullptr;
                 vision_in_vram = false;
                 if (opts.verbose) {
                     std::fprintf(stderr, "[mistral5] On-demand Vision staged in pinned RAM: %.2f GiB (0.00 GiB VRAM resident, evict=%ds)\n",
                                  (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0), opts.vision_idle_evict_sec);
                 }
             } else {
+                if (!upload_f16_matrix(st, "vision_encoder.patch_conv.weight", vision.patch_conv, (size_t)VD * 3 * VP * VP, f16_scratch, err)) return false;
+                if (!upload_f32_tensor(st, "vision_encoder.ln_pre.weight", vision.ln_pre, (size_t)VD, err)) return false;
+                for (int vl = 0; vl < cfg.vis_layers; ++vl) {
+                    auto& vw = vision.layers[(size_t)vl];
+                    std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
+                    if (!upload_f32_tensor(st, vp + ".attention_norm.weight", vw.attn_norm, (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wq.weight", vw.wq, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wk.weight", vw.wk, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wv.weight", vw.wv, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wo.weight", vw.wo, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f32_tensor(st, vp + ".ffn_norm.weight", vw.ffn_norm, (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w1.weight", vw.w1, (size_t)VF * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w2.weight", vw.w2, (size_t)VD * VF, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w3.weight", vw.w3, (size_t)VF * VD, f16_scratch, err)) return false;
+                }
+                if (!upload_f32_tensor(st, "pre_mm_projector_norm.weight", vision.pre_proj_norm, (size_t)VD, err)) return false;
+                if (!upload_f16_matrix(st, "patch_merger.merging_layer.weight", vision.patch_merge, (size_t)VD * (VD * VM * VM), f16_scratch, err)) return false;
+                if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
+                if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
                 vision_in_vram = true;
             }
         }
-        f16_scratch.clear();
-        f16_scratch.shrink_to_fit();
-
+        if (!dense_loader->drain(err)) return false;
         // 3. Allocate FP16 or Q8_0 KV Cache + DSA Indexer K Cache + GDP states on their owning stage.
+        // Issue #99: KV/DSA/MTP KV caches are not zeroed. Every slot at [0, seq_len) is written by kv_store/
+        // layernorm_to_*cache before being read, and every attention/scorer/top-k kernel bounds reads to
+        // j < seq_len (sparse selections are only consumed when seq_len > top_k and contain written indices;
+        // split-KV scratch parts with no keys write l=0 and are skipped by the reduce).
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
         if (opts.kv_q8) {
             kv_k_q8.resize((size_t)cfg.n_attn_layers);
@@ -2724,12 +3177,12 @@ struct Mistral5Engine::Impl {
             const size_t id_nb = (size_t)ID / 32u;
             for (int i = 0; i < cfg.n_attn_layers; ++i) {
                 if (!switch_stage(attn_stage[(size_t)i], err)) return false;
-                if (!gpu_alloc(kv_k_q8[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_k_s[i],  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(kv_v_q8[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_v_s[i],  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(idx_k_q8[i], (size_t)opts.max_ctx * ID,    err, true)) return false;
-                if (!gpu_alloc(idx_k_s[i],  (size_t)opts.max_ctx * id_nb, err, true)) return false;
+                if (!gpu_alloc(kv_k_q8[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_k_s[i],  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(kv_v_q8[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_v_s[i],  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(idx_k_q8[i], (size_t)opts.max_ctx * ID,    err)) return false;
+                if (!gpu_alloc(idx_k_s[i],  (size_t)opts.max_ctx * id_nb, err)) return false;
                 const size_t kv_bytes = (size_t)opts.max_ctx * ((2u * KV_DIM + ID) + (2u * kv_nb + id_nb) * sizeof(__half));
                 stats.vram_kv_state_bytes += kv_bytes;
                 stage_mem[active_stage].kv += kv_bytes;
@@ -2740,9 +3193,9 @@ struct Mistral5Engine::Impl {
             idx_k.resize((size_t)cfg.n_attn_layers);
             for (int i = 0; i < cfg.n_attn_layers; ++i) {
                 if (!switch_stage(attn_stage[(size_t)i], err)) return false;
-                if (!gpu_alloc(kv_k[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_v[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(idx_k[i], (size_t)opts.max_ctx * ID, err, true)) return false;
+                if (!gpu_alloc(kv_k[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_v[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(idx_k[i], (size_t)opts.max_ctx * ID, err)) return false;
                 const size_t kv_bytes = (size_t)opts.max_ctx * (2 * KV_DIM + ID) * sizeof(__half);
                 stats.vram_kv_state_bytes += kv_bytes;
                 stage_mem[active_stage].kv += kv_bytes;
@@ -2787,19 +3240,19 @@ struct Mistral5Engine::Impl {
             if (opts.kv_q8) {
                 const size_t kv_nb = (size_t)KV_DIM / 32u;
                 const size_t id_nb = (size_t)ID / 32u;
-                if (!gpu_alloc(mtp_kv_k_q8, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_k_s,  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v_q8, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v_s,  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k_q8, (size_t)opts.max_ctx * ID,    err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k_s,  (size_t)opts.max_ctx * id_nb, err, true)) return false;
+                if (!gpu_alloc(mtp_kv_k_q8, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_k_s,  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(mtp_kv_v_q8, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_v_s,  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(mtp_idx_k_q8, (size_t)opts.max_ctx * ID,    err)) return false;
+                if (!gpu_alloc(mtp_idx_k_s,  (size_t)opts.max_ctx * id_nb, err)) return false;
                 const size_t kv_bytes = (size_t)opts.max_ctx * ((2u * KV_DIM + ID) + (2u * kv_nb + id_nb) * sizeof(__half));
                 stats.vram_kv_state_bytes += kv_bytes;
                 stage_mem[active_stage].kv += kv_bytes;
             } else {
-                if (!gpu_alloc(mtp_kv_k, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k, (size_t)opts.max_ctx * ID, err, true)) return false;
+                if (!gpu_alloc(mtp_kv_k, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_v, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_idx_k, (size_t)opts.max_ctx * ID, err)) return false;
                 const size_t kv_bytes = (size_t)opts.max_ctx * (2 * KV_DIM + ID) * sizeof(__half);
                 stats.vram_kv_state_bytes += kv_bytes;
                 stage_mem[active_stage].kv += kv_bytes;
@@ -2890,7 +3343,7 @@ struct Mistral5Engine::Impl {
             // so size the host bounce buffer to the real chunk limit instead of kMaxSlabT.
             if (!pin_alloc(h_handoff_R_pin, (size_t)max_batch_T * (size_t)WR * (size_t)E, err)) return false;
         }
-        h_cpu_job_outs.resize((size_t)T * cfg.top_k * LD);
+        h_cpu_job_outs.ensure((size_t)T * cfg.top_k * LD);
         cpu_jobs.reserve((size_t)T * cfg.top_k);
 
         const int n_pp_bufs_stage = (n_stages == 2) ? 2 : kPpStageBufs;
@@ -3308,11 +3761,13 @@ struct Mistral5Engine::Impl {
                   std::to_string(stats.ram_expert_bytes >> 30) + " GiB); check V100 free VRAM.";
             return false;
         }
-        st.advise_dontneed();
         // Phase-Split tail backup only needed in single-GPU mode when experts overflow to Host RAM
         phase_backup_cap = (n_stages == 1 && ram_slots > 0) ? std::min(vram_slots / 3, 1200) : 0;
+        // Issue #45/#147: SOA layout for VRAM-resident MXFP4 experts. Decided before loading so
+        // the host packer can emit SOA bytes directly (RAM/CPU experts stay AOS).
+        mxfp4_soa_enabled = ((ram_slots == 0 || (n_stages == 2 && phase_backup_cap == 0)) && !opts.mxfp4_split_half);
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
-        h_ram_experts.resize((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
+        h_ram_experts.ensure((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
         h_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
         h_ram_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
 
@@ -3334,6 +3789,15 @@ struct Mistral5Engine::Impl {
             (n_stages == 2) ? (stages[1].vram_slots % std::max(1, stage_moe_layers[1])) : 0
         };
         const int load_threads = std::max(1, cpu_pool->num_threads());
+        int load_pp_seq[2] = {0, 0};
+        bool load_pp_pending[2][2] = {{false, false}, {false, false}};
+        const uint64_t mxfp4_w1_blks = (uint64_t)FE * (uint64_t)(LD >> 5);
+        const uint64_t mxfp4_w2_blks = (uint64_t)LD * (uint64_t)(FE >> 5);
+        std::vector<std::unique_ptr<uint8_t[]>> gguf_soa_tmp;
+        if (use_gguf && mxfp4_soa_enabled && vram_slots > 0) {
+            gguf_soa_tmp.resize((size_t)load_threads);
+            for (auto& p : gguf_soa_tmp) p.reset(new uint8_t[expert_bytes]);
+        }
 
         auto load_moe_layer_experts = [&](int m, const std::string& lp) -> bool {
             const int stg = moe_stage[(size_t)m];
@@ -3390,29 +3854,40 @@ struct Mistral5Engine::Impl {
                 int e0 = w * kPpStageSlots;
                 int e1 = std::min(layer_vram, e0 + kPpStageSlots);
                 int cnt = e1 - e0;
-                int b = w & 1;
-                if (w >= 2) {
+                const int b = load_pp_seq[stg] & 1;
+                ++load_pp_seq[stg];
+                if (load_pp_pending[stg][b]) {
                     M5_CUDA_CHECK(cudaEventSynchronize(ev_pp_copy[b]));
+                    load_pp_pending[stg][b] = false;
                 }
                 uint8_t* h_dst = h_pp_stage_pin[b];
                 std::atomic<bool> io_ok{true};
-                std::vector<std::thread> ths;
-                ths.reserve((size_t)load_threads);
-                for (int tid = 0; tid < load_threads; ++tid) {
-                    ths.emplace_back([&, tid]() {
-                        for (int i = tid; i < cnt; i += load_threads) {
-                            int e = e0 + i;
-                            uint8_t* dst = h_dst + (size_t)i * expert_bytes;
-                            if (use_gguf) {
-                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) io_ok.store(false);
-                            } else {
-                                pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
-                                pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
+                dense_loader->pool.run(load_threads, [&](int tid) {
+                    for (int i = tid; i < cnt; i += load_threads) {
+                        int e = e0 + i;
+                        uint8_t* dst = h_dst + (size_t)i * expert_bytes;
+                        if (use_gguf) {
+                            if (mxfp4_soa_enabled) {
+                                uint8_t* tmp = gguf_soa_tmp[(size_t)tid].get();
+                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, tmp)) {
+                                    io_ok.store(false);
+                                    return;
+                                }
+                                aos_to_soa_mxfp4_host(dst, tmp, mxfp4_w1_blks);
+                                aos_to_soa_mxfp4_host(dst + w1_bytes, tmp + w1_bytes, mxfp4_w2_blks);
+                            } else if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
+                                io_ok.store(false);
+                                return;
                             }
+                        } else if (mxfp4_soa_enabled) {
+                            pack_mxfp4_matrix_soa(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix_soa(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
+                        } else {
+                            pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
                         }
-                    });
-                }
-                for (auto& th : ths) th.join();
+                    }
+                });
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for VRAM experts layer " + std::to_string(m); return false; }
                 int slot0 = next_vram_slot_s[stg];
                 const int tail_start = stages[stg].vram_slots - phase_backup_cap;
@@ -3430,6 +3905,7 @@ struct Mistral5Engine::Impl {
                                               h_dst, (size_t)cnt * expert_bytes,
                                               cudaMemcpyHostToDevice, copy_stream));
                 M5_CUDA_CHECK(cudaEventRecord(ev_pp_copy[b], copy_stream));
+                load_pp_pending[stg][b] = true;
             }
 
             // 2. Parallel pack/pread RAM experts directly into h_ram_experts (overlaps with last VRAM PCIe wave!)
@@ -3438,28 +3914,23 @@ struct Mistral5Engine::Impl {
                 int rslot0 = next_ram_slot;
                 for (int i = 0; i < ram_cnt; ++i) h_ram_slot_of[(size_t)m][(size_t)(layer_vram + i)] = next_ram_slot++;
                 std::atomic<bool> io_ok{true};
-                std::vector<std::thread> ths;
-                ths.reserve((size_t)load_threads);
-                for (int tid = 0; tid < load_threads; ++tid) {
-                    ths.emplace_back([&, tid]() {
-                        for (int i = tid; i < ram_cnt; i += load_threads) {
-                            int e = layer_vram + i;
-                            uint8_t* dst = h_ram_experts.data() + (size_t)(rslot0 + i) * expert_bytes;
-                            if (use_gguf) {
-                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) io_ok.store(false);
-                            } else {
-                                pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
-                                pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
+                dense_loader->pool.run(load_threads, [&](int tid) {
+                    for (int i = tid; i < ram_cnt; i += load_threads) {
+                        int e = layer_vram + i;
+                        uint8_t* dst = h_ram_experts.data() + (size_t)(rslot0 + i) * expert_bytes;
+                        if (use_gguf) {
+                            if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
+                                io_ok.store(false);
+                                return;
                             }
+                        } else {
+                            pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
                         }
-                    });
-                }
-                for (auto& th : ths) th.join();
+                    }
+                });
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for RAM experts layer " + std::to_string(m); return false; }
             }
-            M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-            if (use_gguf) gguf_reader.advise_dontneed();
-            else st.advise_dontneed();
             return true;
         };
 
@@ -3470,7 +3941,13 @@ struct Mistral5Engine::Impl {
         if (mtp.loaded) {
             if (!load_moe_layer_experts(mtp.moe_idx, "mtp_layers.0")) return false;
         }
-        st.advise_dontneed();
+        // Finish all pipelined expert H2D transfers once at the end of loading (not per layer).
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+        }
+        if (!switch_stage(0, err)) return false;
+        dense_loader.reset();
 
         // Issue #121: the host MoE staging buffers are only needed during expert loading and when
         // a stage has RAM-expert overflow. Release the unused ones now (2-GPU keeps 1 of 2 per
@@ -3501,42 +3978,16 @@ struct Mistral5Engine::Impl {
                 if (!switch_stage(prev_active, err)) return false;
             }
         }
+        if (!switch_stage(0, err)) return false;
 
-        // Load-time GPU SOA repack (Issue #45): converts 17B AOS -> 16B-aligned uint4 quants + uint8_t scales (+0B VRAM, ~55ms!)
-        // Safe on 2-GPU even when ram_slots > 0 (e.g. 1M ctx where only MTP mi=28 spills to RAM):
-        // VRAM experts in d_expert_cache are repacked to SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync on all 28 main layers),
-        // while staged RAM experts (!is_staged == false) and CPU decode keep AOS format, and 2-GPU never rebalances or borrows tail slots.
-        mxfp4_soa_enabled = ((ram_slots == 0 || (n_stages == 2 && phase_backup_cap == 0)) && !opts.mxfp4_split_half);
-        if (mxfp4_soa_enabled) {
-            const uint64_t w1_blks = (uint64_t)FE * (uint64_t)(LD >> 5);
-            const uint64_t w2_blks = (uint64_t)LD * (uint64_t)(FE >> 5);
-            for (int s = 0; s < n_stages; ++s) {
-                if (!switch_stage(s, err)) return false;
-                const int n_slots = stages[s].vram_slots;
-                uint8_t* repack_buf = (d_pp_stage[0] != nullptr)
-                    ? d_pp_stage[0]
-                    : reinterpret_cast<uint8_t*>(d_moe_h_f16);
-                const int repack_batch = (d_pp_stage[0] != nullptr)
-                    ? kPpStageSlots
-                    : std::max(1, (int)(((size_t)kMaxHBatchRows * (size_t)FE * sizeof(__half)) / expert_bytes));
-                for (int sl = 0; sl < n_slots; sl += repack_batch) {
-                    const int cnt = std::min(repack_batch, n_slots - sl);
-                    for (int i = 0; i < cnt; ++i) {
-                        const uint8_t* src_e = d_expert_cache + (size_t)(sl + i) * expert_bytes;
-                        uint8_t* dst_e = repack_buf + (size_t)i * expert_bytes;
-                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w1_blks + 255ull) / 256ull), 256u, 0, stream>>>(
-                            dst_e, src_e, w1_blks);
-                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w2_blks + 255ull) / 256ull), 256u, 0, stream>>>(
-                            dst_e + w1_bytes, src_e + w1_bytes, w2_blks);
-                    }
-                    M5_CUDA_CHECK(cudaMemcpyAsync(
-                        d_expert_cache + (size_t)sl * expert_bytes, repack_buf,
-                        (size_t)cnt * expert_bytes, cudaMemcpyDeviceToDevice, stream));
-                }
-                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
-            }
-            if (!switch_stage(0, err)) return false;
-        }
+        // Drop page cache once after every weight has been consumed (never per MoE layer:
+        // per-layer DONTNEED discarded readahead pages needed by the following layers).
+        if (use_gguf) gguf_reader.advise_dontneed();
+        else st.advise_dontneed();
+
+        // Load-time SOA (Issue #45) is emitted directly by the host packer above (#147):
+        // VRAM experts in d_expert_cache are already SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync),
+        // while staged RAM experts and CPU decode keep AOS format.
 
         // Upload residency table d_slot_of [n_moe_total * NE] to each stage.
         std::vector<int32_t> flat_slots((size_t)total_experts);
