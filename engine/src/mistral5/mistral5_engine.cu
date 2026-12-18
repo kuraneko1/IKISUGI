@@ -3003,7 +3003,11 @@ struct Mistral5Engine::Impl {
             kernels::vis_patch_merge_concat_kernel<<<mg, 256, 0, stream>>>(d_vcat, d_vx, (uint32_t)gh, (uint32_t)gw, (uint32_t)VD);
             if (!vis_gemm(d_vm, vision.patch_merge, d_vcat, Nm, VD, 4 * VD)) return false;
             if (!vis_gemm(d_va, vision.adapter_in, d_vm, Nm, E, VD)) return false;
-            kernels::gelu_exact_kernel<<<(uint32_t)(((size_t)Nm * E + 255) / 256), 256, 0, stream>>>(d_va, (size_t)Nm * E);
+            if (cfg.vis_gelu_tanh) {
+                kernels::gelu_tanh_kernel<<<(uint32_t)(((size_t)Nm * E + 255) / 256), 256, 0, stream>>>(d_va, (size_t)Nm * E);
+            } else {
+                kernels::gelu_exact_kernel<<<(uint32_t)(((size_t)Nm * E + 255) / 256), 256, 0, stream>>>(d_va, (size_t)Nm * E);
+            }
             if (!vis_gemm(d_vout, vision.adapter_out, d_va, Nm, E, E)) return false;
 
             out_embeds.resize((size_t)Nm * E);

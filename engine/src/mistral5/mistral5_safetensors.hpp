@@ -271,6 +271,7 @@ inline bool parse_mistral5_config_json(const JsonVal& root, Mistral5Config& cfg,
         cfg.vis_spatial_merge = v["spatial_merge_size"].as_int(2);
         cfg.vis_max_image_size = v["max_image_size"].as_int(1540);
         cfg.vis_rope_theta = v["rope_theta"].as_float(10000.0f);
+        cfg.vis_gelu_tanh = v["projector_gelu_tanh_approximate"].as_bool(false);
         cfg.image_token_id = v["image_token_id"].as_int(10);
         cfg.image_break_token_id = v["image_break_token_id"].as_int(12);
         cfg.image_end_token_id = v["image_end_token_id"].as_int(13);
