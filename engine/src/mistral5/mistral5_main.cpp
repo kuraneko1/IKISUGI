@@ -44,6 +44,7 @@ static void print_usage(const char* prog) {
         "  --moe-qgemm-ref         Use vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA MoE kernel for A/B (#32)\n"
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
         "  --gpipe-chunk <N>       Opt-in 2-GPU P2P GPipe prefill chunk (64..2048 multiple of 64; default 2048) (#111)\n"
+        "  --split-lm-draft-partial Opt-in 2-GPU draft partial max/sum-exp merge, drops logits P2P copy (#140)\n"
         "  --draft-lmhead <m>      Draft-only MTP LMHead quantization: auto (default) | fp16 | int8 | mxfp4\n"
         "  --bench-runs <N>        Repeat full prefill+decode N times in one process (fresh state each)\n"
         "  --sweep-mtp-conf <csv>  Benchmark mtp_conf_threshold values in one loaded process\n"
@@ -229,6 +230,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--split-lm-draft-partial") opts.split_lm_draft_partial = true;
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {
             double v = 1.5;

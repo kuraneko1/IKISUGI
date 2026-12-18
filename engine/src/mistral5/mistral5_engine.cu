@@ -2580,9 +2580,13 @@ struct Mistral5Engine::Impl {
     }
 
     // MTP greedy draft split LM head (T=1): d_x already ready on Stage 1 stream.
-    // Writes the low-vocab half straight into d_logits and P2P-copies the high-vocab half logits
-    // into d_logits[v_lo..V) so argmax_conf_f32_kernel sees bit-identical full logits (identical
-    // greedy draft token AND identical confidence probability as the unsplit path).
+    // Default: writes the low-vocab half straight into d_logits and P2P-copies the high-vocab half
+    // logits into d_logits[v_lo..V) so argmax_conf_f32_kernel sees bit-identical full logits
+    // (identical greedy draft token AND identical confidence probability).
+    // Issue #140 opt-in (--split-lm-draft-partial / STRATA_SPLIT_LM_DRAFT_PARTIAL=1): exchanges only
+    // 16-byte LmHeadPartial structs and merges the two halves on Stage 1. The argmax token is exact
+    // (same tie-breaking), but the confidence sum-exp grouping differs from the full-vocab kernel, so
+    // the default stays on the logits-copy path until early-exit/output equivalence is measured.
     bool run_split_lm_greedy_draft(std::string& err) {
         const int E = cfg.dim, V = cfg.vocab_size;
         const int v_lo = lm_split_V, v_hi = V - v_lo;
@@ -2595,6 +2599,26 @@ struct Mistral5Engine::Impl {
         M5_CUDA_CHECK(cudaMemcpyPeerAsync(d_lm_hi_x, g0, d_x, g1, (size_t)E * sizeof(float), s0));
         M5_CUDA_CHECK(cudaStreamSynchronize(s0)); // x copy visible before Stage 0 GEMV
         launch_lm_half_gemv(s0, d_lm_head_hi, d_lm_hi_x, d_lm_logits_hi, 1, v_hi);
+        if (opts.split_lm_draft_partial) {
+            kernels::lm_head_partial_conf_kernel<<<1u, 1024u, 0, s0>>>(
+                d_lm_part_hi, d_lm_logits_hi, (uint32_t)v_hi, 1u);
+            M5_CUDA_CHECK(cudaEventRecord(ev_lm_hi_done, s0));
+            M5_CUDA_CHECK(cudaSetDevice(g1));
+            launch_lm_half_gemv(s1, d_lm_head, d_x, d_logits, 1, v_lo);
+            kernels::lm_head_partial_conf_kernel<<<1u, 1024u, 0, s1>>>(
+                d_lm_part_lo, d_logits, (uint32_t)v_lo, 1u);
+            M5_CUDA_CHECK(cudaSetDevice(g0));
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_lm_hi_done));
+            M5_CUDA_CHECK(cudaSetDevice(g1));
+            M5_CUDA_CHECK(cudaMemcpyPeerAsync(d_lm_part_hi_mirror, g1, d_lm_part_hi, g0,
+                                              sizeof(kernels::LmHeadPartial), s1));
+            M5_CUDA_CHECK(cudaStreamSynchronize(s1)); // lo partial + hi partial copy complete
+            kernels::lm_head_merge_conf_kernel<<<1u, 32u, 0, s1>>>(
+                d_draft_sample, d_lm_part_lo, d_lm_part_hi_mirror, (uint32_t)v_lo);
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_draft_sample_pin, d_draft_sample, sizeof(kernels::MtpDraftSample),
+                                          cudaMemcpyDeviceToHost, s1));
+            return true;
+        }
         M5_CUDA_CHECK(cudaEventRecord(ev_lm_hi_done, s0));
         M5_CUDA_CHECK(cudaSetDevice(g1));
         launch_lm_half_gemv(s1, d_lm_head, d_x, d_logits, 1, v_lo);
@@ -2703,6 +2727,9 @@ struct Mistral5Engine::Impl {
             moe_overlap_enabled = !(ov != nullptr && ov[0] == '0');
         }
         if (const char* e = std::getenv("STRATA_MOE_DOWN_VARIANT")) moe_down_variant = std::atoi(e);
+        if (const char* e = std::getenv("STRATA_SPLIT_LM_DRAFT_PARTIAL")) {
+            if (e[0] == '1') opts.split_lm_draft_partial = true;
+        }
         // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (default 2048 unchanged; CLI wins over env).
         {
             int chunk = opts.gpipe_chunk;

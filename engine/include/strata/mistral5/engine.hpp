@@ -34,6 +34,7 @@ struct Mistral5Options {
     bool kv_q8 = false;              // Q8_0 (block-32 INT8) KV + DSA K cache (~2x smaller VRAM, enables 1M ctx on 2x V100)
     int draft_lmhead = 0;            // 0=auto (MXFP4 if fits, else INT8), 1=FP16, 2=INT8, 3=MXFP4 (draft-only, verified output exact)
     bool target_lmhead_mx = false;   // APPROXIMATE: use MXFP4 SOA LM head for the verified/final target path too (default false = exact)
+    bool split_lm_draft_partial = false; // Issue #140: opt-in 2-GPU draft partial max/sum-exp merge (drops hi-logits P2P copy; confidence grouping differs)
     bool verbose = true;
 };
 
