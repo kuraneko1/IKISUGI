@@ -142,6 +142,7 @@ struct Tp2Rank {
     cudaGraphExec_t mtp_graph = nullptr;
     bool mtp_graph_dsa = false;
     bool mtp_graph_hnext = false;
+    int mtp_graph_h_off = -1;
 
     template <typename T>
     bool alloc(T*& ptr, size_t count, std::string& err, bool zero = false) {
@@ -2335,12 +2336,13 @@ struct Tp2Runner {
             auto emit_mtp_rank = [&](int rk) -> bool {
                 auto& x = r[rk];
                 cudaSetDevice(x.gpu_id);
+                const float* mtp_h_in = x.d_mtp_h + (size_t)h_off * E;
                 if (tok_embd_is_f16) {
                     kernels::mtp_concat_norm_u16_kernel<true><<<1u, 256u, 0, x.stream>>>(
-                        x.d_mtp_cat, x.d_mtp_emb, x.d_mtp_h, x.mtp.norm_e, x.mtp.norm_h, 1u, (uint32_t)E, cfg.norm_eps);
+                        x.d_mtp_cat, x.d_mtp_emb, mtp_h_in, x.mtp.norm_e, x.mtp.norm_h, 1u, (uint32_t)E, cfg.norm_eps);
                 } else {
                     kernels::mtp_concat_norm_u16_kernel<false><<<1u, 256u, 0, x.stream>>>(
-                        x.d_mtp_cat, x.d_mtp_emb, x.d_mtp_h, x.mtp.norm_e, x.mtp.norm_h, 1u, (uint32_t)E, cfg.norm_eps);
+                        x.d_mtp_cat, x.d_mtp_emb, mtp_h_in, x.mtp.norm_e, x.mtp.norm_h, 1u, (uint32_t)E, cfg.norm_eps);
                 }
                 if (!linear_rank(rk, x.d_mtp_res, x.mtp.linear, x.d_mtp_cat, 1, E, 2 * E, err)) return false;
                 cudaSetDevice(x.gpu_id);
@@ -2366,7 +2368,8 @@ struct Tp2Runner {
             };
             bool need_capture = false;
             for (int rk = 0; rk < 2; ++rk) {
-                if (!r[rk].mtp_graph || r[rk].mtp_graph_dsa != need_dsa || r[rk].mtp_graph_hnext != write_h_next) {
+                if (!r[rk].mtp_graph || r[rk].mtp_graph_dsa != need_dsa ||
+                    r[rk].mtp_graph_hnext != write_h_next || r[rk].mtp_graph_h_off != h_off) {
                     need_capture = true;
                 }
             }
@@ -2390,6 +2393,7 @@ struct Tp2Runner {
                     if (ie != cudaSuccess) { err = cudaGetErrorString(ie); return false; }
                     x.mtp_graph_dsa = need_dsa;
                     x.mtp_graph_hnext = write_h_next;
+                    x.mtp_graph_h_off = h_off;
                 }
             }
             for (int rk = 0; rk < 2; ++rk) {
