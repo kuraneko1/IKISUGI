@@ -476,7 +476,7 @@ public:
     cudaStream_t st_gdn = nullptr;
     cudaEvent_t ev_ver_done = nullptr;
     cudaEvent_t ev_gdn_done = nullptr;
-    bool gdn_async_pending = false;
+    mutable bool gdn_async_pending = false;
     cublasHandle_t blas = nullptr;
     strata::prefill::Gemm gemm;
 
@@ -510,8 +510,10 @@ public:
     int32_t* d_pos = nullptr;
     bool use_cuda_graph = true;
     bool use_hmma_verify = false;
+    float hmma_margin = 0.0f;
     cudaGraphExec_t graph_dec = nullptr;
     cudaGraphExec_t graph_ver[kMaxVerify + 1] = {};
+    cudaGraphExec_t graph_ver_mmvq[kMaxVerify + 1] = {};
     float* d_last_h = nullptr;    // [N] target final hidden state at pos - 1
     float* d_tok_emb = nullptr;   // [N] single token embedding staging for DFly2
     // Native MTP (blk.64) 1-layer FP16 KV cache + scratch buffers (allocated only when m->mtp.loaded)
@@ -539,8 +541,10 @@ public:
     int32_t* d_pick = nullptr;
     float* d_prob = nullptr;
     float* d_am_pmax = nullptr;
+    float* d_am_pmax2 = nullptr;
     int32_t* d_am_pidx = nullptr;
     float* d_am_max = nullptr;
+    float* d_margin = nullptr;
     __half* x16 = nullptr;
     void* q8 = nullptr;
     void* q8_il = nullptr;
@@ -710,8 +714,10 @@ public:
         for (int k = 0; k < 3; ++k) d_ver_n_sel[k] = (int32_t*) dalloc((size_t) kMaxVerify * sizeof(int32_t));
         d_prob = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
         d_am_pmax = (float*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(float));
+        d_am_pmax2 = (float*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(float));
         d_am_pidx = (int32_t*) dalloc((size_t) kMaxVerify * kArgmaxSplits * sizeof(int32_t));
         d_am_max = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
+        d_margin = (float*) dalloc((size_t) kMaxVerify * sizeof(float));
 
         const int max_in = std::max({N, FF, H * HD});
         x16 = (__half*) dalloc((size_t) T * max_in * 2);
@@ -729,10 +735,14 @@ public:
     }
 
     ~Engine() {
+        wait_async_gdn();
         for (void* p : allocs) cudaFree(p);
         if (blas) cublasDestroy(blas);
         if (graph_dec) cudaGraphExecDestroy(graph_dec);
-        for (int i = 0; i <= kMaxVerify; ++i) if (graph_ver[i]) cudaGraphExecDestroy(graph_ver[i]);
+        for (int i = 0; i <= kMaxVerify; ++i) {
+            if (graph_ver[i]) cudaGraphExecDestroy(graph_ver[i]);
+            if (graph_ver_mmvq[i]) cudaGraphExecDestroy(graph_ver_mmvq[i]);
+        }
         if (h_embd_pin) cudaFreeHost(h_embd_pin);
         if (ev_ver_done) cudaEventDestroy(ev_ver_done);
         if (ev_gdn_done) cudaEventDestroy(ev_gdn_done);
@@ -741,6 +751,7 @@ public:
     }
 
     void reset() {
+        wait_async_gdn();
         pos = 0;
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         for (int i = 0; i < m->n_gdn; ++i) {
@@ -849,10 +860,11 @@ public:
                         S[gi], hc_b + (size_t) t_chk * C, C,
                         al_b + (size_t) t_chk * HV, be_b + (size_t) t_chk * HV,
                         z + (size_t) t_chk * HV * 128, L.ssm_norm, m->eps,
-                        gdn_y + (size_t) t_chk * HV * 128, HK, HV, rem, true);
+                        gdn_y + (size_t) t_chk * HV * 128, HK, HV, rem, true, false);
                 }
             } else {
-                k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify);
+                k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(
+                    S[gi], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV, T, !verify, (verify || T == 1));
             }
             mm(L.ssm_out, gdn_y, y, T);
         } else {
@@ -919,7 +931,7 @@ public:
                     idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
                 k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
                     idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
-                k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
+                k_qsa_v2_select_topk<<<T, 512, 0, st>>>(
                     idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
             }
 
@@ -1075,7 +1087,7 @@ public:
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }
 
-    void wait_async_gdn() {
+    void wait_async_gdn() const {
         if (gdn_async_pending) {
             CK(cudaStreamWaitEvent(st, ev_gdn_done, 0));
             gdn_async_pending = false;
@@ -1096,8 +1108,12 @@ public:
             }
             k_rms<<<n_log, kThreads, 0, st>>>(x_last, m->out_norm, h, N, m->eps);
             mm(m->lm_head, h, logits, n_log);
-            k_argmax_part<<<dim3(kArgmaxSplits, n_log), kThreads, 0, st>>>(logits, d_am_pmax, d_am_pidx, m->vocab_size);
-            k_argmax_merge<<<n_log, 64, 0, st>>>(d_am_pmax, d_am_pidx, d_pick, nullptr);
+            const bool want_margin = verify && use_hmma_verify && (hmma_margin > 0.0f);
+            k_argmax_part<<<dim3(kArgmaxSplits, n_log), kThreads, 0, st>>>(
+                logits, d_am_pmax, d_am_pidx, m->vocab_size, want_margin ? d_am_pmax2 : nullptr);
+            k_argmax_merge<<<n_log, 64, 0, st>>>(
+                d_am_pmax, d_am_pidx, d_pick, nullptr,
+                want_margin ? d_am_pmax2 : nullptr, want_margin ? d_margin : nullptr);
         }
     }
 
@@ -1113,7 +1129,7 @@ public:
                                ((pos + T - 1) / kQsaBlock <= kQsaTopBlocks) &&
                                (verify || T == 1);
         if (can_graph) {
-            cudaGraphExec_t& slot = verify ? graph_ver[T] : graph_dec;
+            cudaGraphExec_t& slot = verify ? (use_hmma_verify ? graph_ver[T] : graph_ver_mmvq[T]) : graph_dec;
             if (!slot) {
                 cudaGraph_t g = nullptr;
                 CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -1154,7 +1170,7 @@ public:
             }
             k_conv_seq<<<C / 128, 128, 0, st_gdn>>>(conv[i], v_qkv[i], lp->conv, v_hc[i], C, 2 * HK, m->eps, n_kept, true);
             k_gdn_seq<<<HV, dim3(128, 4), 0, st_gdn>>>(S[i], v_hc[i], C, v_alpha[i], v_beta[i], z, lp->ssm_norm, m->eps,
-                                                       nullptr, HK, HV, n_kept, true);
+                                                       nullptr, HK, HV, n_kept, true, true);
         }
         CK(cudaEventRecord(ev_gdn_done, st_gdn));
         gdn_async_pending = true;
@@ -1197,6 +1213,7 @@ public:
     }
 
     void save_state_blob(uint8_t* dst, int cur_pos) const {
+        wait_async_gdn();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1214,6 +1231,7 @@ public:
     }
 
     void restore_state_blob(const uint8_t* src, int new_pos) {
+        wait_async_gdn();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1479,15 +1497,33 @@ public:
         const auto tv0 = Clock::now();
         forward_tokens(cand, T_ver, true, true);
         int32_t target_picks[kDfly2BlockLen];
+        float h_margin[kDfly2BlockLen] = {};
         CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        if (use_hmma_verify && hmma_margin > 0.0f) {
+            CK(cudaMemcpyAsync(h_margin, d_margin, (size_t) T_ver * sizeof(float), cudaMemcpyDeviceToHost, st));
+        }
         CK(cudaStreamSynchronize(st));
-        const auto tv1 = Clock::now();
 
         int n_acc = 0;
         while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) {
-            out_tokens.push_back(cand[n_acc + 1]);
             ++n_acc;
         }
+        if (use_hmma_verify && hmma_margin > 0.0f) {
+            float min_m = 1e30f;
+            for (int t = 0; t <= n_acc; ++t) min_m = std::min(min_m, h_margin[t]);
+            if (min_m < hmma_margin) {
+                use_hmma_verify = false;
+                forward_tokens(cand, T_ver, true, true);
+                use_hmma_verify = true;
+                CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                n_acc = 0;
+                while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) ++n_acc;
+            }
+        }
+        const auto tv1 = Clock::now();
+
+        for (int t = 0; t < n_acc; ++t) out_tokens.push_back(cand[t + 1]);
         const int32_t next_anchor = target_picks[n_acc];
         out_tokens.push_back(next_anchor);
         n_accept_out = n_acc;
@@ -1605,15 +1641,33 @@ public:
         const auto tv0 = Clock::now();
         forward_tokens(cand, T_ver, true, true);
         int32_t target_picks[kDfly2BlockLen];
+        float h_margin[kDfly2BlockLen] = {};
         CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        if (use_hmma_verify && hmma_margin > 0.0f) {
+            CK(cudaMemcpyAsync(h_margin, d_margin, (size_t) T_ver * sizeof(float), cudaMemcpyDeviceToHost, st));
+        }
         CK(cudaStreamSynchronize(st));
-        const auto tv1 = Clock::now();
 
         int n_acc = 0;
         while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) {
-            out_tokens.push_back(cand[n_acc + 1]);
             ++n_acc;
         }
+        if (use_hmma_verify && hmma_margin > 0.0f) {
+            float min_m = 1e30f;
+            for (int t = 0; t <= n_acc; ++t) min_m = std::min(min_m, h_margin[t]);
+            if (min_m < hmma_margin) {
+                use_hmma_verify = false;
+                forward_tokens(cand, T_ver, true, true);
+                use_hmma_verify = true;
+                CK(cudaMemcpyAsync(target_picks, d_pick, (size_t) T_ver * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                n_acc = 0;
+                while (n_acc < n_draft && target_picks[n_acc] == cand[n_acc + 1]) ++n_acc;
+            }
+        }
+        const auto tv1 = Clock::now();
+
+        for (int t = 0; t < n_acc; ++t) out_tokens.push_back(cand[t + 1]);
         const int32_t next_anchor = target_picks[n_acc];
         out_tokens.push_back(next_anchor);
         n_accept_out = n_acc;
@@ -1667,6 +1721,7 @@ int run(int argc, char** argv) {
     int max_drafts = kDfly2Gamma;
     float draft_thresh = 0.30f;
     bool use_hmma = false;
+    float hmma_margin = 0.0f;
     bool adaptive_spec = true;
     bool use_mtp = false;
     bool dfly2_q8 = false;
@@ -1698,6 +1753,8 @@ int run(int argc, char** argv) {
         else if (a == "--gemm-t") gemm_t = std::stoi(need());
         else if (a == "--profile") do_profile = true;
         else if (a == "--hmma") use_hmma = true;
+        else if (a == "--no-hmma" || a == "--strict-greedy") { use_hmma = false; hmma_margin = 0.0f; }
+        else if (a == "--hmma-margin") hmma_margin = std::max(0.0f, std::stof(need()));
         else if (a == "--no-adaptive-spec") adaptive_spec = false;
         else if (a == "--fast-multi") fast_multi = true;
         else if (a == "--max-drafts") max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma);
@@ -1724,7 +1781,7 @@ int run(int argc, char** argv) {
     K::native_mmvq_set_b6_rows(1);
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
-    eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
+    eng.use_hmma_verify = use_hmma; eng.hmma_margin = hmma_margin; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;

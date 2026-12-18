@@ -10,11 +10,11 @@
   - `cublasGemmStridedBatchedEx` FP16 Tensor Core dense causal prefill attention (`p0 + T <= 2052`)
   - 16-token chunked WY Gated DeltaNet (GDN) prefill with `wmma::mma_sync` (`192`-CTA 4-tile recurrence) + parallel 4-tap causal Conv1D/SiLU/QK-L2Norm
   - Fused prefill `SwiGLU -> FP16` (`k_swiglu_f16`) and `sm_70` wide coalesced dequantization
-- **Low-Latency Decode & Lossless DFly2 Speculative Decoding**:
+- **Low-Latency Decode & Speculative Decoding (Exact MMVQ Default + Optional `--hmma` TC Verify)**:
   - Fork F4 Interleaved MMVQ (`T=2..4`), fused `SwiGLU + Q8_1`, cross-layer `Add + RMSNorm` fusion
-  - BF16 GDN linear state (`144 -> 72 MB`) with FP32 internal recurrence, `__ldcs` streaming reads, and async side-stream `st_gdn` overlapping `commit_verify` behind next-round drafting
-  - Single CUDA Graph capture for decode (`T=1`) and verify (`T=1..6`)
-  - Native **Qwen3.8 Built-in MTP (`blk.64` Q6_K/Q8_0, `--mtp` / `--mtp-k 1..5`)** with zero external files (`+330 MB` VRAM, `~0.98 ms` per MTP layer step), exact `mtp_kv_only` prefill & zero-drift verify KV sync, achieving up to **`67.53 tok/s` (`1.78x`)** on Volta
+  - BF16 GDN linear state (`144 -> 72 MB`) with FP32 internal recurrence, per-step BF16 state rounding across verify/commit for batch-boundary invariance, `__ldcs` streaming reads, and async side-stream `st_gdn` overlapping `commit_verify` behind next-round drafting
+  - Single CUDA Graph capture for decode (`T=1`) and verify (`T=1..6`); deterministic radix QSA top-k selection (`>2048` ctx); default MMVQ verify (`--strict-greedy`) preserves exact greedy parity with plain `T=1` decode, while optional `--hmma` (and `--hmma-margin <f>`) enables FP16 Tensor Core verify
+  - Native **Qwen3.8 Built-in MTP (`blk.64` Q6_K/Q8_0, `--mtp` / `--mtp-k 1..5`)** with zero external files (`+330 MB` VRAM, `~0.98 ms` per MTP layer step), exact `mtp_kv_only` prefill & verify KV sync, achieving up to **`67.53 tok/s` (`1.78x`)** on Volta
   - Native **Tencent DFly2** drafter (KV Share, Index Share, Gated Anchor Fusion, Intra-block Hidden Correction) with **Strata `hy4_spec`-style cost-model adaptive verify-length controller + exponential plain-decode back-off**
 
 ## Measured Benchmarks (Tesla PG500-216 / V100 32GB `sm_70`)
