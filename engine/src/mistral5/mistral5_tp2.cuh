@@ -1379,7 +1379,8 @@ struct Tp2Runner {
                 x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
                 x.d_moe_tiles[0], x.d_moe_tiles[1], tl_w1_64,
                 x.d_moe_tiles[2], x.d_moe_tiles[3], tl_w2_64,
-                n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes_loc);
+                n_pairs, NE, n_tiles_w1, n_tiles_w2,
+                n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes_loc);
         } else {
             kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
                 x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
