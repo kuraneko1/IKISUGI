@@ -289,7 +289,8 @@ __device__ __forceinline__ uint16_t qsa_f32_to_bf16(float x) {
 }
 __global__ void __launch_bounds__(512) k_gdn_seq(uint16_t* state, const float* h, int C, const float* gate,
                                                  const float* beta, const float* z, const float* gamma, float eps,
-                                                 float* y, int h_k, int h_v, int T, bool write) {
+                                                 float* y, int h_k, int h_v, int T, bool write,
+                                                 bool round_each_step = true) {
     constexpr int S = 128, RG = 4, RPG = 32;
     __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][S];
@@ -321,15 +322,17 @@ __global__ void __launch_bounds__(512) k_gdn_seq(uint16_t* state, const float* h
         if (y == nullptr) {
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
-                s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+                const float sr = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+                s[r] = round_each_step ? qsa_bf16_to_f32(qsa_f32_to_bf16(sr)) : sr;
             }
             if (t + 1 < T) __syncthreads();
         } else {
             float o = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
-                s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-                o = fmaf(s[r], sq[rg * RPG + r], o);
+                const float sr = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+                o = fmaf(sr, sq[rg * RPG + r], o);
+                s[r] = round_each_step ? qsa_bf16_to_f32(qsa_f32_to_bf16(sr)) : sr;
             }
             red_o[rg][col] = o;
             __syncthreads();
@@ -809,82 +812,237 @@ __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, flo
     if (lane == 0) scores[(size_t) t * max_blks + b] = total;
 }
 
-__global__ void k_qsa_v2_select_topk(const float* scores, int32_t* top_blocks, int32_t* n_sel_out,
-                                     const int32_t* d_pos, int max_blks, int top_k) {
+__device__ __forceinline__ uint32_t qsa_f32_to_ord(float f) {
+    uint32_t u = __float_as_uint(f);
+    if (u == 0x80000000u) u = 0u;
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+__global__ void __launch_bounds__(512, 1)
+k_qsa_v2_select_topk(const float* scores, int32_t* top_blocks, int32_t* n_sel_out,
+                     const int32_t* d_pos, int max_blks, int top_k) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
     const int n_completed = pos / kQsaBlock;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     int32_t* dst = top_blocks + (size_t) t * top_k;
     if (n_completed <= top_k) {
-        for (int i = threadIdx.x; i < n_completed; i += blockDim.x) dst[i] = i;
-        if (threadIdx.x == 0) n_sel_out[t] = n_completed;
+        for (int i = tid; i < n_completed; i += 512) dst[i] = i;
+        if (tid == 0) n_sel_out[t] = n_completed;
         return;
     }
-    __shared__ float s_lo, s_hi;
-    __shared__ int s_cnt;
-    __shared__ float sh_min[8], sh_max[8];
+
+    __shared__ uint32_t s_hist[2048], s_wsum[16], s_wsum_eq[16];
+    __shared__ uint32_t s_prefix, s_mask;
+    __shared__ int s_rem, s_emitted_eq, s_emitted_all, s_chunk_gt, s_chunk_eq;
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = top_k;
+        s_emitted_eq = 0;
+        s_emitted_all = 0;
+    }
+    __syncthreads();
+
     const float* sc = scores + (size_t) t * max_blks;
-    float lmin = 1e30f, lmax = -1e30f;
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        const float v = sc[i];
-        if (v < lmin) lmin = v;
-        if (v > lmax) lmax = v;
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-        lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, o));
-        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
-    }
-    if ((threadIdx.x & 31) == 0) {
-        sh_min[threadIdx.x >> 5] = lmin;
-        sh_max[threadIdx.x >> 5] = lmax;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float mn = sh_min[0], mx = sh_max[0];
-        for (int w = 1; w < 8; ++w) {
-            mn = fminf(mn, sh_min[w]);
-            mx = fmaxf(mx, sh_max[w]);
-        }
-        s_lo = mn;
-        s_hi = mx;
-    }
-    __syncthreads();
-    for (int iter = 0; iter < 24; ++iter) {
-        const float mid = 0.5f * (s_lo + s_hi);
-        int lc = 0;
-        for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-            if (sc[i] > mid) ++lc;
-        }
-        if (threadIdx.x == 0) s_cnt = 0;
+    const int shifts[3] = {21, 10, 0};
+    const uint32_t bmasks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+    const int nbins_arr[3] = {2048, 2048, 1024};
+
+    for (int p = 0; p < 3; ++p) {
+        const int shift = shifts[p], nb = nbins_arr[p];
+        const uint32_t bm = bmasks[p], pref = s_prefix, mask = s_mask;
+        for (int b = tid; b < nb; b += 512) s_hist[b] = 0u;
         __syncthreads();
-        atomicAdd(&s_cnt, lc);
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (s_cnt > top_k) s_lo = mid;
-            else s_hi = mid;
+
+        auto hist_one = [&](bool valid, float val) {
+            const uint32_t ord = valid ? qsa_f32_to_ord(val) : 0u;
+            const bool hit = valid && ((ord & mask) == pref);
+            if (__ballot_sync(0xffffffffu, hit)) {
+                const uint32_t key = hit ? ((ord >> shift) & bm) : 0xFFFFFFFFu;
+                const uint32_t m_same = __match_any_sync(0xffffffffu, key);
+                if (hit && lane == (__ffs((int) m_same) - 1)) {
+                    atomicAdd(&s_hist[key], (uint32_t) __popc(m_same));
+                }
+            }
+        };
+
+        if ((reinterpret_cast<uintptr_t>(sc) & 15u) == 0u) {
+            const int n4 = n_completed >> 2;
+            const int n4_pad = (n4 + 511) & ~511;
+            const float4* sc4 = reinterpret_cast<const float4*>(sc);
+            for (int i4 = tid; i4 < n4_pad; i4 += 512) {
+                const bool v4 = (i4 < n4);
+                const float4 fv = v4 ? __ldg(sc4 + i4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                hist_one(v4, fv.x);
+                hist_one(v4, fv.y);
+                hist_one(v4, fv.z);
+                hist_one(v4, fv.w);
+            }
+            const int tail0 = n4 << 2;
+            if (tail0 + tid < n_completed) {
+                const uint32_t ord = qsa_f32_to_ord(__ldg(sc + tail0 + tid));
+                if ((ord & mask) == pref) atomicAdd(&s_hist[(ord >> shift) & bm], 1u);
+            }
+        } else {
+            const int n_pad = (n_completed + 511) & ~511;
+            for (int i = tid; i < n_pad; i += 512) {
+                hist_one(i < n_completed, (i < n_completed) ? __ldg(sc + i) : 0.0f);
+            }
         }
         __syncthreads();
+
+        const int per_t = nb >> 9;
+        const int base_rev = tid * per_t;
+        uint32_t local_sum = 0u, c_arr[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j < per_t) {
+                c_arr[j] = s_hist[(nb - 1) - (base_rev + j)];
+                local_sum += c_arr[j];
+            }
+        }
+        uint32_t wv = local_sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t n = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += n;
+        }
+        if (lane == 31) s_wsum[warp] = wv;
+        __syncthreads();
+
+        if (warp == 0) {
+            uint32_t gv = (lane < 16) ? s_wsum[lane] : 0u;
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                uint32_t n = __shfl_up_sync(0xffffffffu, gv, off);
+                if (lane >= off) gv += n;
+            }
+            if (lane < 16) s_wsum[lane] = gv;
+        }
+        __syncthreads();
+
+        const uint32_t t_end = ((warp > 0) ? s_wsum[warp - 1] : 0u) + wv;
+        const uint32_t t_beg = t_end - local_sum;
+        const uint32_t rem = (uint32_t) s_rem;
+        __syncthreads();
+        if (t_beg < rem && rem <= t_end) {
+            uint32_t run = t_beg;
+            for (int j = 0; j < per_t; ++j) {
+                const uint32_t prev = run;
+                run += c_arr[j];
+                if (prev < rem && rem <= run) {
+                    s_prefix = pref | ((uint32_t) ((nb - 1) - (base_rev + j)) << shift);
+                    s_mask = mask | (bm << shift);
+                    s_rem = (int) (rem - prev);
+                    break;
+                }
+            }
+        }
+        __syncthreads();
     }
-    const float thresh = s_hi;
-    if (threadIdx.x == 0) s_cnt = 0;
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        if (sc[i] > thresh) {
-            const int idx = atomicAdd(&s_cnt, 1);
-            if (idx < top_k) dst[idx] = i;
+
+    const uint32_t thresh = s_prefix;
+    const int rem_eq = s_rem;
+    const uint32_t lmask = (1u << lane) - 1u;
+
+    for (int base = 0; base < n_completed; base += 512) {
+        const int cur_eq = s_emitted_eq;
+        const int cur_all = s_emitted_all;
+        if (cur_all >= top_k) break;
+
+        const int idx = base + tid;
+        const uint32_t ord = (idx < n_completed) ? qsa_f32_to_ord(__ldg(sc + idx)) : 0u;
+        const int is_gt = (idx < n_completed && ord > thresh) ? 1 : 0;
+        const int is_eq = (idx < n_completed && ord == thresh) ? 1 : 0;
+        if (!__syncthreads_or(is_gt | is_eq)) continue;
+        const uint32_t m_gt = __ballot_sync(0xffffffffu, is_gt);
+        const uint32_t m_eq = __ballot_sync(0xffffffffu, is_eq);
+        const int wpos_gt = __popc(m_gt & lmask);
+        const int wpos_eq = __popc(m_eq & lmask);
+        if (lane == 31) {
+            s_wsum[warp] = (uint32_t) __popc(m_gt);
+            s_wsum_eq[warp] = (uint32_t) __popc(m_eq);
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            uint32_t gv_gt = (lane < 16) ? s_wsum[lane] : 0u;
+            uint32_t gv_eq = (lane < 16) ? s_wsum_eq[lane] : 0u;
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                uint32_t n_gt = __shfl_up_sync(0xffffffffu, gv_gt, off);
+                uint32_t n_eq = __shfl_up_sync(0xffffffffu, gv_eq, off);
+                if (lane >= off) { gv_gt += n_gt; gv_eq += n_eq; }
+            }
+            if (lane < 16) {
+                s_wsum[lane] = gv_gt;
+                s_wsum_eq[lane] = gv_eq;
+            }
+            if (lane == 15) {
+                s_chunk_gt = (int) gv_gt;
+                s_chunk_eq = (int) gv_eq;
+            }
+        }
+        __syncthreads();
+
+        const int woff_gt = (warp > 0) ? (int) s_wsum[warp - 1] : 0;
+        const int woff_eq = (warp > 0) ? (int) s_wsum_eq[warp - 1] : 0;
+        const int c_gt = s_chunk_gt;
+        const int c_eq = s_chunk_eq;
+        const bool partial_eq = (cur_eq < rem_eq) && (cur_eq + c_eq > rem_eq);
+
+        if (!partial_eq) {
+            const bool take_eq = (cur_eq < rem_eq);
+            const bool sel = is_gt || (take_eq && is_eq);
+            const int out_pos = cur_all + (woff_gt + wpos_gt) + (take_eq ? (woff_eq + wpos_eq) : 0);
+            if (sel && out_pos < top_k) dst[out_pos] = idx;
+            __syncthreads();
+            if (tid == 0) {
+                if (take_eq) {
+                    s_emitted_eq = cur_eq + c_eq;
+                    s_emitted_all = cur_all + c_gt + c_eq;
+                } else {
+                    s_emitted_all = cur_all + c_gt;
+                }
+            }
+            __syncthreads();
+        } else {
+            const int eq_rank = cur_eq + woff_eq + wpos_eq;
+            const int sel = (is_gt || (is_eq && eq_rank < rem_eq)) ? 1 : 0;
+            const uint32_t m_sel = __ballot_sync(0xffffffffu, sel);
+            const int wpos_sel = __popc(m_sel & lmask);
+            __syncthreads();
+            if (lane == 31) s_wsum[warp] = (uint32_t) __popc(m_sel);
+            __syncthreads();
+            if (warp == 0) {
+                uint32_t gv_sel = (lane < 16) ? s_wsum[lane] : 0u;
+#pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    uint32_t n_sel = __shfl_up_sync(0xffffffffu, gv_sel, off);
+                    if (lane >= off) gv_sel += n_sel;
+                }
+                if (lane < 16) s_wsum[lane] = gv_sel;
+                if (lane == 15) s_chunk_gt = (int) gv_sel;
+            }
+            __syncthreads();
+            const int woff_sel = (warp > 0) ? (int) s_wsum[warp - 1] : 0;
+            const int out_pos = cur_all + woff_sel + wpos_sel;
+            if (sel && out_pos < top_k) dst[out_pos] = idx;
+            __syncthreads();
+            if (tid == 0) {
+                s_emitted_eq = rem_eq;
+                s_emitted_all = cur_all + s_chunk_gt;
+            }
+            __syncthreads();
         }
     }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        if (s_cnt >= top_k) break;
-        if (sc[i] <= thresh && sc[i] >= s_lo) {
-            const int idx = atomicAdd(&s_cnt, 1);
-            if (idx < top_k) dst[idx] = i;
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) n_sel_out[t] = min(s_cnt, top_k);
+    if (tid == 0) n_sel_out[t] = min(s_emitted_all, top_k);
 }
 
 // ---- Split-K Sparse QSA GQA Attention (FP16 KV cache, 8-way parallel on sm_70) ----
@@ -1388,8 +1546,9 @@ __global__ void k_mtp_dense_attn_part_f16(const float* q, const __half* kc, cons
 __global__ void k_argmax_part(const float* __restrict__ logits,
                               float* __restrict__ pmax,
                               int32_t* __restrict__ pidx,
-                              int vocab) {
-    __shared__ float smax[8];
+                              int vocab,
+                              float* __restrict__ pmax2 = nullptr) {
+    __shared__ float smax[8], smax2[8];
     __shared__ int sidx[8];
     const int row_i = blockIdx.y;
     const int sp = blockIdx.x;
@@ -1398,52 +1557,94 @@ __global__ void k_argmax_part(const float* __restrict__ logits,
     const int i1 = min(vocab, i0 + chunk);
     const float* row = logits + (size_t) row_i * vocab;
 
-    float bm = -1e30f;
+    float bm = -1e30f, bm2 = -1e30f;
     int bi = 0;
     for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
         const float v = row[i];
-        if (v > bm) { bm = v; bi = i; }
+        if (v > bm) { bm2 = bm; bm = v; bi = i; }
+        else if (v > bm2) { bm2 = v; }
     }
     for (int o = 16; o > 0; o >>= 1) {
         const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const float om2 = __shfl_xor_sync(0xffffffffu, bm2, o);
         const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (om > bm || (om == bm && oi < bi)) { bm = om; bi = oi; }
+        if (om > bm || (om == bm && oi < bi)) {
+            bm2 = fmaxf(bm, om2);
+            bm = om;
+            bi = oi;
+        } else {
+            bm2 = fmaxf(bm2, om);
+        }
     }
-    if ((threadIdx.x & 31) == 0) { smax[threadIdx.x >> 5] = bm; sidx[threadIdx.x >> 5] = bi; }
+    if ((threadIdx.x & 31) == 0) {
+        smax[threadIdx.x >> 5] = bm;
+        smax2[threadIdx.x >> 5] = bm2;
+        sidx[threadIdx.x >> 5] = bi;
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float fm = smax[0]; int fi = sidx[0];
+        float fm = smax[0], fm2 = smax2[0];
+        int fi = sidx[0];
         for (int w = 1; w < 8; ++w) {
-            if (smax[w] > fm || (smax[w] == fm && sidx[w] < fi)) { fm = smax[w]; fi = sidx[w]; }
+            if (smax[w] > fm || (smax[w] == fm && sidx[w] < fi)) {
+                fm2 = fmaxf(fm, smax2[w]);
+                fm = smax[w];
+                fi = sidx[w];
+            } else {
+                fm2 = fmaxf(fm2, smax[w]);
+            }
         }
         pmax[row_i * kArgmaxSplits + sp] = fm;
         pidx[row_i * kArgmaxSplits + sp] = fi;
+        if (pmax2) pmax2[row_i * kArgmaxSplits + sp] = fm2;
     }
 }
 
 __global__ void k_argmax_merge(const float* __restrict__ pmax,
                                const int32_t* __restrict__ pidx,
                                int32_t* __restrict__ out_id,
-                               float* __restrict__ out_max) {
+                               float* __restrict__ out_max,
+                               const float* __restrict__ pmax2 = nullptr,
+                               float* __restrict__ out_margin = nullptr) {
     const int row_i = blockIdx.x;
     const int tid = threadIdx.x;
     float bm = (tid < kArgmaxSplits) ? pmax[row_i * kArgmaxSplits + tid] : -1e30f;
+    float bm2 = (pmax2 && tid < kArgmaxSplits) ? pmax2[row_i * kArgmaxSplits + tid] : -1e30f;
     int bi   = (tid < kArgmaxSplits) ? pidx[row_i * kArgmaxSplits + tid] : 0;
     // 64 threads -> 2 warps
-    __shared__ float smax[2];
+    __shared__ float smax[2], smax2[2];
     __shared__ int sidx[2];
     for (int o = 16; o > 0; o >>= 1) {
         const float om = __shfl_xor_sync(0xffffffffu, bm, o);
+        const float om2 = __shfl_xor_sync(0xffffffffu, bm2, o);
         const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (om > bm || (om == bm && oi < bi)) { bm = om; bi = oi; }
+        if (om > bm || (om == bm && oi < bi)) {
+            bm2 = fmaxf(bm, om2);
+            bm = om;
+            bi = oi;
+        } else {
+            bm2 = fmaxf(bm2, om);
+        }
     }
-    if ((tid & 31) == 0 && (tid >> 5) < 2) { smax[tid >> 5] = bm; sidx[tid >> 5] = bi; }
+    if ((tid & 31) == 0 && (tid >> 5) < 2) {
+        smax[tid >> 5] = bm;
+        smax2[tid >> 5] = bm2;
+        sidx[tid >> 5] = bi;
+    }
     __syncthreads();
     if (tid == 0) {
-        float fm = smax[0]; int fi = sidx[0];
-        if (smax[1] > fm || (smax[1] == fm && sidx[1] < fi)) { fm = smax[1]; fi = sidx[1]; }
+        float fm = smax[0], fm2 = smax2[0];
+        int fi = sidx[0];
+        if (smax[1] > fm || (smax[1] == fm && sidx[1] < fi)) {
+            fm2 = fmaxf(fm, smax2[1]);
+            fm = smax[1];
+            fi = sidx[1];
+        } else {
+            fm2 = fmaxf(fm2, smax[1]);
+        }
         out_id[row_i] = fi;
         if (out_max) out_max[row_i] = fm;
+        if (out_margin) out_margin[row_i] = fm - fm2;
     }
 }
 
