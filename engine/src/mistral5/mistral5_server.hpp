@@ -992,6 +992,18 @@ inline int run_http_server(Mistral5Engine& engine,
             gp.mtp_depth = default_mtp_depth;
             gp.mtp_conf_threshold = j.has("mtp_conf") ? j["mtp_conf"].as_float(default_mtp_conf) : default_mtp_conf;
             gp.use_mtp = mtp_enabled;
+            if (!std::isfinite(gp.temperature)) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"temperature must be a finite number\"}}");
+                close_fd();
+                return;
+            }
+            if (!std::isfinite(gp.mtp_conf_threshold)) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"mtp_conf must be a finite number\"}}");
+                close_fd();
+                return;
+            }
             bool stream = j.has("stream") ? j["stream"].as_bool(false) : false;
             std::string reasoning_effort = j.has("reasoning_effort") ? j["reasoning_effort"].as_str("low") : "low";
             bool strip_hist_think = j.has("strip_think") ? j["strip_think"].as_bool(true) : true;
