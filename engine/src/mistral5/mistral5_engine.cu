@@ -1763,6 +1763,7 @@ struct Mistral5Engine::Impl {
     // Direct host conversions used by --vision-ondemand (no GPU round trip).
     bool upload_f32_tensor_to_host(const SafetensorsStore& st, const std::string& key,
                                    float* dst, size_t expected_elems, std::string& err) {
+        if (!dst) { err = "null host destination for " + key; return false; }
         DenseSrc src;
         if (!resolve_f32_src(st, key, expected_elems, src, err)) return false;
         const size_t chunk_elems = DenseStageRing::kSlotBytes / sizeof(float);
@@ -1775,6 +1776,7 @@ struct Mistral5Engine::Impl {
 
     bool upload_f16_matrix_to_host(const SafetensorsStore& st, const std::string& key,
                                    uint16_t* dst, size_t expected_elems, std::string& err) {
+        if (!dst) { err = "null host destination for " + key; return false; }
         DenseSrc src;
         if (!resolve_f16_src(st, key, expected_elems, src, err)) return false;
         if (src.kind == DenseSrcKind::GGUF_F32) {
@@ -2756,29 +2758,10 @@ struct Mistral5Engine::Impl {
             const int VF = cfg.vis_ff;
             const int VP = cfg.vis_patch;
             const int VM = cfg.vis_spatial_merge;
-            if (!upload_f16_matrix(st, "vision_encoder.patch_conv.weight", vision.patch_conv, (size_t)VD * 3 * VP * VP, f16_scratch, err)) return false;
-            if (!upload_f32_tensor(st, "vision_encoder.ln_pre.weight", vision.ln_pre, (size_t)VD, err)) return false;
             vision.layers.resize((size_t)cfg.vis_layers);
-            for (int vl = 0; vl < cfg.vis_layers; ++vl) {
-                auto& vw = vision.layers[(size_t)vl];
-                std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
-                if (!upload_f32_tensor(st, vp + ".attention_norm.weight", vw.attn_norm, (size_t)VD, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wq.weight", vw.wq, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wk.weight", vw.wk, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wv.weight", vw.wv, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".attention.wo.weight", vw.wo, (size_t)VD * VD, f16_scratch, err)) return false;
-                if (!upload_f32_tensor(st, vp + ".ffn_norm.weight", vw.ffn_norm, (size_t)VD, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w1.weight", vw.w1, (size_t)VF * VD, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w2.weight", vw.w2, (size_t)VD * VF, f16_scratch, err)) return false;
-                if (!upload_f16_matrix(st, vp + ".feed_forward.w3.weight", vw.w3, (size_t)VF * VD, f16_scratch, err)) return false;
-            }
-            if (!upload_f32_tensor(st, "pre_mm_projector_norm.weight", vision.pre_proj_norm, (size_t)VD, err)) return false;
-            if (!upload_f16_matrix(st, "patch_merger.merging_layer.weight", vision.patch_merge, (size_t)VD * (VD * VM * VM), f16_scratch, err)) return false;
-            if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
-            if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
             if (opts.vision_ondemand) {
-                if (!dense_loader->drain(err)) return false;
-                // Issue #37: Pack all Vision weights into a single contiguous pinned Host RAM slab and free VRAM!
+                // Issue #37/#86: load Vision weights directly into one contiguous pinned Host RAM slab
+                // (no temporary VRAM upload + D2H round trip). Layout/256B alignment is unchanged.
                 auto add_slot = [&](auto*& p, size_t cnt) {
                     size_t nb = cnt * sizeof(*p);
                     size_t off = (vision_slab_bytes + 255ull) & ~255ull;
@@ -2813,23 +2796,76 @@ struct Mistral5Engine::Impl {
                     return false;
                 }
                 h_vision_blob_pin = static_cast<uint8_t*>(hraw);
-                for (const auto& sl : vision_slab_slots) {
-                    void* dptr = *sl.ptr_field;
-                    M5_CUDA_CHECK(cudaMemcpy(h_vision_blob_pin + sl.offset, dptr, sl.nbytes, cudaMemcpyDeviceToHost));
-                    // Free individual GPU allocation & remove from stage alloc list
-                    auto& allocs = stages[0].gpu_allocs;
-                    auto it = std::find(allocs.begin(), allocs.end(), dptr);
-                    if (it != allocs.end()) allocs.erase(it);
-                    cudaFree(dptr);
-                    *sl.ptr_field = nullptr;
-                    if (stats.vram_dense_bytes >= sl.nbytes) stats.vram_dense_bytes -= sl.nbytes;
+                size_t si = 0;
+                auto slab_u16 = [&](size_t nb) -> uint16_t* {
+                    if (si >= vision_slab_slots.size() || vision_slab_slots[si].nbytes != nb) {
+                        err = "on-demand Vision slab layout mismatch";
+                        return nullptr;
+                    }
+                    return reinterpret_cast<uint16_t*>(h_vision_blob_pin + vision_slab_slots[si++].offset);
+                };
+                auto slab_f32 = [&](size_t nb) -> float* {
+                    if (si >= vision_slab_slots.size() || vision_slab_slots[si].nbytes != nb) {
+                        err = "on-demand Vision slab layout mismatch";
+                        return nullptr;
+                    }
+                    return reinterpret_cast<float*>(h_vision_blob_pin + vision_slab_slots[si++].offset);
+                };
+                const size_t kBlk = (size_t)VD * 3 * VP * VP;
+                if (!upload_f16_matrix_to_host(st, "vision_encoder.patch_conv.weight", slab_u16(kBlk * 2), kBlk, err)) return false;
+                if (!upload_f32_tensor_to_host(st, "vision_encoder.ln_pre.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                for (int vl = 0; vl < cfg.vis_layers; ++vl) {
+                    auto& vw = vision.layers[(size_t)vl];
+                    std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
+                    const size_t nvd2 = (size_t)VD * VD * 2, nvdf = (size_t)VF * VD * 2;
+                    if (!upload_f32_tensor_to_host(st, vp + ".attention_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wq.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wk.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wv.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".attention.wo.weight", slab_u16(nvd2), (size_t)VD * VD, err)) return false;
+                    if (!upload_f32_tensor_to_host(st, vp + ".ffn_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w1.weight", slab_u16(nvdf), (size_t)VF * VD, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w2.weight", slab_u16(nvdf), (size_t)VD * VF, err)) return false;
+                    if (!upload_f16_matrix_to_host(st, vp + ".feed_forward.w3.weight", slab_u16(nvdf), (size_t)VF * VD, err)) return false;
+                    (void)vw;
                 }
+                const size_t nmerge = (size_t)VD * (VD * VM * VM) * 2;
+                const size_t nin = (size_t)E * VD * 2;
+                const size_t nout = (size_t)E * E * 2;
+                if (!upload_f32_tensor_to_host(st, "pre_mm_projector_norm.weight", slab_f32((size_t)VD * 4), (size_t)VD, err)) return false;
+                if (!upload_f16_matrix_to_host(st, "patch_merger.merging_layer.weight", slab_u16(nmerge), (size_t)VD * (VD * VM * VM), err)) return false;
+                if (!upload_f16_matrix_to_host(st, "vision_language_adapter.w_in.weight", slab_u16(nin), (size_t)E * VD, err)) return false;
+                if (!upload_f16_matrix_to_host(st, "vision_language_adapter.w_out.weight", slab_u16(nout), (size_t)E * E, err)) return false;
+                if (si != vision_slab_slots.size()) {
+                    err = "on-demand Vision slab layout mismatch";
+                    return false;
+                }
+                for (const auto& sl : vision_slab_slots) *sl.ptr_field = nullptr;
                 vision_in_vram = false;
                 if (opts.verbose) {
                     std::fprintf(stderr, "[mistral5] On-demand Vision staged in pinned RAM: %.2f GiB (0.00 GiB VRAM resident, evict=%ds)\n",
                                  (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0), opts.vision_idle_evict_sec);
                 }
             } else {
+                if (!upload_f16_matrix(st, "vision_encoder.patch_conv.weight", vision.patch_conv, (size_t)VD * 3 * VP * VP, f16_scratch, err)) return false;
+                if (!upload_f32_tensor(st, "vision_encoder.ln_pre.weight", vision.ln_pre, (size_t)VD, err)) return false;
+                for (int vl = 0; vl < cfg.vis_layers; ++vl) {
+                    auto& vw = vision.layers[(size_t)vl];
+                    std::string vp = "vision_encoder.transformer.layers." + std::to_string(vl);
+                    if (!upload_f32_tensor(st, vp + ".attention_norm.weight", vw.attn_norm, (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wq.weight", vw.wq, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wk.weight", vw.wk, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wv.weight", vw.wv, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".attention.wo.weight", vw.wo, (size_t)VD * VD, f16_scratch, err)) return false;
+                    if (!upload_f32_tensor(st, vp + ".ffn_norm.weight", vw.ffn_norm, (size_t)VD, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w1.weight", vw.w1, (size_t)VF * VD, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w2.weight", vw.w2, (size_t)VD * VF, f16_scratch, err)) return false;
+                    if (!upload_f16_matrix(st, vp + ".feed_forward.w3.weight", vw.w3, (size_t)VF * VD, f16_scratch, err)) return false;
+                }
+                if (!upload_f32_tensor(st, "pre_mm_projector_norm.weight", vision.pre_proj_norm, (size_t)VD, err)) return false;
+                if (!upload_f16_matrix(st, "patch_merger.merging_layer.weight", vision.patch_merge, (size_t)VD * (VD * VM * VM), f16_scratch, err)) return false;
+                if (!upload_f16_matrix(st, "vision_language_adapter.w_in.weight", vision.adapter_in, (size_t)E * VD, f16_scratch, err)) return false;
+                if (!upload_f16_matrix(st, "vision_language_adapter.w_out.weight", vision.adapter_out, (size_t)E * E, f16_scratch, err)) return false;
                 vision_in_vram = true;
             }
         }
