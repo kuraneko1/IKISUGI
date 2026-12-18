@@ -654,15 +654,18 @@ struct Tp2Runner {
             if (!x.alloc(x.d_rx, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_sx, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_u, (size_t)T * E, err)) return false;
-            if (!x.alloc(x.d_u2, (size_t)T * E, err)) return false;
+            // Issue #161: d_u is consumed by wr_write_and_read_rms before FFN/MoE writes d_u2.
+            x.d_u2 = x.d_u;
             x.d_R_mb[0] = x.d_R; x.d_x_mb[0] = x.d_x; x.d_rx_mb[0] = x.d_rx;
             x.d_sx_mb[0] = x.d_sx; x.d_u_mb[0] = x.d_u; x.d_u2_mb[0] = x.d_u2;
             if (!x.alloc(x.d_R_mb[1], (size_t)T * WR * E, err)) return false;
-            if (!x.alloc(x.d_x_mb[1], (size_t)T * E, err)) return false;
+            // Issue #161: m0/m1 are stream-serial; d_x_mb is only used inside the mixer.
+            x.d_x_mb[1] = x.d_x_mb[0];
             if (!x.alloc(x.d_rx_mb[1], (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_sx_mb[1], (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_u_mb[1], (size_t)T * E, err)) return false;
-            if (!x.alloc(x.d_u2_mb[1], (size_t)T * E, err)) return false;
+            // Issue #161: ping-pong deferred copy completes before the next mb1 d_u write (see #70).
+            x.d_u2_mb[1] = x.d_u_mb[1];
             if (!x.alloc(x.d_routed_lat_mb[1], (size_t)T * LD, err)) return false;
             if (!x.alloc(x.d_q, (size_t)T * std::max(Q_DIM, QK_DIM_loc), err)) return false;
             if (!x.alloc(x.d_k, (size_t)T * (NH * QK_DIM_loc), err)) return false;
@@ -692,7 +695,7 @@ struct Tp2Runner {
             if (!x.alloc(x.d_attn_l_loc, (size_t)T * 16, err)) return false;
             if (!x.alloc(x.d_attn_peer, (size_t)T * 8 * (256 + 2), err)) return false;
             if (!x.alloc(x.d_attn_o_merged, (size_t)4 * 8 * 256, err)) return false;
-            if (!x.alloc(x.d_ffn_h, (size_t)T * std::max(FD_loc, FE_loc), err)) return false;
+            if (!x.alloc(x.d_ffn_h, (size_t)T * std::max({FD_loc, FE_loc, 2 * E}), err)) return false;
             if (!x.alloc(x.d_router_logits, (size_t)T * NE, err)) return false;
             if (!x.alloc(x.d_top_idx, (size_t)T * K, err)) return false;
             if (!x.alloc(x.d_top_slot, (size_t)T * K, err)) return false;
@@ -713,12 +716,15 @@ struct Tp2Runner {
             for (int ts = 0; ts < 4; ++ts) {
                 if (!x.alloc(x.d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
             }
-            if (!x.alloc(x.d_mtp_h, (size_t)(2 * T) * E, err)) return false;
-            if (!x.alloc(x.d_mtp_h_next, (size_t)E, err)) return false;
-            if (!x.alloc(x.d_mtp_emb, (size_t)T * E, err)) return false;
-            if (!x.alloc(x.d_mtp_cat, (size_t)T * 2 * E, err)) return false;
-            if (!x.alloc(x.d_mtp_res, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_emb_u16, (size_t)T * E, err)) return false;
+            // Issue #161: safe MTP aliases (same stream order, disjoint live ranges).
+            x.d_mtp_emb = x.d_emb_u16;
+            x.d_mtp_cat = x.d_ffn_h;
+            if (has_mtp) {
+                if (!x.alloc(x.d_mtp_h, (size_t)(2 * T) * E, err)) return false;
+                if (!x.alloc(x.d_mtp_h_next, (size_t)E, err)) return false;
+                if (!x.alloc(x.d_mtp_res, (size_t)T * E, err)) return false;
+            }
             if (!x.alloc(x.d_logits, (size_t)4 * x.v_loc, err)) return false;
             if (!x.alloc(x.d_argmax, 4, err, true)) return false;
             if (!x.alloc(x.d_argmax_v, 4, err, true)) return false;
