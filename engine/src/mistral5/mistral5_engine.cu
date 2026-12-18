@@ -793,10 +793,15 @@ struct Mistral5Engine::Impl {
     StageMem stage_mem[2];
     size_t vision_temp_peak_bytes = 0;
 
-    // Host-resident tok_embeddings [vocab_size, dim] in BF16 (safetensors) or FP16 (GGUF)
-    UninitHostBuffer<uint16_t> h_tok_embd_bf16;
+    // Zero-copy host reference to tok_embeddings [vocab_size, dim] in BF16 (safetensors) or
+    // FP16 (GGUF). Normally points into a read-only mmap owned by safetensors_store or
+    // gguf_reader for the engine's lifetime; h_tok_embd_copy is only used as a fallback when
+    // the source range is unaligned or cannot be mapped (Issue #151).
+    const uint16_t* h_tok_embd = nullptr;
+    UninitHostBuffer<uint16_t> h_tok_embd_copy;
     bool tok_embd_is_f16 = false;
     GgufReader gguf_reader;
+    SafetensorsStore safetensors_store;
     bool use_gguf = false;
 
     static inline float f16_bits_to_f32(uint16_t h) {
@@ -2750,8 +2755,11 @@ struct Mistral5Engine::Impl {
         M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
 
         use_gguf = (model_dir.size() >= 5 && model_dir.compare(model_dir.size() - 5, 5, ".gguf") == 0);
-        SafetensorsStore st;
+        h_tok_embd = nullptr;
+        tok_embd_is_f16 = false;
+        SafetensorsStore& st = safetensors_store;
         if (use_gguf) {
+            safetensors_store.close();
             if (!gguf_reader.open(model_dir, err)) return false;
             const std::string* arch = gguf_reader.kv_str("general.architecture");
             if (!arch) {
@@ -2769,6 +2777,7 @@ struct Mistral5Engine::Impl {
             if (!tokenizer.load_from_string(*tj, err)) return false;
             if (opts.verbose) std::fprintf(stderr, "[mistral5] Loading native GGUF v3 (FP16 dense + pre-packed MXFP4): %s\n", model_dir.c_str());
         } else {
+            gguf_reader.close();
             if (!parse_mistral5_config(model_dir, cfg, err)) return false;
             if (!tokenizer.load(model_dir + "/tekken.json", err)) return false;
             if (!st.open_dir(model_dir, err)) return false;
@@ -2892,10 +2901,15 @@ struct Mistral5Engine::Impl {
         const int IH = cfg.dsa_n_heads;
         const int ID = cfg.dsa_head_dim;
 
-        // 1. Copy tok_embeddings to Host RAM (1.5 GiB BF16 or FP16) so VRAM stays free for experts.
+        // 1. Reference tok_embeddings directly from the read-only model mmap (no 1.5 GiB host
+        //    copy) so VRAM stays free for experts and host RAM is not duplicated (Issue #151).
+        //    Mapped F16/BF16 bytes are little-endian uint16 rows exactly like the old memcpy.
+        bool tok_embd_mapped = false;
+        int tok_embd_shard = -1;
+        uint64_t tok_embd_file_offset = 0;
+        uint64_t tok_embd_nbytes = 0;
         {
             size_t elems = (size_t)cfg.vocab_size * (size_t)E;
-            h_tok_embd_bf16.ensure(elems);
             if (use_gguf) {
                 const GgufTensorEntry* ge = gguf_reader.find("tok_embeddings.weight");
                 if (!ge) { err = "tok_embeddings.weight missing in GGUF"; return false; }
@@ -2904,8 +2918,24 @@ struct Mistral5Engine::Impl {
                           " nbytes=" + std::to_string(ge->nbytes) + " expected=" + std::to_string(elems * 2) + ")";
                     return false;
                 }
-                if (!gguf_reader.read_tensor(*ge, h_tok_embd_bf16.data())) { err = "failed reading tok_embeddings.weight"; return false; }
                 tok_embd_is_f16 = (ge->ggml_type == 1);
+                const uint8_t* mapped = nullptr;
+                std::string map_err;
+                if (gguf_reader.mmap_range(ge->file_offset, ge->nbytes, mapped, map_err) && mapped &&
+                    (reinterpret_cast<uintptr_t>(mapped) % alignof(uint16_t)) == 0) {
+                    h_tok_embd = reinterpret_cast<const uint16_t*>(mapped);
+                    tok_embd_mapped = true;
+                    tok_embd_file_offset = ge->file_offset;
+                    tok_embd_nbytes = ge->nbytes;
+                } else {
+                    // Unaligned or mmap-unavailable fallback keeps the previous read/copy path.
+                    h_tok_embd_copy.ensure(elems);
+                    if (!gguf_reader.read_tensor(*ge, h_tok_embd_copy.data())) {
+                        err = "failed reading tok_embeddings.weight";
+                        return false;
+                    }
+                    h_tok_embd = h_tok_embd_copy.data();
+                }
             } else {
                 const TensorEntry* te = st.find("tok_embeddings.weight");
                 if (!te || te->dtype != "BF16") { err = "tok_embeddings.weight missing or not BF16"; return false; }
@@ -2913,9 +2943,22 @@ struct Mistral5Engine::Impl {
                     err = "tok_embeddings.weight shape/size mismatch";
                     return false;
                 }
-                std::memcpy(h_tok_embd_bf16.data(), st.ptr(*te), elems * 2);
+                const uint8_t* p = st.ptr(*te);
+                if (p && (reinterpret_cast<uintptr_t>(p) % alignof(uint16_t)) == 0) {
+                    h_tok_embd = reinterpret_cast<const uint16_t*>(p);
+                    tok_embd_mapped = true;
+                    tok_embd_shard = te->shard_idx;
+                    tok_embd_file_offset = te->byte_offset;
+                    tok_embd_nbytes = te->nbytes;
+                } else {
+                    if (!p) { err = "tok_embeddings.weight missing in safetensors"; return false; }
+                    h_tok_embd_copy.ensure(elems);
+                    std::memcpy(h_tok_embd_copy.data(), p, elems * 2);
+                    h_tok_embd = h_tok_embd_copy.data();
+                }
                 tok_embd_is_f16 = false;
             }
+            if (!h_tok_embd) { err = "tok_embeddings.weight unavailable"; return false; }
         }
 
         // Issue #67-#70: Exact 2-GPU Tensor Parallel (TP=2) + Split-KV fast path
@@ -2923,7 +2966,7 @@ struct Mistral5Engine::Impl {
             if (opts.gpu2_id < 0) { err = "--tp 2 requires --gpus <id0,id1> (or --gpu2)"; return false; }
             if (!use_gguf) { err = "--tp 2 currently requires native GGUF model"; return false; }
             tp2 = std::make_unique<Tp2Runner>();
-            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16.data(), tok_embd_is_f16, err)) {
+            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd, tok_embd_is_f16, err)) {
                 tp2.reset();
                 return false;
             }
@@ -4008,8 +4051,18 @@ struct Mistral5Engine::Impl {
 
         // Drop page cache once after every weight has been consumed (never per MoE layer:
         // per-layer DONTNEED discarded readahead pages needed by the following layers).
-        if (use_gguf) gguf_reader.advise_dontneed();
-        else st.advise_dontneed();
+        // Keep the mmap range backing the zero-copy tok_embeddings reference out of DONTNEED,
+        // and release all other safetensors shards after load.
+        if (use_gguf) {
+            if (tok_embd_mapped) gguf_reader.advise_dontneed_excluding(tok_embd_file_offset, tok_embd_nbytes);
+            else gguf_reader.advise_dontneed();
+        } else if (tok_embd_mapped && tok_embd_shard >= 0) {
+            st.advise_dontneed_excluding(tok_embd_shard, tok_embd_file_offset, tok_embd_nbytes);
+            st.retain_shard(tok_embd_shard);
+        } else {
+            st.advise_dontneed();
+            st.close();
+        }
 
         // Load-time SOA (Issue #45) is emitted directly by the host packer above (#147):
         // VRAM experts in d_expert_cache are already SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync),
@@ -5293,7 +5346,7 @@ struct Mistral5Engine::Impl {
             for (int t = 0; t < T; ++t) {
                 int32_t id = toks[t];
                 if (id < 0 || id >= cfg.vocab_size) id = 0;
-                std::memcpy(dst_u16 + (size_t)t * E, h_tok_embd_bf16.data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+                std::memcpy(dst_u16 + (size_t)t * E, h_tok_embd + (size_t)id * E, (size_t)E * sizeof(uint16_t));
             }
             M5_CUDA_CHECK(cudaMemcpyAsync(d_x, dst_u16, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         } else {
@@ -5306,7 +5359,7 @@ struct Mistral5Engine::Impl {
                     ++(*img_cursor);
                 } else {
                     if (id < 0 || id >= cfg.vocab_size) id = 0;
-                    const uint16_t* row = h_tok_embd_bf16.data() + (size_t)id * E;
+                    const uint16_t* row = h_tok_embd + (size_t)id * E;
                     if (tok_embd_is_f16) {
                         for (int d = 0; d < E; ++d) dst[d] = f16_bits_to_f32(row[d]);
                     } else {
@@ -6332,7 +6385,7 @@ struct Mistral5Engine::Impl {
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
-            std::memcpy(mtp_emb_u16 + (size_t)t * E, h_tok_embd_bf16.data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            std::memcpy(mtp_emb_u16 + (size_t)t * E, h_tok_embd + (size_t)id * E, (size_t)E * sizeof(uint16_t));
         }
         M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, mtp_emb_u16, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         if (use_mtp_buf) {

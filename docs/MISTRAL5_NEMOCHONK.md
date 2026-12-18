@@ -22,6 +22,11 @@ Architecture supported by the engine:
 - 2-GPU layer-split pipeline (`--gpus` / `--gpu2` / `--split-block`)
 - CUDA Graphs, pinned host RAM expert tier + AVX2 CPU MoE
 
+Host memory:
+- `tok_embeddings.weight` is read directly from the read-only safetensors or GGUF file mapping
+  for the life of the engine, instead of being copied into a 1.5 GiB host buffer. If the mapped
+  range is unaligned or cannot be mapped, the engine falls back to the host copy.
+
 Vision memory:
 - The Pixtral image encoder uses a lifetime-aliased temporary GPU workspace that is cached and
   reused across images (variable capacity; one allocation instead of per-image buffers). It is

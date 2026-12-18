@@ -669,10 +669,62 @@ public:
     // Advise kernel to drop clean page cache for shards after copying into GPU/RAM arenas.
     void advise_dontneed() {
         for (auto& s : shards_) {
-            if (s.data != MAP_FAILED && s.size > 0) {
+            if (s.data != MAP_FAILED && s.data != nullptr && s.size > 0) {
                 (void)madvise(s.data, s.size, MADV_DONTNEED);
-                if (s.fd >= 0) (void)posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
             }
+            if (s.fd >= 0) (void)posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
+
+    // Drop page cache for all shards except the pages covering one tensor range, which stays
+    // mapped for the engine's zero-copy tok_embeddings reference (Issue #151).
+    void advise_dontneed_excluding(int keep_shard, uint64_t keep_offset, uint64_t keep_nbytes) {
+        const long pgsz = ::sysconf(_SC_PAGESIZE);
+        const uint64_t page = (pgsz > 0) ? (uint64_t)pgsz : 4096ull;
+        auto advise_range = [](MappedShard& s, uint64_t off, uint64_t len) {
+            if (len == 0) return;
+            if (s.data != MAP_FAILED && s.data != nullptr) {
+                (void)madvise(static_cast<uint8_t*>(s.data) + off, (size_t)len, MADV_DONTNEED);
+            }
+            if (s.fd >= 0) (void)posix_fadvise(s.fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+        };
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            auto& s = shards_[i];
+            if ((int)i != keep_shard || keep_nbytes == 0 || keep_offset >= s.size) {
+                advise_range(s, 0, s.size);
+                continue;
+            }
+            const uint64_t keep_end = (keep_nbytes > s.size - keep_offset)
+                                          ? s.size : keep_offset + keep_nbytes;
+            const uint64_t lo = keep_offset - (keep_offset % page);
+            uint64_t hi = keep_end;
+            if (hi % page != 0) {
+                const uint64_t rem = page - (hi % page);
+                hi = (hi > std::numeric_limits<uint64_t>::max() - rem)
+                         ? std::numeric_limits<uint64_t>::max() : hi + rem;
+            }
+            if (hi > s.size) hi = s.size;
+            if (lo > 0) advise_range(s, 0, lo);
+            if (hi < s.size) advise_range(s, hi, s.size - hi);
+        }
+    }
+
+    // Release every mmap/fd except the shard backing a retained zero-copy tensor reference.
+    // Index entries for released shards are dropped so stale pointers cannot be requested.
+    void retain_shard(int keep_shard) {
+        for (size_t i = 0; i < shards_.size(); ++i) {
+            if ((int)i == keep_shard) continue;
+            auto& s = shards_[i];
+            if (s.data != MAP_FAILED && s.data != nullptr && s.size > 0) ::munmap(s.data, s.size);
+            if (s.fd >= 0) ::close(s.fd);
+            s.data = MAP_FAILED;
+            s.fd = -1;
+            s.size = 0;
+            s.path.clear();
+        }
+        for (auto it = index_.begin(); it != index_.end();) {
+            if (it->second.shard_idx != keep_shard) it = index_.erase(it);
+            else ++it;
         }
     }
 
