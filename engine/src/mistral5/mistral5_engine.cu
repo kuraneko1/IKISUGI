@@ -3838,11 +3838,8 @@ struct Mistral5Engine::Impl {
                 kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256, 0, stream>>>(
                     d_top_idx, d_top_w, d_gpu_moe_cursors, d_moe_tok_idx, d_moe_tok_w,
                     n_pairs, NE, K);
-                {
-                    dim3 gg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
-                    kernels::moe_gather_f32_to_f16_kernel<<<gg, 256, 0, stream>>>(
-                        d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
-                }
+                kernels::launch_moe_gather_f32_to_f16(
+                    d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
                 if (overlapped_work) {
                     if (!overlapped_work()) return false;
                 }
@@ -3989,9 +3986,8 @@ struct Mistral5Engine::Impl {
                 d_moe_x_f16, d_moe_x_exp, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD,
                 opts.enable_gpu_verify ? d_verify_state : nullptr);
         } else {
-            dim3 gg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
-            kernels::moe_gather_f32_to_f16_kernel<<<gg, 256, 0, stream>>>(
-                d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
+            kernels::launch_moe_gather_f32_to_f16(
+                d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, stream);
         }
 
         if (overlapped_work) {

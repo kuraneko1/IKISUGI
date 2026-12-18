@@ -3990,6 +3990,45 @@ __global__ void moe_gather_f32_to_f16_kernel(__half* __restrict__ dst,
     dst[(uint64_t)i * LD + d] = __float2half_rn(clamp_f16_range(latent[(uint64_t)t * LD + d]));
 }
 
+// Issue #190: LD%4==0 vectorized path (float4 load -> uint2 half store, 4 rows/block worth of work
+// per thread-block wave). Same per-element clamp_f16_range + round-to-nearest as the scalar kernel.
+__global__ void moe_gather_f32_to_f16_vec4_kernel(__half* __restrict__ dst,
+                                                  const float* __restrict__ latent,
+                                                  const int32_t* __restrict__ tok_idx,
+                                                  uint32_t LD4, uint32_t total4) {
+    constexpr uint32_t kItems = 4u;
+    const uint32_t base = blockIdx.x * (blockDim.x * kItems) + threadIdx.x;
+    const float4* lat4 = reinterpret_cast<const float4*>(latent);
+    #pragma unroll
+    for (uint32_t k = 0u; k < kItems; ++k) {
+        const uint32_t idx = base + k * blockDim.x;
+        if (idx >= total4) return;
+        const uint32_t i = idx / LD4;
+        const uint32_t d4 = idx - i * LD4;
+        const int32_t t = __ldg(tok_idx + i);
+        const float4 v = lat4[(uint64_t)t * LD4 + d4];
+        store_f16x4(dst + ((uint64_t)i * LD4 + d4) * 4u, v);
+    }
+}
+
+inline void launch_moe_gather_f32_to_f16(__half* dst, const float* latent, const int32_t* tok_idx,
+                                         uint32_t n_pairs, uint32_t LD, cudaStream_t stream) {
+    if (n_pairs == 0u || LD == 0u) return;
+    if ((LD & 3u) == 0u) {
+        const uint32_t LD4 = LD >> 2;
+        const uint64_t total64 = (uint64_t)n_pairs * (uint64_t)LD4;
+        if (total64 <= 0xffffffffull) {
+            const uint32_t total4 = (uint32_t)total64;
+            const uint32_t grid = (total4 + 1023u) / 1024u;
+            moe_gather_f32_to_f16_vec4_kernel<<<grid, 256u, 0, stream>>>(
+                dst, latent, tok_idx, LD4, total4);
+            return;
+        }
+    }
+    dim3 gg((uint32_t)((LD + 255u) / 256u), (uint32_t)n_pairs);
+    moe_gather_f32_to_f16_kernel<<<gg, 256u, 0, stream>>>(dst, latent, tok_idx, n_pairs, LD);
+}
+
 __global__ void sqrelu_f32_to_f16_kernel(__half* __restrict__ dst,
                                          const float* __restrict__ src,
                                          uint32_t count, float clamp_scale) {
