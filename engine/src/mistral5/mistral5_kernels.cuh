@@ -7664,6 +7664,8 @@ __device__ __forceinline__ uint32_t p2p_ld_acq_sys_u32(const uint32_t* addr) {
 
 // Zero-copy P2P Spin-Wait exact FP32 AllReduce (1 CTA, 256 threads, CUDA Graph safe!).
 // Measured on Z170 PHB PCIe Gen3 x8/x8: 6.52 us (3 KB), 8.60 us (12 KB), 16.89 us (48 KB), max_abs_err = 0.
+// Issue #168: a completion handshake ensures peer_recv is not overwritten before the peer's
+// previous add loop has finished reading it.
 __global__ void p2p_allreduce_fp32_kernel(
     float* __restrict__ local_buf,        // in-place local input/output [n_floats] (n_floats % 4 == 0)
     const float* __restrict__ local_recv, // remote GPU writes its partial sum here [n_floats]
@@ -7671,6 +7673,8 @@ __global__ void p2p_allreduce_fp32_kernel(
     uint32_t* __restrict__ local_flag,    // remote GPU writes seq here
     uint32_t* __restrict__ peer_flag,     // we write seq here on peer GPU
     uint32_t* __restrict__ local_seq,     // monotonic counter on this GPU (Graph-safe!)
+    uint32_t* __restrict__ local_done,    // peer writes seq here after it finished reading its recv
+    uint32_t* __restrict__ peer_done,     // we write seq here on peer GPU after reading our recv
     int n_floats)
 {
     const int tid = threadIdx.x;
@@ -7678,14 +7682,23 @@ __global__ void p2p_allreduce_fp32_kernel(
     const float4* src4 = reinterpret_cast<const float4*>(local_buf);
     float4* dst_peer4 = reinterpret_cast<float4*>(peer_recv);
 
+    uint32_t seq = 0u;
+    if (tid == 0) {
+        seq = (*local_seq) + 1u;
+        const uint32_t need = (seq > 1u) ? (seq - 1u) : 0u;
+        while (p2p_ld_acq_sys_u32(local_done) < need) {
+            // wait until peer finished reading the previous data from its recv buffer
+        }
+        *local_seq = seq;
+    }
+    __syncthreads();
+
     for (int i = tid; i < n4; i += blockDim.x) {
         dst_peer4[i] = src4[i];
     }
     __syncthreads();
 
     if (tid == 0) {
-        const uint32_t seq = (*local_seq) + 1u;
-        *local_seq = seq;
         __threadfence_system();
         p2p_st_rel_sys_u32(peer_flag, seq);
         while (p2p_ld_acq_sys_u32(local_flag) < seq) {
@@ -7700,6 +7713,11 @@ __global__ void p2p_allreduce_fp32_kernel(
         const float4 a = out4[i];
         const float4 b = recv4[i];
         out4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_done, seq);
     }
 }
 
@@ -8156,15 +8174,30 @@ __global__ void attn_nope_mqa_q8_splitkv_lse_kernel(
 // CUDA-Graph-safe P2P bidirectional raw exchange (1 block, 256 threads):
 // Writes local src [n_u32] into peer's dst_peer, signals peer flag, spins until local flag reaches seq.
 // Used for Split-KV DSA scores (4 KB/tok) and Split-KV LSE Reduce-Scatter (8 KB/tok) inside Decode CUDA Graphs!
+// Issue #168: wait_behind lets consecutive exchanges in one batch share the previous completion point;
+// the peer's p2p_signal_done_kernel (launched after its consumer kernel) releases the next overwrite.
 __global__ void p2p_exchange_u32_kernel(
     const uint32_t* __restrict__ src_local,
     uint32_t* __restrict__ dst_peer,
-    volatile uint32_t* __restrict__ my_flag,
-    volatile uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ my_flag,
+    uint32_t* __restrict__ peer_flag,
     uint32_t* __restrict__ seq_ptr,
-    int n_u32)
+    uint32_t* __restrict__ local_done,
+    int n_u32,
+    int wait_behind)
 {
     const int tid = (int)threadIdx.x;
+    uint32_t seq = 0u;
+    if (tid == 0) {
+        seq = (*seq_ptr) + 1u;
+        const uint32_t wb = (wait_behind > 0) ? (uint32_t)wait_behind : 1u;
+        const uint32_t need = (seq > wb) ? (seq - wb) : 0u;
+        while (p2p_ld_acq_sys_u32(local_done) < need) {
+            // wait until peer finished consuming the previous data written here
+        }
+        *seq_ptr = seq;
+    }
+    __syncthreads();
     const int n4 = n_u32 >> 2;
     const uint4* s4 = reinterpret_cast<const uint4*>(src_local);
     uint4* d4 = reinterpret_cast<uint4*>(dst_peer);
@@ -8172,14 +8205,22 @@ __global__ void p2p_exchange_u32_kernel(
     for (int i = (n4 << 2) + tid; i < n_u32; i += blockDim.x) dst_peer[i] = src_local[i];
     __syncthreads();
     if (tid == 0) {
-        uint32_t seq = (*seq_ptr) + 1u;
-        *seq_ptr = seq;
         __threadfence_system();
-        atomicExch(const_cast<uint32_t*>(peer_flag), seq);
-        while (atomicAdd(const_cast<uint32_t*>(my_flag), 0u) < seq) {}
+        p2p_st_rel_sys_u32(peer_flag, seq);
+        while (p2p_ld_acq_sys_u32(my_flag) < seq) {}
         __threadfence_system();
     }
     __syncthreads();
+}
+
+// Signals the peer that our consumer kernel finished reading the peer-written buffer for local_seq.
+__global__ void p2p_signal_done_kernel(uint32_t* __restrict__ peer_done,
+                                       const uint32_t* __restrict__ local_seq) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        const uint32_t seq = *local_seq;
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_done, seq);
+    }
 }
 
 // On-GPU exact argmax (+ optional softmax sum_exp) over V_loc logits per token (T <= 4).

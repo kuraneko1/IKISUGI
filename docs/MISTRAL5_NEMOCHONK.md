@@ -67,6 +67,10 @@ python3 tools/convert_mistral5_to_gguf.py \
   --serve 8000 --host 127.0.0.1 --webui-dir terminal/serve/web
 ```
 
+TP=2 (`--tp 2 --gpus 0,1`) requires a native GGUF with OCP-interleaved MXFP4 experts and
+always uses the Q8_0 KV cache (`--kv-q8` is implied). `--split-half` and FP16 KV are not
+supported with `--tp 2`.
+
 Server endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `GET /metrics`, `GET /api/stats`, `POST /api/stop`, `POST /api/rebalance`, `GET/POST /settings`,
 and static files from `--webui-dir`.

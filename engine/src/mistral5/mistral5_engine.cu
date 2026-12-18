@@ -313,6 +313,7 @@ struct P2PAllReduceCtx {
     float* d_recv[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [gpu][slot 0..1 for Ping-Pong]
     uint32_t* d_flag[2] = {nullptr, nullptr};
     uint32_t* d_seq[2] = {nullptr, nullptr};
+    uint32_t* d_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_ready[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_copied[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_done[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
@@ -339,9 +340,13 @@ struct P2PAllReduceCtx {
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMalloc(&d_seq[r], sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMalloc(&d_done[r], sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMemset(d_flag[r], 0, sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMemset(d_seq[r], 0, sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMemset(d_done[r], 0, sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
         }
         initialized = true;
@@ -352,7 +357,13 @@ struct P2PAllReduceCtx {
     void launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream, int slot = 0) const {
         kernels::p2p_allreduce_fp32_kernel<<<1u, 256u, 0, stream>>>(
             local_buf, d_recv[rank][slot], d_recv[rank ^ 1][slot],
-            d_flag[rank], d_flag[rank ^ 1], d_seq[rank], n_floats);
+            d_flag[rank], d_flag[rank ^ 1], d_seq[rank],
+            d_done[rank], d_done[rank ^ 1], n_floats);
+    }
+
+    // Signals the peer (on its GPU) that this rank finished consuming its previous P2P exchange.
+    void launch_signal_done(int rank, cudaStream_t stream) const {
+        kernels::p2p_signal_done_kernel<<<1u, 1u, 0, stream>>>(d_done[rank ^ 1], d_seq[rank]);
     }
 
     // Prefill (large T): split async P2P copy & FP32 add so Dual-Microbatch Ping-Pong overlaps copy_stream with compute (#70)
@@ -404,7 +415,7 @@ struct P2PAllReduceCtx {
 
     void destroy() {
         for (int r = 0; r < 2; ++r) {
-            if (!initialized && !d_flag[r] && !d_recv[r][0]) continue;
+            if (!initialized && !d_flag[r] && !d_seq[r] && !d_done[r] && !d_recv[r][0]) continue;
             cudaSetDevice(gpu[r]);
             for (int sl = 0; sl < 2; ++sl) {
                 if (d_recv[r][sl]) { cudaFree(d_recv[r][sl]); d_recv[r][sl] = nullptr; }
@@ -414,6 +425,7 @@ struct P2PAllReduceCtx {
             }
             if (d_flag[r]) { cudaFree(d_flag[r]); d_flag[r] = nullptr; }
             if (d_seq[r]) { cudaFree(d_seq[r]); d_seq[r] = nullptr; }
+            if (d_done[r]) { cudaFree(d_done[r]); d_done[r] = nullptr; }
         }
         initialized = false;
     }
@@ -827,6 +839,7 @@ struct Mistral5Engine::Impl {
     cudaEvent_t ev_hbuf_ready[2] = {nullptr, nullptr};
     cudaEvent_t ev_hbuf_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_s1buf_done[2] = {nullptr, nullptr};
+    int ev_s1buf_done_gpu = -1;
     bool hbuf_stage0_used[2] = {false, false};
     bool hbuf_stage1_used[2] = {false, false};
     cudaEvent_t ev_emb_done[kMainEmbRing] = {}; // GPU 0 finished H2D from h_emb_pin ring slot
@@ -1197,7 +1210,11 @@ struct Mistral5Engine::Impl {
         for (int p = 0; p < 2; ++p) {
             if (ev_hbuf_ready[p]) { cudaSetDevice(stages[0].gpu_id); cudaEventDestroy(ev_hbuf_ready[p]); ev_hbuf_ready[p] = nullptr; }
             if (ev_hbuf_done[p]) { cudaSetDevice(stages[0].gpu_id); cudaEventDestroy(ev_hbuf_done[p]); ev_hbuf_done[p] = nullptr; }
-            if (ev_s1buf_done[p]) { cudaSetDevice(stages[n_stages - 1].gpu_id); cudaEventDestroy(ev_s1buf_done[p]); ev_s1buf_done[p] = nullptr; }
+            if (ev_s1buf_done[p]) {
+                cudaSetDevice(ev_s1buf_done_gpu >= 0 ? ev_s1buf_done_gpu : stages[n_stages - 1].gpu_id);
+                cudaEventDestroy(ev_s1buf_done[p]);
+                ev_s1buf_done[p] = nullptr;
+            }
         }
         for (int s = 0; s < n_stages; ++s) {
             cudaSetDevice(stages[s].gpu_id);
@@ -2050,8 +2067,9 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        // Create streams & cuBLAS handle on each stage
-        for (int s = 0; s < n_stages; ++s) {
+        // Create streams & cuBLAS handle on each stage (TP=2 uses Tp2Runner's own per-rank resources)
+        const int n_init_stages = (opts.tp_size == 2) ? 1 : n_stages;
+        for (int s = 0; s < n_init_stages; ++s) {
             M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
             M5_CUDA_CHECK(cudaStreamCreate(&stages[s].stream));
             M5_CUDA_CHECK(cudaStreamCreate(&stages[s].copy_stream));
@@ -2069,7 +2087,7 @@ struct Mistral5Engine::Impl {
         ev_aux_dep = stages[0].ev_aux_dep;
         ev_aux_done = stages[0].ev_aux_done;
         cublas = stages[0].cublas;
-        dR_double = (n_stages == 2 && p2p_ok &&
+        dR_double = (n_stages == 2 && p2p_ok && opts.tp_size != 2 &&
                      !(std::getenv("STRATA_NO_DR_DOUBLE") != nullptr && std::getenv("STRATA_NO_DR_DOUBLE")[0] == '1'));
         if (dR_double) {
             M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
@@ -2079,6 +2097,7 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_hbuf_done[p], cudaEventDisableTiming));
             }
             M5_CUDA_CHECK(cudaSetDevice(stages[1].gpu_id));
+            ev_s1buf_done_gpu = stages[1].gpu_id;
             for (int p = 0; p < 2; ++p) {
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_s1buf_done[p], cudaEventDisableTiming));
             }
@@ -2636,7 +2655,12 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
                 stages[active_stage].d_R_base = d_R;
             }
-            const size_t dsa_scores_bytes = (size_t)dsa_batch * (size_t)opts.max_ctx * sizeof(float);
+            const size_t splitkv_floats =
+                (size_t)258 * (size_t)cfg.n_heads *
+                ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
+            const size_t dsa_scores_elems = std::max((size_t)dsa_batch * (size_t)opts.max_ctx,
+                                                     splitkv_floats);
+            const size_t dsa_scores_bytes = dsa_scores_elems * sizeof(float);
             const size_t q_bytes = (size_t)T * (size_t)std::max(Q_DIM, QK_DIM) * sizeof(float);
             const size_t qgdb_dim_chk = (size_t)QK_DIM + (size_t)V_DIM + (size_t)cfg.gdp_v_heads + (size_t)(NH * cfg.gdp_v_heads);
             const bool alias_2gpu = (n_stages == 2 && !ws_alias &&
@@ -2705,10 +2729,10 @@ struct Mistral5Engine::Impl {
                 if (dsa_scores_bytes <= ffn_h_bytes) {
                     d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
                 } else {
-                    if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                    if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
                 }
             } else {
-                if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
                 if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
                 if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
                 if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;
