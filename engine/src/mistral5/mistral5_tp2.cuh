@@ -1349,7 +1349,7 @@ struct Tp2Runner {
             if (!linear_rank(rk, x.d_router_logits, gate[rk], x.d_rx, T, NE, E, err)) return false;
             if (!linear_rank(rk, x.d_latent, down_p[rk], x.d_rx, T, LD, E, err, 0.0f, true)) return false;
             cudaSetDevice(x.gpu_id);
-            kernels::moe_router_split_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
+            kernels::moe_router_split_kernel<<<(uint32_t)T, (NE == 512 && K <= 16) ? 32u : 256u, 0, x.stream>>>(
                 x.d_top_idx, x.d_top_slot, x.d_top_w, nullptr,
                 x.d_slot_of + (size_t)mi * NE, x.d_router_logits, bias[rk],
                 (uint32_t)T, (uint32_t)NE, (uint32_t)K, cfg.router_bias_logit, cfg.routed_scale);
@@ -1376,8 +1376,8 @@ struct Tp2Runner {
                 kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
                     x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
                     n_pairs, NE, K);
-                kernels::moe_gather_f32_to_f16_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
-                    x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
+                kernels::launch_moe_gather_f32_to_f16(
+                    x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, x.stream);
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
                     x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
                     FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
@@ -1468,7 +1468,7 @@ struct Tp2Runner {
             if (!linear_rank(rk, x.d_router_logits, m.gate, x.d_rx_mb[mb], T, NE, E, err)) return false;
             if (!linear_rank(rk, x.d_latent, m.down_proj, x.d_rx_mb[mb], T, LD, E, err, 0.0f, true)) return false;
             cudaSetDevice(x.gpu_id);
-            kernels::moe_router_split_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
+            kernels::moe_router_split_kernel<<<(uint32_t)T, (NE == 512 && K <= 16) ? 32u : 256u, 0, x.stream>>>(
                 x.d_top_idx, x.d_top_slot, x.d_top_w, nullptr,
                 x.d_slot_of + (size_t)mi * NE, x.d_router_logits, m.router_bias,
                 (uint32_t)T, (uint32_t)NE, (uint32_t)K, cfg.router_bias_logit, cfg.routed_scale);
@@ -1482,8 +1482,8 @@ struct Tp2Runner {
             kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
                 x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
                 n_pairs, NE, K);
-            kernels::moe_gather_f32_to_f16_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
-                x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
+            kernels::launch_moe_gather_f32_to_f16(
+                x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD, x.stream);
             kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
                 x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
                 FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
