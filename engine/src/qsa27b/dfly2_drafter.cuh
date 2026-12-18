@@ -174,6 +174,7 @@ struct DFly2Runtime {
     bool loaded = false;
     int N = 5120, FF = 17408, H = 24, HKV = 4, HD = 256, n_rot = 64, gamma = 5, B = 6;
     float eps = 1e-6f, rope_base = 1e7f;
+    YarnParams yarn{};
 
     const float* mask_emb = nullptr;       // [gamma, N] f32
     bool has_inj = false;
@@ -488,7 +489,7 @@ struct DFly2Runtime {
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
-                H, HKV, HD, n_rot, anchor, rope_base, eps);
+                H, HKV, HD, n_rot, anchor, rope_base, eps, yarn);
 
             k_dfly2_block_attn_part_f16<<<dim3(kQsaAttnSplits, H * B), HD, 0, st>>>(
                 q, kc_paired[i], vc_paired[i], snap_top[i], snap_nsel[i], anchor,
@@ -510,7 +511,7 @@ struct DFly2Runtime {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
             gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B, true);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
-                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
+                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps, yarn);
         }
     }
 
@@ -536,7 +537,7 @@ struct DFly2Runtime {
             const float scale = 1.0f / sqrtf((float) HD);
             gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1, true);
             k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
-                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
+                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps, yarn);
 
             k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
 
@@ -585,7 +586,7 @@ struct DFly2Runtime {
 
             k_dfly2_prep_qkv_blk<<<dim3(H + HKV, B), kThreads, 0, st>>>(
                 qg, kx, vx, L.q_norm, L.k_norm, q, gate, k_blk, v_blk,
-                H, HKV, HD, n_rot, anchor, rope_base, eps);
+                H, HKV, HD, n_rot, anchor, rope_base, eps, yarn);
 
             // 1. Pack Q -> Absorb via target w_kb_paired[i]
             const int R = paired_ranks[i];
@@ -628,7 +629,7 @@ struct DFly2Runtime {
             gemm_f16(blas, st, corr.k_blk_proj, h_blk, kx, N, HKV * HD, B);
             gemm_f16(blas, st, corr.v_blk_proj, h_blk, v_pre, N, HKV * HD, B);
             k_dfly2_norm_rope<<<dim3(HKV, B), kThreads, 0, st>>>(
-                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps);
+                kx, corr.k_blk_norm, k_pre, HKV, HD, n_rot, anchor, rope_base, eps, yarn);
         }
     }
 
@@ -660,7 +661,7 @@ struct DFly2Runtime {
 
             gemm_f16(blas, st, corr.q_proj, corr_z, corr_q_raw, 2 * N, H * HD, 1);
             k_dfly2_norm_rope<<<dim3(H, 1), kThreads, 0, st>>>(
-                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps);
+                corr_q_raw, corr.q_norm, corr_q, H, HD, n_rot, anchor + slot_idx, rope_base, eps, yarn);
             k_gemv_f32<<<dim3(rows8(H), 1), kThreads, 0, st>>>(corr.block_gate, corr_z, corr_gate_lin, 2 * N, H);
 
             k_dfly2_mla_pack_q<<<dim3(H, 1), HD, 0, st>>>(corr_q, mla_q_rope, mla_q_nope_f16, H, HKV, HD, n_rot, 1);
