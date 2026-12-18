@@ -42,6 +42,9 @@ __device__ __forceinline__ float ue8m0_f32(uint8_t e) {
 }
 
 __device__ __forceinline__ float clamp_f16_range(float v) {
+    // fminf/fmaxf return the non-NaN operand, which would turn NaN into -65504.
+    // Keep NaN as NaN; finite values and +/-Inf saturate to +/-65504.
+    if (v != v) return v;
     return fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 

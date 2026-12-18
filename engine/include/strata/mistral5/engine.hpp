@@ -100,11 +100,11 @@ struct Mistral5Config {
     bool router_bias_logit = false; // false = "score", true = "logit"
 
     // MTP
-    bool has_mtp = true;
+    bool has_mtp = false;
     int mtp_depth = 3;
 
     // Vision (Pixtral)
-    bool has_vision = true;
+    bool has_vision = false;
     int vis_dim = 2048;
     int vis_ff = 6144;
     int vis_layers = 30;

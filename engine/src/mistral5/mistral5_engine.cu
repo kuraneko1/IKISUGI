@@ -1248,6 +1248,14 @@ struct Mistral5Engine::Impl {
                 std::vector<uint16_t> h16(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f16_bits_to_f32(h16[i]);
+            } else if (ge->ggml_type == 30) {
+                if (ge->nbytes != expected_elems * 2) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
+                std::vector<uint16_t> h16(expected_elems);
+                if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
+                for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(h16[i]);
             } else {
                 err = "unsupported GGUF type for f32 tensor " + key; return false;
             }
@@ -1298,6 +1306,13 @@ struct Mistral5Engine::Impl {
                 std::vector<float> tmp(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(tmp[i]);
+            } else if (ge->ggml_type == 30) {
+                if (ge->nbytes != expected_elems * 2) {
+                    err = "GGUF tensor size mismatch for " + key;
+                    return false;
+                }
+                if (!gguf_reader.read_tensor(*ge, host_scratch.data())) { err = "failed reading GGUF tensor: " + key; return false; }
+                for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(bf16_to_f32(host_scratch[i]));
             } else {
                 err = "unsupported GGUF type for f16 matrix " + key; return false;
             }
@@ -1996,6 +2011,15 @@ struct Mistral5Engine::Impl {
         SafetensorsStore st;
         if (use_gguf) {
             if (!gguf_reader.open(model_dir, err)) return false;
+            const std::string* arch = gguf_reader.kv_str("general.architecture");
+            if (!arch) {
+                err = "GGUF missing general.architecture (expected 'mistral5')";
+                return false;
+            }
+            if (*arch != "mistral5") {
+                err = "GGUF general.architecture mismatch: expected 'mistral5', got '" + *arch + "'";
+                return false;
+            }
             const std::string* pj = gguf_reader.kv_str("mistral5.params_json");
             const std::string* tj = gguf_reader.kv_str("mistral5.tekken_json");
             if (!pj || !tj) { err = "GGUF missing mistral5.params_json or mistral5.tekken_json"; return false; }
