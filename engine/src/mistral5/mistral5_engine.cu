@@ -1715,6 +1715,9 @@ struct Mistral5Engine::Impl {
     }
 
     void fill_derived_stats(Mistral5Stats& out) const {
+        // TP=2 runs its allocations through Tp2Runner and reports per-GPU totals set at load
+        // (#177). Keep those fields instead of overwriting them with the stage_mem counters.
+        if (tp2) return;
         size_t dense = 0, kv = 0, expert = 0, draft = 0, lm_split = 0, vision = 0, total = 0, workspace = 0;
         for (int s = 0; s < 2; ++s) {
             const auto& m = stage_mem[s];
