@@ -132,6 +132,21 @@ defaults keep the existing path.
   upper half of the M32 tile tables, and the flag is ignored with a note when the worst-case
   tile bound exceeds `kMaxMoETiles` or the shapes do not fit. Unset keeps the default path
   unchanged.
+- **GDP decode scan column split** (`STRATA_GDP_SCAN_COLS=16|8|4`): default 8 for the
+  `qk_d=128`/`v_d=64` decode/verify scan (`gdp_scan_cols_kernel_t<8>`). Each block handles 8
+  output columns with 16 threads (2 threads/column, 64 `dk` each), giving 192 blocks
+  (grid `(v_heads,8)`) instead of the legacy 96 blocks (`=16`, 16 columns, 32 threads).
+  Columns stay 32-byte aligned (one DRAM sector per row). The 32-lane K/Q norm reduction tree
+  is reproduced exactly with 16 lanes, and the per-column FP32 state update keeps the same
+  operation order, so numerical results match `=16`. `=4` (384 blocks, 8 threads) is slower
+  and kept for A/B only. nsys on 2x V100 (prompt_short, 16-token sweep, graph node trace)
+  per-launch averages, T=1: 13.08 -> 11.54 us, T=2: 20.32 -> 17.97 us, T=4: 30.92 ->
+  26.83 us (`=4`: 13.96 / 20.55 / 31.33 us). Short-prompt 127-token decode in one loaded
+  process (two runs; sweep greedy hashes identical `1165d832` for T=1/2/4 across 16/8/4):
+  T=1 74.19/75.65 -> 75.45/75.85 tok/s, T=2 107.06/107.91 -> 108.35/108.35 tok/s, T=4
+  108.46/109.64 -> 110.02/110.09 tok/s. The MTP rollback snapshot path is compiled out when
+  `snap_S` is null (no local-stack spill); snapshot launches keep the same stores (fully
+  unrolled, no local-stack copy).
 
 Server endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `GET /metrics`, `GET /api/stats`, `POST /api/stop`, `POST /api/rebalance`, `GET/POST /settings`,

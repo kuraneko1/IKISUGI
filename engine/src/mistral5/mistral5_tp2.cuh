@@ -1765,11 +1765,11 @@ struct Tp2Runner {
                             x.d_kc, x.gdp_k_hist[gi], x.d_k, g.k_conv, sk, (uint32_t)(NH * QK_DIM_loc),
                             x.d_vc, x.gdp_v_hist[gi], x.d_v, g.v_conv, sv, (uint32_t)(NH * V_DIM_loc),
                             (uint32_t)T, (uint32_t)cfg.gdp_conv_kernel, snap_stride);
-                        kernels::gdp_scan_cols_kernel<<<dim3((uint32_t)VH_loc, 4u), 32u, 0, x.stream>>>(
+                        kernels::launch_gdp_scan_cols(
                             x.d_gdp_o, x.gdp_S[gi], x.d_qc, x.d_kc, x.d_vc, x.d_dec, x.d_beta,
                             g.a_log, g.dt_bias, (uint32_t)T, (uint32_t)QKH_loc, (uint32_t)VH_loc,
                             (uint32_t)cfg.gdp_qk_head_dim, (uint32_t)cfg.gdp_v_head_dim, (uint32_t)NH,
-                            cfg.gdp_decay_lower_bound, sS, snap_stride);
+                            cfg.gdp_decay_lower_bound, sS, snap_stride, x.stream);
                         const uint32_t grp_sz = (uint32_t)(V_DIM_loc / QKH_loc);
                         kernels::gdp_gated_rms_kernel<<<dim3((uint32_t)QKH_loc, (uint32_t)T), 256u, 0, x.stream>>>(
                             x.d_gdp_on, x.d_gdp_o, x.d_gate, g.o_norm, (uint32_t)T, (uint32_t)QKH_loc, grp_sz, cfg.norm_eps);
@@ -1972,11 +1972,11 @@ struct Tp2Runner {
                                 g.a_log, g.dt_bias, (uint32_t)T, (uint32_t)QKH_loc, (uint32_t)VH_loc, cfg.gdp_decay_lower_bound);
                         } else {
                             float* sS = save_gdp_snap ? (x.gdp_snap_base + (size_t)(x.gdp_S[gi] - x.gdp_live_base)) : nullptr;
-                            kernels::gdp_scan_cols_kernel<<<dim3((uint32_t)VH_loc, 4u), 32u, 0, x.stream>>>(
+                            kernels::launch_gdp_scan_cols(
                                 x.d_gdp_o, x.gdp_S[gi], x.d_qc, x.d_kc, x.d_vc, x.d_dec, x.d_beta,
                                 g.a_log, g.dt_bias, (uint32_t)T, (uint32_t)QKH_loc, (uint32_t)VH_loc,
                                 (uint32_t)cfg.gdp_qk_head_dim, (uint32_t)cfg.gdp_v_head_dim, (uint32_t)NH,
-                                cfg.gdp_decay_lower_bound, sS, (uint64_t)x.gdp_live_total);
+                                cfg.gdp_decay_lower_bound, sS, (uint64_t)x.gdp_live_total, x.stream);
                         }
                         const uint32_t grp_sz = (uint32_t)(V_DIM_loc / QKH_loc);
                         kernels::gdp_gated_rms_kernel<<<dim3((uint32_t)QKH_loc, (uint32_t)T), 256u, 0, x.stream>>>(
