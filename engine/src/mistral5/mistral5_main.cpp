@@ -8,7 +8,9 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
+#include <vector>
 
 static void print_usage(const char* prog) {
     std::fprintf(stderr,
@@ -36,6 +38,11 @@ static void print_usage(const char* prog) {
         "  --gpu-verify            Enable 32-byte GPU-resident verify state (FNV-1a hash, NaN/max_abs) (#32)\n"
         "  --moe-qgemm-ref         Use vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA MoE kernel for A/B (#32)\n"
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
+        "  --draft-lmhead <m>      Draft-only MTP LMHead quantization: auto (default) | fp16 | int8 | mxfp4\n"
+        "  --bench-runs <N>        Repeat full prefill+decode N times in one process (fresh state each)\n"
+        "  --sweep-mtp-conf <csv>  Benchmark mtp_conf_threshold values in one loaded process\n"
+        "  --sweep-mtp-depth <csv> Benchmark mtp_depth values in one loaded process\n"
+        "  --quiet-out             Do not print prompt/generated text to stdout\n"
         "  --rebalance             Rebalance V100 expert cache after warmup pass and run 2nd pass\n"
         "  --serve <port>          Launch IKISUGI WebUI & OpenAI-compatible HTTP server on <port>\n"
         "  --host <ip>             Server bind address (default: 127.0.0.1; 0.0.0.0 for LAN)\n"
@@ -87,6 +94,38 @@ int main(int argc, char** argv) {
     bool do_rebalance = false;
     int serve_port = 0;
     bool temp_set = false;
+    int bench_runs = 1;
+    bool quiet_out = false;
+    std::vector<float> sweep_conf;
+    std::vector<int> sweep_depth;
+    auto parse_float_list = [](const std::string& csv, std::vector<float>& out) -> bool {
+        std::stringstream ss(csv);
+        std::string item;
+        bool any = false;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            char* endp = nullptr;
+            double v = std::strtod(item.c_str(), &endp);
+            if (!endp || *endp != '\0' || !std::isfinite(v) || v < 0.0 || v > 0.999999) return false;
+            out.push_back((float)v);
+            any = true;
+        }
+        return any;
+    };
+    auto parse_int_list = [](const std::string& csv, std::vector<int>& out) -> bool {
+        std::stringstream ss(csv);
+        std::string item;
+        bool any = false;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            char* endp = nullptr;
+            long v = std::strtol(item.c_str(), &endp, 10);
+            if (!endp || *endp != '\0' || v < 1 || v > 8) return false;
+            out.push_back((int)v);
+            any = true;
+        }
+        return any;
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -175,6 +214,30 @@ int main(int argc, char** argv) {
             if (!parse_double_arg("--vram-headroom-gb", need("--vram-headroom-gb"), 0.25, 16.0, v)) return 2;
             opts.vram_headroom_gb = v;
         }
+        else if (a == "--draft-lmhead") {
+            std::string v = need("--draft-lmhead");
+            if (v == "auto") opts.draft_lmhead = 0;
+            else if (v == "fp16") opts.draft_lmhead = 1;
+            else if (v == "int8") opts.draft_lmhead = 2;
+            else if (v == "mxfp4") opts.draft_lmhead = 3;
+            else { std::fprintf(stderr, "invalid value for --draft-lmhead: '%s' (auto|fp16|int8|mxfp4)\n", v.c_str()); return 2; }
+        }
+        else if (a == "--target-lmhead") {
+            std::string v = need("--target-lmhead");
+            if (v == "fp16" || v == "exact") opts.target_lmhead_mx = false;
+            else if (v == "mxfp4" || v == "approx") opts.target_lmhead_mx = true;
+            else { std::fprintf(stderr, "invalid value for --target-lmhead: '%s' (fp16|mxfp4)\n", v.c_str()); return 2; }
+        }
+        else if (a == "--bench-runs") {
+            if (!parse_int_arg("--bench-runs", need("--bench-runs"), 1, 10000, bench_runs)) return 2;
+        }
+        else if (a == "--sweep-mtp-conf") {
+            if (!parse_float_list(need("--sweep-mtp-conf"), sweep_conf)) { std::fprintf(stderr, "invalid --sweep-mtp-conf list\n"); return 2; }
+        }
+        else if (a == "--sweep-mtp-depth") {
+            if (!parse_int_list(need("--sweep-mtp-depth"), sweep_depth)) { std::fprintf(stderr, "invalid --sweep-mtp-depth list\n"); return 2; }
+        }
+        else if (a == "--quiet-out") quiet_out = true;
         else if (a == "--rebalance") do_rebalance = true;
         else if (a == "--serve") {
             if (!parse_int_arg("--serve", need("--serve"), 1, 65535, serve_port)) return 2;
@@ -208,23 +271,21 @@ int main(int argc, char** argv) {
             gen.mtp_depth, opts.enable_vision, opts.enable_mtp, opts.max_ctx, webui_dir, bind_host, gen.mtp_conf_threshold);
     }
 
-    auto run_once = [&](const char* label) -> bool {
-        std::fprintf(stderr, "\n=== %s ===\n", label);
-        std::printf("%s", prompt.c_str());
-        std::fflush(stdout);
-        auto cb = [](int32_t, const std::string& piece) {
-            std::printf("%s", piece.c_str());
-            std::fflush(stdout);
-        };
-        bool ok = image_path.empty()
-            ? engine.generate(prompt, gen, cb, err)
-            : engine.generate_with_image(prompt, image_path, gen, cb, err);
-        std::printf("\n");
-        if (!ok) {
-            std::fprintf(stderr, "ERROR during generation: %s\n", err.c_str());
-            return false;
-        }
-        auto s = engine.stats();
+    auto stats_delta = [](const strata::mistral5::Mistral5Stats& a,
+                          const strata::mistral5::Mistral5Stats& b) {
+        strata::mistral5::Mistral5Stats d = b;
+        d.expert_hits -= a.expert_hits;
+        d.expert_misses -= a.expert_misses;
+        d.prefill_ms -= a.prefill_ms;
+        d.prefill_tokens -= a.prefill_tokens;
+        d.decode_ms -= a.decode_ms;
+        d.decode_tokens -= a.decode_tokens;
+        d.mtp_proposed -= a.mtp_proposed;
+        d.mtp_accepted -= a.mtp_accepted;
+        d.mtp_early_exits -= a.mtp_early_exits;
+        return d;
+    };
+    auto print_stats = [&](const strata::mistral5::Mistral5Stats& s, const char* tag) {
         uint64_t total_exp = s.expert_hits + s.expert_misses;
         double hit_pct = total_exp ? (100.0 * (double)s.expert_hits / (double)total_exp) : 0.0;
         double pf_tps = s.prefill_ms > 0 ? (1000.0 * s.prefill_tokens / s.prefill_ms) : 0.0;
@@ -232,18 +293,18 @@ int main(int argc, char** argv) {
         if (s.mtp_proposed > 0) {
             double acc_pct = 100.0 * (double)s.mtp_accepted / (double)s.mtp_proposed;
             std::fprintf(stderr,
-                "[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "
+                "%s[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "
                 "expert hit: %.1f%% (%llu/%llu) | mtp accept: %.1f%% (%llu/%llu, early_exit=%llu)\n",
-                s.prefill_tokens, s.prefill_ms, pf_tps,
+                tag, s.prefill_tokens, s.prefill_ms, pf_tps,
                 s.decode_tokens, s.decode_ms, dc_tps,
                 hit_pct, (unsigned long long)s.expert_hits, (unsigned long long)total_exp,
                 acc_pct, (unsigned long long)s.mtp_accepted, (unsigned long long)s.mtp_proposed,
                 (unsigned long long)s.mtp_early_exits);
         } else {
             std::fprintf(stderr,
-                "[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "
+                "%s[stats] prefill: %d tok in %.1f ms (%.2f tok/s) | decode: %d tok in %.1f ms (%.2f tok/s) | "
                 "expert hit: %.1f%% (%llu/%llu)\n",
-                s.prefill_tokens, s.prefill_ms, pf_tps,
+                tag, s.prefill_tokens, s.prefill_ms, pf_tps,
                 s.decode_tokens, s.decode_ms, dc_tps,
                 hit_pct, (unsigned long long)s.expert_hits, (unsigned long long)total_exp);
         }
@@ -256,10 +317,161 @@ int main(int argc, char** argv) {
                 vs.nonfinite_count, vs.overflow_rows, vs.repair_rows,
                 vs.expert_vram_hits, vs.expert_ram_misses);
         }
+    };
+
+    auto run_once = [&](const char* label) -> bool {
+        std::fprintf(stderr, "\n=== %s ===\n", label);
+        if (!quiet_out) {
+            std::printf("%s", prompt.c_str());
+            std::fflush(stdout);
+        }
+        auto cb = [&](int32_t, const std::string& piece) {
+            if (!quiet_out) {
+                std::printf("%s", piece.c_str());
+                std::fflush(stdout);
+            }
+        };
+        auto s0 = engine.stats();
+        bool ok = image_path.empty()
+            ? engine.generate(prompt, gen, cb, err)
+            : engine.generate_with_image(prompt, image_path, gen, cb, err);
+        if (!quiet_out) {
+            std::printf("\n");
+        }
+        if (!ok) {
+            std::fprintf(stderr, "ERROR during generation: %s\n", err.c_str());
+            return false;
+        }
+        auto s1 = engine.stats();
+        strata::mistral5::Mistral5Stats s = stats_delta(s0, s1);
+        s.verify_state = s1.verify_state;
+        s.verify_max_abs = s1.verify_max_abs;
+        print_stats(s, "");
         return true;
     };
 
-    if (!run_once("Run 1")) return 1;
+    // Sweep mode (profiling aid): STRATA_SWEEP="name:use_mtp:depth:conf:temp:max_tokens;..."
+    // Runs several generation configs in one process (saves the 45 s model load per config).
+    if (const char* sweep_env = std::getenv("STRATA_SWEEP"); sweep_env && *sweep_env) {
+        std::string s(sweep_env);
+        size_t start = 0;
+        while (start < s.size()) {
+            size_t end = s.find(';', start);
+            if (end == std::string::npos) end = s.size();
+            std::string item = s.substr(start, end - start);
+            start = end + 1;
+            if (item.empty()) continue;
+            std::vector<std::string> f;
+            size_t p = 0;
+            while (true) {
+                size_t q = item.find(':', p);
+                if (q == std::string::npos) { f.push_back(item.substr(p)); break; }
+                f.push_back(item.substr(p, q - p));
+                p = q + 1;
+            }
+            if (f.size() < 6) { std::fprintf(stderr, "bad sweep item: %s\n", item.c_str()); return 2; }
+            strata::mistral5::GenerateParams g = gen;
+            g.use_mtp = std::atoi(f[1].c_str()) != 0;
+            g.mtp_depth = std::max(1, std::atoi(f[2].c_str()));
+            g.mtp_conf_threshold = (float)std::atof(f[3].c_str());
+            g.temperature = (float)std::atof(f[4].c_str());
+            g.max_tokens = std::atoi(f[5].c_str());
+            std::string run_prompt = prompt;
+            if (f.size() > 6 && !f[6].empty()) {
+                std::string ppath = f[6];
+                if (ppath[0] == '@') {
+                    std::FILE* pf = std::fopen(ppath.c_str() + 1, "rb");
+                    if (pf) {
+                        std::fseek(pf, 0, SEEK_END);
+                        long sz = std::ftell(pf);
+                        std::fseek(pf, 0, SEEK_SET);
+                        std::string txt((size_t)std::max(0L, sz), '\0');
+                        if (sz > 0) (void)std::fread(&txt[0], 1, (size_t)sz, pf);
+                        std::fclose(pf);
+                        // Match run_bench.sh's `tr -d '\n'` (prompt files may contain internal newlines).
+                        std::string stripped;
+                        stripped.reserve(txt.size());
+                        for (char ch : txt) if (ch != '\n' && ch != '\r') stripped.push_back(ch);
+                        txt.swap(stripped);
+                        run_prompt = txt;
+                    }
+                } else {
+                    run_prompt = ppath;
+                }
+            }
+            if (f.size() > 7 && !f[7].empty()) {
+                if (std::atoi(f[7].c_str()) == 0) setenv("STRATA_NO_ADAPTIVE_DEPTH", "1", 1);
+                else unsetenv("STRATA_NO_ADAPTIVE_DEPTH");
+            }
+            auto before = engine.stats();
+            std::vector<int32_t> ids;
+            std::string text;
+            auto cb = [&](int32_t id, const std::string& piece) { ids.push_back(id); text += piece; };
+            bool ok = engine.generate(run_prompt, g, cb, err);
+            auto after = engine.stats();
+            double pf_ms = after.prefill_ms - before.prefill_ms;
+            double dc_ms = after.decode_ms - before.decode_ms;
+            int pf_tok = after.prefill_tokens - before.prefill_tokens;
+            int dc_tok = after.decode_tokens - before.decode_tokens;
+            uint64_t prop = after.mtp_proposed - before.mtp_proposed;
+            uint64_t acc = after.mtp_accepted - before.mtp_accepted;
+            uint64_t ee = after.mtp_early_exits - before.mtp_early_exits;
+            uint32_t h = 2166136261u;
+            for (int32_t id : ids) { h ^= (uint32_t)id; h *= 16777619u; }
+            std::fprintf(stderr,
+                "[sweep] %s ok=%d prefill=%d/%.1fms (%.1f tok/s) decode=%d/%.1fms (%.2f tok/s) mtp=%llu/%llu (%.1f%%) ee=%llu n_ids=%zu hash=%08x\n",
+                f[0].c_str(), (int)ok, pf_tok, pf_ms, pf_ms > 0 ? 1000.0 * pf_tok / pf_ms : 0.0,
+                dc_tok, dc_ms, dc_ms > 0 ? 1000.0 * dc_tok / dc_ms : 0.0,
+                (unsigned long long)acc, (unsigned long long)prop, prop ? 100.0 * acc / prop : 0.0,
+                (unsigned long long)ee, ids.size(), h);
+            if (!ok) { std::fprintf(stderr, "ERROR during sweep %s: %s\n", f[0].c_str(), err.c_str()); return 1; }
+            const char* dump_cfg = std::getenv("STRATA_SWEEP_DUMP_CFG");
+            const char* dump_path = std::getenv("STRATA_SWEEP_DUMP");
+            if (dump_cfg && dump_path && f[0] == dump_cfg) {
+                std::string out = run_prompt + text + "\n";
+                std::FILE* df = std::fopen(dump_path, "wb");
+                if (df) { std::fwrite(out.data(), 1, out.size(), df); std::fclose(df); }
+            }
+        }
+        return 0;
+    }
+
+    if (!sweep_conf.empty() || !sweep_depth.empty()) {
+        std::vector<float> confs = sweep_conf.empty() ? std::vector<float>{gen.mtp_conf_threshold} : sweep_conf;
+        std::vector<int> depths = sweep_depth.empty() ? std::vector<int>{gen.mtp_depth} : sweep_depth;
+        for (float c : confs) {
+            for (int d : depths) {
+                gen.mtp_conf_threshold = c;
+                gen.mtp_depth = d;
+                // Keep prefix cache between sweep points: after the first full prefill, later points
+                // restore the nearest mid-prompt checkpoint and only prefill the remaining suffix.
+                auto s0 = engine.stats();
+                std::string e;
+                auto noop_cb = [](int32_t, const std::string&) {};
+                bool ok = image_path.empty()
+                    ? engine.generate(prompt, gen, noop_cb, e)
+                    : engine.generate_with_image(prompt, image_path, gen, noop_cb, e);
+                if (!ok) {
+                    std::fprintf(stderr, "ERROR during sweep generation: %s\n", e.c_str());
+                    return 1;
+                }
+                auto s1 = engine.stats();
+                auto s = stats_delta(s0, s1);
+                char tag[96];
+                std::snprintf(tag, sizeof(tag), "[sweep conf=%.3f depth=%d] ", c, d);
+                print_stats(s, tag);
+            }
+        }
+        return 0;
+    }
+
+    for (int r = 0; r < bench_runs; ++r) {
+        if (r > 0) engine.reset();
+        char label[64];
+        if (bench_runs > 1) std::snprintf(label, sizeof(label), "Run %d/%d", r + 1, bench_runs);
+        else std::snprintf(label, sizeof(label), "Run 1");
+        if (!run_once(label)) return 1;
+    }
     if (do_rebalance) {
         int swaps = engine.rebalance_expert_cache();
         std::fprintf(stderr, "[mistral5] Rebalanced V100 expert cache: %d swaps\n", swaps);
