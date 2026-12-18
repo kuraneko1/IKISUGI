@@ -1,13 +1,40 @@
 # AGENTS.md
 
 Version 0.2.17, engine 0.1.63. The public model families are
-Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
+Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Mistral 5 (NemoChonk Nano/Flash) is implemented as a
+standalone Linux/CUDA engine (`strata-mistral5`, see [docs/MISTRAL5_NEMOCHONK.md](docs/MISTRAL5_NEMOCHONK.md))
+and is not yet wired into `strata launch`, the desktop app, or the Terminal model list. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
 For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
 compatible pack that fits the selected model and hardware. ISTA-DASLab is the default recommendation; Gyro is a
 memory-saving fallback and is currently slower. Honor an explicit user choice. This is recommendation policy;
 existing executable defaults may differ, so inspect the plan and choose the family explicitly.
+
+## Adding a model family (mandatory rules)
+
+Read **[docs/MODEL_ADDITION.md](docs/MODEL_ADDITION.md)** before adding or porting a model.
+The short version, which every change must satisfy:
+
+- One model family = one directory `engine/src/<model>/`, one dedicated binary, no shared
+  mutable state with other families. Do not bolt a new architecture onto an existing engine path.
+- The GGUF/converter must stamp `general.architecture`, and the loader must verify it and fail
+  loudly on mismatch. Model identity comes from the checkpoint metadata (e.g. `params.json`),
+  never from the file name.
+- Document the exact weight conversion table (source dtype -> stored dtype per tensor class).
+  Native-precision weights (e.g. MXFP4 routed experts) are stored unconverted; any requantization
+  is a separate, explicitly labelled variant.
+- The standard path is exact: greedy output must be bit-identical to the recorded baseline on the
+  standard benchmark. Approximate variants (quantized draft/verify, adaptive depth, ...) stay
+  behind flags, are recorded separately, and never become the default silently.
+- CUDA kernels target the documented arch list only (Volta sm_70 needs CUDA 12.x; sm_70 was
+  dropped in CUDA 13). No arch-specific intrinsic without a fallback or a build-time gate.
+- Benchmarks follow [docs/BENCHMARK_PROTOCOL.md](docs/BENCHMARK_PROTOCOL.md): same prompt, same
+  token counts, report prefill and decode separately, state MTP/speculative settings and expert
+  hit rate. A speed claim without matched conditions is not a claim.
+- Update this file, [docs/AI_REFERENCE.md](docs/AI_REFERENCE.md), and a per-model doc
+  `docs/<MODEL>.md` in the same PR that adds the model. A model that is not in these documents
+  does not exist for agents or users.
 
 Strata has three parts:
 

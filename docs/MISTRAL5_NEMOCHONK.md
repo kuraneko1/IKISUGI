@@ -1,7 +1,7 @@
 # Mistral 5 (NemoChonk) support
 
 Status: **implemented** as a standalone Linux/CUDA V100 engine (`strata-mistral5`), merged in PR #15.
-Prefill optimization follow-ups (#17/#18) are merged. The engine is not yet wired into
+Prefill/decode optimization rounds are merged into `main` (integ11). The engine is not yet wired into
 `strata launch`, the desktop app, or the Terminal model list.
 
 ## Models
@@ -74,18 +74,20 @@ and static files from `--webui-dir`.
 The server binds `127.0.0.1` by default and has no authentication; pass `--host 0.0.0.0`
 only on a trusted network. Streaming responses buffer incomplete UTF-8 sequences across
 tokens so multi-byte characters are not split into replacement characters. Only one image
-per request is supported, and OpenAI tool-calling parameters are not implemented yet.
+per request is supported. OpenAI tool calling (Tekken v15) is implemented; real-client
+verification is tracked in issue #54.
 
 ## Benchmarks
 
-See `docs/bench-results/2026-12-18-v100-mistral5-prefill/README.md` for measured prefill
-throughput on a Tesla V100-32GB (up to ~464-472 tok/s on 4K-8K prompts, 2.18-3.00x over the
-initial engine, and ~20x on multi-turn prefix cache reuse).
+Standard benchmark (9,746-token real prompt, max-tokens 64, 2x V100-class: V100-PCIE-32GB +
+PG500-216, MTP on, expert hit 100%, greedy output bit-identical to baseline):
+prefill **4,499 tok/s**, decode **103.4 tok/s** (2026-12-18, main integ11).
+Earlier single-GPU measurements: `docs/bench-results/2026-12-18-v100-mistral5-prefill/README.md`.
 
 ## Remaining work
 
-- [ ] Issue #20: 2xV100 decode optimizations (MXFP4 MoE HBM2 saturation, T<=4 batched GEMV, MTP graph)
-- [ ] Issue #21: 2xV100 prefill optimizations (grouped WMMA bandwidth, 2D conv1d, chunkwise GDP)
+- [ ] Tensor/expert-parallel decode (serial layer-split is HBM-bound; exact ceiling ~240 tok/s with MTP)
+- [ ] Prefill chunking (2048/4096) and grouped sparse attention (top-2048 overlap 67-96%)
 - [ ] Integrate the engine with `strata launch` / app / Terminal model list
 - [ ] Multi-image and tool-calling support in the OpenAI server
 - [ ] Reference parity tests against ds4 / official Mistral 5 (no parity suite in this repository yet)
