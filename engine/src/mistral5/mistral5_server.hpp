@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -753,12 +754,17 @@ inline int run_http_server(Mistral5Engine& engine,
     constexpr int kMaxConns = 64;
     constexpr size_t kMaxHeader = 64u * 1024u;
     constexpr size_t kMaxBody = 32u * 1024u * 1024u;
+    constexpr size_t kMaxJsonNodes = 262144u;
 
     auto handle_client = [&](int fd) {
+        bool fd_closed = false;
         auto close_fd = [&]() {
+            if (fd_closed) return;
+            fd_closed = true;
             ::close(fd);
             active_conns.fetch_sub(1, std::memory_order_relaxed);
         };
+        try {
         timeval rtv{30, 0}, stv{30, 0};
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
@@ -894,7 +900,7 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/settings") {
             JsonVal sj;
-            if (!parse_json_string(body, sj) || sj.type != JsonVal::J_OBJ) {
+            if (!parse_json_string_limited(body, sj, kMaxJsonNodes) || sj.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":\"settings body must be a JSON object\"}}");
                 close_fd();
@@ -962,7 +968,7 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             JsonVal j;
-            if (!parse_json_string(body, j) || j.type != JsonVal::J_OBJ) {
+            if (!parse_json_string_limited(body, j, kMaxJsonNodes) || j.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"invalid JSON\"}}");
                 close_fd();
@@ -1190,6 +1196,19 @@ inline int run_http_server(Mistral5Engine& engine,
 
         send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":{\"message\":\"Not Found\"}}");
         close_fd();
+        } catch (const std::bad_alloc&) {
+            try {
+                send_http_response(fd, 503, "Service Unavailable", "application/json",
+                                   "{\"error\":{\"message\":\"out of memory\"}}");
+            } catch (...) {}
+            close_fd();
+        } catch (...) {
+            try {
+                send_http_response(fd, 500, "Internal Server Error", "application/json",
+                                   "{\"error\":{\"message\":\"internal server error\"}}");
+            } catch (...) {}
+            close_fd();
+        }
     };
 
     while (true) {
