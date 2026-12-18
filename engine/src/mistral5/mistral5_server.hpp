@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -182,12 +183,167 @@ inline std::string strip_think_blocks(const std::string& s) {
     return out;
 }
 
-// Extracts text + optional last data:image/...;base64,... image from OpenAI messages array.
+inline std::string json_stringify(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::J_NULL: return "null";
+        case JsonVal::J_BOOL: return v.b ? "true" : "false";
+        case JsonVal::J_NUM: {
+            char buf[64];
+            if (!std::isfinite(v.num)) return "null";
+            if (v.num == std::floor(v.num) && std::fabs(v.num) < 9007199254740992.0) {
+                std::snprintf(buf, sizeof(buf), "%lld", (long long)v.num);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            }
+            return buf;
+        }
+        case JsonVal::J_STR: return "\"" + json_escape(v.str) + "\"";
+        case JsonVal::J_ARR: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i > 0) out += ",";
+                out += json_stringify(v.arr[i]);
+            }
+            out += "]";
+            return out;
+        }
+        case JsonVal::J_OBJ: {
+            std::string out = "{";
+            std::vector<std::string> keys;
+            keys.reserve(v.obj.size());
+            for (const auto& kv : v.obj) keys.push_back(kv.first);
+            std::sort(keys.begin(), keys.end());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (i > 0) out += ",";
+                out += "\"" + json_escape(keys[i]) + "\":" + json_stringify(v.obj.at(keys[i]));
+            }
+            out += "}";
+            return out;
+        }
+    }
+    return "null";
+}
+
+inline std::string make_tool_call_id() {
+    static std::atomic<uint64_t> seq{1};
+    static const char kAlnum[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) ^
+                 ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() & 0xFFFFFull) * 2654435761ull;
+    std::string id(9, '0');
+    for (int i = 8; i >= 0; --i) {
+        id[(size_t)i] = kAlnum[n % 62ull];
+        n /= 62ull;
+    }
+    return id;
+}
+
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+// Finds the end offset (exclusive) of a JSON value starting at pos (skipping leading whitespace).
+// Returns std::string::npos if incomplete/unbalanced.
+inline size_t find_json_value_end(const std::string& s, size_t pos) {
+    while (pos < s.size() && std::isspace((unsigned char)s[pos])) ++pos;
+    if (pos >= s.size()) return std::string::npos;
+    char open = s[pos];
+    if (open == '{' || open == '[') {
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = pos; i < s.size(); ++i) {
+            char c = s[i];
+            if (in_str) {
+                if (esc) { esc = false; continue; }
+                if (c == '\\') { esc = true; continue; }
+                if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (c == '{' || c == '[') ++depth;
+            else if (c == '}' || c == ']') {
+                --depth;
+                if (depth == 0) return i + 1;
+            }
+        }
+        return std::string::npos;
+    }
+    return std::string::npos;
+}
+
+// Parses one or more Tekken v15/v11 tool calls from text starting at (or containing) "[TOOL_CALLS]".
+// Supports both "[TOOL_CALLS]<name>[ARGS]{json}" and "[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]{json}".
+inline std::vector<ParsedToolCall> parse_tekken_tool_calls(const std::string& raw) {
+    std::vector<ParsedToolCall> calls;
+    size_t pos = 0;
+    while (true) {
+        size_t tc = raw.find("[TOOL_CALLS]", pos);
+        if (tc == std::string::npos) break;
+        size_t cur = tc + 12;
+        size_t next_tc = raw.find("[TOOL_CALLS]", cur);
+        size_t args_pos = raw.find("[ARGS]", cur);
+        if (args_pos == std::string::npos || (next_tc != std::string::npos && args_pos > next_tc)) {
+            pos = (next_tc != std::string::npos) ? next_tc : raw.size();
+            continue;
+        }
+        std::string head = raw.substr(cur, args_pos - cur);
+        std::string name = head;
+        std::string id;
+        size_t cid_pos = head.find("[CALL_ID]");
+        if (cid_pos != std::string::npos) {
+            name = head.substr(0, cid_pos);
+            id = head.substr(cid_pos + 9);
+        }
+        auto trim = [](std::string& x) {
+            size_t a = x.find_first_not_of(" \t\r\n");
+            size_t b = x.find_last_not_of(" \t\r\n");
+            if (a == std::string::npos) x.clear();
+            else x = x.substr(a, b - a + 1);
+        };
+        trim(name);
+        trim(id);
+        if (id.empty()) id = make_tool_call_id();
+
+        size_t arg_start = args_pos + 6;
+        size_t arg_end = find_json_value_end(raw, arg_start);
+        if (arg_end == std::string::npos) {
+            arg_end = (next_tc != std::string::npos) ? next_tc : raw.size();
+        }
+        std::string args = raw.substr(arg_start, arg_end - arg_start);
+        trim(args);
+        if (args.empty()) args = "{}";
+        if (!name.empty()) {
+            calls.push_back({id, name, args});
+        }
+        pos = arg_end;
+    }
+    return calls;
+}
+
+inline std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls) {
+    std::string out = "[";
+    for (size_t i = 0; i < calls.size(); ++i) {
+        if (i > 0) out += ",";
+        out += "{\"id\":\"" + json_escape(calls[i].id) +
+               "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(calls[i].name) +
+               "\",\"arguments\":\"" + json_escape(calls[i].arguments) + "\"}}";
+    }
+    out += "]";
+    return out;
+}
+
+// Extracts text + optional last data:image/...;base64,... image from OpenAI messages array,
+// injecting Tekken v15 [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS], assistant [TOOL_CALLS]...[ARGS]...,
+// and [TOOL_RESULTS]...[/TOOL_RESULTS] turns.
 inline std::string format_mistral_chat_prompt(const JsonVal& messages,
                                               const std::string& reasoning_effort,
                                               bool strip_hist_think,
                                               std::string& out_image_data_uri,
-                                              int* out_image_count = nullptr) {
+                                              int* out_image_count = nullptr,
+                                              const JsonVal* tools = nullptr,
+                                              const JsonVal* tool_choice = nullptr) {
     std::string prompt;
     out_image_data_uri.clear();
     if (out_image_count) *out_image_count = 0;
@@ -215,6 +371,26 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
         return "";
     };
 
+    // Build [AVAILABLE_TOOLS] block if tools are provided and tool_choice != "none"
+    std::string tools_block;
+    bool disable_tools = (tool_choice && tool_choice->type == JsonVal::J_STR && tool_choice->as_str() == "none");
+    if (!disable_tools && tools && tools->type == JsonVal::J_ARR && !tools->arr.empty()) {
+        std::string forced_name;
+        if (tool_choice && tool_choice->type == JsonVal::J_OBJ && (*tool_choice)["type"].as_str() == "function") {
+            forced_name = (*tool_choice)["function"]["name"].as_str();
+        }
+        if (!forced_name.empty()) {
+            JsonVal filtered;
+            filtered.type = JsonVal::J_ARR;
+            for (const auto& t : tools->arr) {
+                if (t["function"]["name"].as_str() == forced_name) filtered.arr.push_back(t);
+            }
+            tools_block = "[AVAILABLE_TOOLS]" + json_stringify(filtered.arr.empty() ? *tools : filtered) + "[/AVAILABLE_TOOLS]";
+        } else {
+            tools_block = "[AVAILABLE_TOOLS]" + json_stringify(*tools) + "[/AVAILABLE_TOOLS]";
+        }
+    }
+
     for (const auto& m : messages.arr) {
         std::string role = m["role"].as_str();
         if (role == "system" || role == "developer") {
@@ -222,22 +398,46 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
         }
     }
     bool emitted_settings = false;
+    bool emitted_tools = false;
+    auto emit_preamble = [&]() {
+        if (!emitted_settings && !reasoning_effort.empty() && reasoning_effort != "off") {
+            std::string eff = reasoning_effort;
+            if (eff == "true") eff = "low";
+            else if (eff == "false") eff = "none";
+            prompt += "[MODEL_SETTINGS]{\"reasoning_effort\":\"" + json_escape(eff) + "\"}[/MODEL_SETTINGS]";
+            emitted_settings = true;
+        }
+        if (!emitted_tools && !tools_block.empty()) {
+            prompt += tools_block;
+            emitted_tools = true;
+        }
+    };
+
     for (const auto& m : messages.arr) {
         std::string role = m["role"].as_str();
         if (role == "user") {
-            if (!emitted_settings && !reasoning_effort.empty() && reasoning_effort != "off") {
-                std::string eff = reasoning_effort;
-                if (eff == "true") eff = "low";
-                else if (eff == "false") eff = "none";
-                prompt += "[MODEL_SETTINGS]{\"reasoning_effort\":\"" + json_escape(eff) + "\"}[/MODEL_SETTINGS]";
-                emitted_settings = true;
-            }
+            emit_preamble();
             std::string content = extract_content(m["content"], true);
             prompt += "[INST]" + content + "[/INST]";
         } else if (role == "assistant") {
             std::string content = extract_content(m["content"], false);
             if (strip_hist_think) content = strip_think_blocks(content);
-            prompt += content + "</s>";
+            prompt += content;
+            if (m.has("tool_calls") && m["tool_calls"].type == JsonVal::J_ARR) {
+                for (const auto& tc : m["tool_calls"].arr) {
+                    const JsonVal& fn = tc["function"];
+                    std::string name = fn["name"].as_str();
+                    if (name.empty()) continue;
+                    const JsonVal& arg_v = fn["arguments"];
+                    std::string args = (arg_v.type == JsonVal::J_STR) ? arg_v.as_str() : json_stringify(arg_v);
+                    if (args.empty()) args = "{}";
+                    prompt += "[TOOL_CALLS]" + name + "[ARGS]" + args;
+                }
+            }
+            prompt += "</s>";
+        } else if (role == "tool" || role == "tool_results") {
+            std::string content = extract_content(m["content"], false);
+            prompt += "[TOOL_RESULTS]" + content + "[/TOOL_RESULTS]";
         }
     }
     return prompt;
@@ -273,10 +473,13 @@ inline bool save_data_uri_to_tmp(const std::string& uri, std::string& out_path) 
     return true;
 }
 
-// Streaming [THINK] ... [/THINK] splitter for OpenAI SSE delta.reasoning_content vs delta.content.
+// Streaming [THINK] ... [/THINK] and [TOOL_CALLS]<name>[ARGS]{json} parser for OpenAI SSE & non-streaming.
 struct ThinkStreamSplitter {
-    bool in_think = false;
+    enum State { S_CONTENT, S_THINK, S_TOOL_CALLS };
+    State state = S_CONTENT;
     std::string pending;
+    std::string tool_buf;
+    int tool_call_index = 0;
 
     // Length of the prefix of s that is not a truncated trailing UTF-8 sequence.
     static size_t complete_utf8_len(const std::string& s) {
@@ -328,8 +531,35 @@ struct ThinkStreamSplitter {
         return out;
     }
 
-    template <typename EmitFn>
-    void feed(const std::string& piece, EmitFn&& emit) {
+    static size_t partial_tag_hold(const std::string& s, const char* tag) {
+        const size_t tl = std::strlen(tag);
+        for (size_t k = std::min<size_t>(tl - 1, s.size()); k > 0; --k) {
+            if (s.compare(s.size() - k, k, tag, k) == 0) return k;
+        }
+        return 0;
+    }
+
+    template <typename EmitToolFn>
+    void drain_complete_tool_calls(EmitToolFn&& emit_tool) {
+        while (true) {
+            size_t tc = tool_buf.find("[TOOL_CALLS]");
+            if (tc == std::string::npos) break;
+            size_t cur = tc + 12;
+            size_t args_pos = tool_buf.find("[ARGS]", cur);
+            if (args_pos == std::string::npos) break;
+            size_t arg_end = find_json_value_end(tool_buf, args_pos + 6);
+            if (arg_end == std::string::npos) break;
+            std::string one = tool_buf.substr(tc, arg_end - tc);
+            auto parsed = parse_tekken_tool_calls(one);
+            for (const auto& call : parsed) {
+                emit_tool(tool_call_index++, call);
+            }
+            tool_buf.erase(0, arg_end);
+        }
+    }
+
+    template <typename EmitFn, typename EmitToolFn>
+    void feed(const std::string& piece, EmitFn&& emit, EmitToolFn&& emit_tool) {
         pending += piece;
         const size_t complete = complete_utf8_len(pending);
         std::string tail;
@@ -338,52 +568,68 @@ struct ThinkStreamSplitter {
             pending.erase(complete);
         }
         while (!pending.empty()) {
-            if (!in_think) {
-                size_t p = pending.find("[THINK]");
-                if (p != std::string::npos) {
-                    if (p > 0) emit(false, sanitize_utf8(pending.substr(0, p)));
-                    pending.erase(0, p + 7);
-                    in_think = true;
+            if (state == S_CONTENT) {
+                size_t p_think = pending.find("[THINK]");
+                size_t p_tc = pending.find("[TOOL_CALLS]");
+                if (p_think != std::string::npos && (p_tc == std::string::npos || p_think < p_tc)) {
+                    if (p_think > 0) emit(false, sanitize_utf8(pending.substr(0, p_think)));
+                    pending.erase(0, p_think + 7);
+                    state = S_THINK;
                     continue;
                 }
-                // Hold potential partial prefix of "[THINK]"
-                size_t hold = 0;
-                const char* tag = "[THINK]";
-                for (size_t k = std::min<size_t>(6, pending.size()); k > 0; --k) {
-                    if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
+                if (p_tc != std::string::npos) {
+                    if (p_tc > 0) emit(false, sanitize_utf8(pending.substr(0, p_tc)));
+                    tool_buf += sanitize_utf8(pending.substr(p_tc));
+                    pending.clear();
+                    state = S_TOOL_CALLS;
+                    drain_complete_tool_calls(emit_tool);
+                    break;
                 }
+                size_t hold = std::max(partial_tag_hold(pending, "[THINK]"),
+                                       partial_tag_hold(pending, "[TOOL_CALLS]"));
                 if (pending.size() > hold) {
                     emit(false, sanitize_utf8(pending.substr(0, pending.size() - hold)));
                     pending.erase(0, pending.size() - hold);
                 }
                 break;
-            } else {
+            } else if (state == S_THINK) {
                 size_t p = pending.find("[/THINK]");
                 if (p != std::string::npos) {
                     if (p > 0) emit(true, sanitize_utf8(pending.substr(0, p)));
                     pending.erase(0, p + 8);
-                    in_think = false;
+                    state = S_CONTENT;
                     continue;
                 }
-                size_t hold = 0;
-                const char* tag = "[/THINK]";
-                for (size_t k = std::min<size_t>(7, pending.size()); k > 0; --k) {
-                    if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
-                }
+                size_t hold = partial_tag_hold(pending, "[/THINK]");
                 if (pending.size() > hold) {
                     emit(true, sanitize_utf8(pending.substr(0, pending.size() - hold)));
                     pending.erase(0, pending.size() - hold);
                 }
+                break;
+            } else {
+                tool_buf += sanitize_utf8(pending);
+                pending.clear();
+                drain_complete_tool_calls(emit_tool);
                 break;
             }
         }
         pending += tail;
     }
 
-    template <typename EmitFn>
-    void flush(EmitFn&& emit) {
-        if (!pending.empty()) {
-            emit(in_think, sanitize_utf8(pending));
+    template <typename EmitFn, typename EmitToolFn>
+    void flush(EmitFn&& emit, EmitToolFn&& emit_tool) {
+        if (state == S_TOOL_CALLS) {
+            if (!pending.empty()) {
+                tool_buf += sanitize_utf8(pending);
+                pending.clear();
+            }
+            auto rem = parse_tekken_tool_calls(tool_buf);
+            for (const auto& call : rem) {
+                emit_tool(tool_call_index++, call);
+            }
+            tool_buf.clear();
+        } else if (!pending.empty()) {
+            emit(state == S_THINK, sanitize_utf8(pending));
             pending.clear();
         }
     }
@@ -701,7 +947,10 @@ inline int run_http_server(Mistral5Engine& engine,
 
             std::string img_uri;
             int img_count = 0;
-            std::string prompt = format_mistral_chat_prompt(j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count);
+            const JsonVal* tools_ptr = j.has("tools") ? &j["tools"] : nullptr;
+            const JsonVal* tool_choice_ptr = j.has("tool_choice") ? &j["tool_choice"] : nullptr;
+            std::string prompt = format_mistral_chat_prompt(
+                j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count, tools_ptr, tool_choice_ptr);
             if (img_count > 1) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"only one image per request is supported\"}}");
@@ -753,6 +1002,7 @@ inline int run_http_server(Mistral5Engine& engine,
                     if (!send_str(fd, first)) send_failed = true;
                 }
                 ThinkStreamSplitter splitter;
+                int emitted_tool_calls = 0;
                 auto emit_delta = [&](bool is_think, const std::string& text) {
                     if (text.empty() || send_failed) return;
                     std::string field = is_think ? "reasoning_content" : "content";
@@ -763,16 +1013,29 @@ inline int run_http_server(Mistral5Engine& engine,
                         field + "\":\"" + json_escape(text) + "\"},\"finish_reason\":null}]}\n\n";
                     if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
                 };
+                auto emit_tool = [&](int idx, const ParsedToolCall& tc) {
+                    if (send_failed) return;
+                    ++emitted_tool_calls;
+                    std::string chunk =
+                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
+                        std::to_string(idx) + ",\"id\":\"" + json_escape(tc.id) +
+                        "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name) +
+                        "\",\"arguments\":\"" + json_escape(tc.arguments) +
+                        "\"}}]},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
+                };
                 auto cb = [&](int32_t, const std::string& piece) {
                     ++comp_toks;
-                    if (!send_failed) splitter.feed(piece, emit_delta);
+                    if (!send_failed) splitter.feed(piece, emit_delta, emit_tool);
                 };
                 if (has_img) {
                     ok = engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
                 } else {
                     ok = engine.generate(prompt, gp, cb, err);
                 }
-                if (!send_failed) splitter.flush(emit_delta);
+                if (!send_failed) splitter.flush(emit_delta, emit_tool);
                 cleanup_img();
                 if (!ok) {
                     if (!send_failed) {
@@ -780,7 +1043,8 @@ inline int run_http_server(Mistral5Engine& engine,
                         send_str(fd, ev);
                     }
                 } else if (!send_failed) {
-                    const char* finish = (comp_toks >= gp.max_tokens) ? "length" : "stop";
+                    const char* finish = (emitted_tool_calls > 0) ? "tool_calls"
+                                       : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
                     std::string fin =
                         "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
@@ -804,13 +1068,38 @@ inline int run_http_server(Mistral5Engine& engine,
                     send_http_response(fd, 500, "Internal Server Error", "application/json",
                         "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
                 } else {
-                    const char* finish = (comp_toks >= gp.max_tokens) ? "length" : "stop";
+                    std::string content_out, reasoning_out;
+                    std::vector<ParsedToolCall> tool_calls;
+                    ThinkStreamSplitter parser;
+                    auto on_text = [&](bool is_think, const std::string& t) {
+                        if (is_think) reasoning_out += t;
+                        else content_out += t;
+                    };
+                    auto on_tool = [&](int, const ParsedToolCall& tc) { tool_calls.push_back(tc); };
+                    parser.feed(acc, on_text, on_tool);
+                    parser.flush(on_text, on_tool);
+
+                    const char* finish = (!tool_calls.empty()) ? "tool_calls"
+                                       : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
+                    std::string msg = "{\"role\":\"assistant\",\"content\":";
+                    if (content_out.empty() && !tool_calls.empty()) {
+                        msg += "null";
+                    } else {
+                        msg += "\"" + json_escape(content_out) + "\"";
+                    }
+                    if (!reasoning_out.empty()) {
+                        msg += ",\"reasoning_content\":\"" + json_escape(reasoning_out) + "\"";
+                    }
+                    if (!tool_calls.empty()) {
+                        msg += ",\"tool_calls\":" + format_tool_calls_json(tool_calls);
+                    }
+                    msg += "}";
                     std::string resp =
                         "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":" +
                         std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                        json_escape(acc) + "\"},\"finish_reason\":\"" + std::string(finish) +
+                        "\"choices\":[{\"index\":0,\"message\":" + msg +
+                        ",\"finish_reason\":\"" + std::string(finish) +
                         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
                         ",\"completion_tokens\":" + std::to_string(comp_toks) +
                         ",\"total_tokens\":" + std::to_string(total_toks) + "}}";
