@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,13 @@ struct JsonVal {
         // but any value outside this conservative range is certainly invalid here.
         if (!(num >= -9223372036854775807.0 && num < 9223372036854775808.0)) return def;
         return static_cast<int64_t>(num);
+    }
+    bool as_i64_exact(int64_t& out) const {
+        if (type != J_NUM) return false;
+        if (!(num >= -9223372036854775807.0 && num < 9223372036854775808.0)) return false;
+        if (std::trunc(num) != num) return false;
+        out = static_cast<int64_t>(num);
+        return true;
     }
     float as_float(float def = 0.0f) const { return type == J_NUM ? static_cast<float>(num) : def; }
     bool as_bool(bool def = false) const { return type == J_BOOL ? b : def; }
@@ -255,79 +263,172 @@ inline bool parse_json_file(const std::string& path, JsonVal& out, std::string& 
 // In Mistral 5 Megatron checkpoints, each 'E' merges into the preceding 'M' or '*' layer index,
 // while standalone '-' has its own layer index.
 inline bool parse_mistral5_config_json(const JsonVal& root, Mistral5Config& cfg, std::string& err) {
-    (void)err;
-
-    cfg.dim = root["dim"].as_int(3072);
-    cfg.n_layers = root["n_layers"].as_int(72);
-    cfg.head_dim = root["head_dim"].as_int(256);
-    cfg.hidden_dim = root["hidden_dim"].as_int(12288);
-    cfg.n_heads = root["n_heads"].as_int(16);
-    cfg.n_kv_heads = root["n_kv_heads"].as_int(1);
-    cfg.vocab_size = root["vocab_size"].as_int(262144);
-    cfg.max_position_embeddings = root["max_position_embeddings"].as_int(1048576);
-    cfg.norm_eps = root["norm_eps"].as_float(1e-5f);
-    cfg.sqrelu_clamp_scale = root["squared_relu_tanh_clamp_scale"].as_float(16.0f);
-    cfg.hybrid_layer_pattern = root["hybrid_layer_pattern"].as_str();
-
-    if (root.has("residual") && root["residual"].has("wide_residual")) {
-        const auto& wr = root["residual"]["wide_residual"];
-        cfg.wr_count = wr["num_residuals"].as_int(3);
-        if (wr.has("retention")) cfg.wr_max_forget = wr["retention"]["max_forget"].as_float(0.1f);
+    if (root.type != JsonVal::J_OBJ) {
+        err = "invalid params.json: root must be a JSON object";
+        return false;
     }
-    if (root.has("gdp")) {
-        const auto& g = root["gdp"];
-        cfg.gdp_qk_heads = g["n_qk_heads"].as_int(24);
-        cfg.gdp_v_heads = g["n_v_heads"].as_int(24);
-        cfg.gdp_qk_head_dim = g["qk_head_dim"].as_int(128);
-        cfg.gdp_v_head_dim = g["v_head_dim"].as_int(64);
-        cfg.gdp_conv_kernel = g["conv_kernel_size"].as_int(4);
-        cfg.gdp_num_householder = g["num_householder"].as_int(3);
-        if (g.has("decay") && g["decay"].has("lower_bound") && g["decay"]["lower_bound"].type == JsonVal::J_NUM) {
-            cfg.gdp_decay_lower_bound = g["decay"]["lower_bound"].as_float(0.0f);
+    auto fail = [&](const std::string& msg) -> bool {
+        err = "invalid params.json: " + msg;
+        return false;
+    };
+    auto req_obj = [&](const JsonVal& obj, const char* key, const JsonVal*& out) -> bool {
+        if (!obj.has(key)) return fail(std::string("missing '") + key + "'");
+        const JsonVal& v = obj[key];
+        if (v.type != JsonVal::J_OBJ) return fail(std::string("invalid '") + key + "'");
+        out = &v;
+        return true;
+    };
+    auto req_int = [&](const JsonVal& obj, const char* key, const std::string& full, int& out) -> bool {
+        if (!obj.has(key)) return fail("missing '" + full + "'");
+        int64_t x = 0;
+        const JsonVal& v = obj[key];
+        if (!v.as_i64_exact(x) ||
+            x < (int64_t)std::numeric_limits<int>::min() ||
+            x > (int64_t)std::numeric_limits<int>::max()) {
+            return fail("invalid '" + full + "'");
+        }
+        out = (int)x;
+        return true;
+    };
+    auto req_float = [&](const JsonVal& obj, const char* key, const std::string& full, float& out) -> bool {
+        if (!obj.has(key)) return fail("missing '" + full + "'");
+        const JsonVal& v = obj[key];
+        if (v.type != JsonVal::J_NUM || !std::isfinite(v.num)) return fail("invalid '" + full + "'");
+        out = static_cast<float>(v.num);
+        return true;
+    };
+
+    if (!req_int(root, "dim", "dim", cfg.dim)) return false;
+    if (!req_int(root, "n_layers", "n_layers", cfg.n_layers)) return false;
+    if (!req_int(root, "head_dim", "head_dim", cfg.head_dim)) return false;
+    if (!req_int(root, "hidden_dim", "hidden_dim", cfg.hidden_dim)) return false;
+    if (!req_int(root, "n_heads", "n_heads", cfg.n_heads)) return false;
+    if (!req_int(root, "n_kv_heads", "n_kv_heads", cfg.n_kv_heads)) return false;
+    if (!req_int(root, "vocab_size", "vocab_size", cfg.vocab_size)) return false;
+    if (!req_int(root, "max_position_embeddings", "max_position_embeddings", cfg.max_position_embeddings)) return false;
+    if (!req_float(root, "norm_eps", "norm_eps", cfg.norm_eps)) return false;
+    if (!req_float(root, "squared_relu_tanh_clamp_scale", "squared_relu_tanh_clamp_scale", cfg.sqrelu_clamp_scale)) return false;
+    if (!root.has("hybrid_layer_pattern") || root["hybrid_layer_pattern"].type != JsonVal::J_STR) {
+        return fail("missing or invalid 'hybrid_layer_pattern'");
+    }
+    cfg.hybrid_layer_pattern = root["hybrid_layer_pattern"].str;
+
+    const JsonVal* residual = nullptr;
+    if (!req_obj(root, "residual", residual)) return false;
+    const JsonVal* wr = nullptr;
+    if (!req_obj(*residual, "wide_residual", wr)) return false;
+    if (!req_int(*wr, "num_residuals", "residual.wide_residual.num_residuals", cfg.wr_count)) return false;
+    cfg.wr_max_forget = 0.1f;
+    if (wr->has("retention")) {
+        const JsonVal& rt = (*wr)["retention"];
+        if (rt.type != JsonVal::J_OBJ) return fail("invalid 'residual.wide_residual.retention'");
+        if (rt.has("max_forget") &&
+            !req_float(rt, "max_forget", "residual.wide_residual.retention.max_forget", cfg.wr_max_forget)) {
+            return false;
         }
     }
-    if (root.has("dsa")) {
-        const auto& d = root["dsa"];
-        cfg.dsa_top_k = d["topk"].as_int(2048);
-        cfg.dsa_n_heads = d["n_heads"].as_int(4);
-        cfg.dsa_head_dim = d["head_dim"].as_int(128);
-        cfg.dsa_norm_eps = d["norm_eps"].as_float(1e-6f);
+
+    const JsonVal* g = nullptr;
+    if (!req_obj(root, "gdp", g)) return false;
+    if (!req_int(*g, "n_qk_heads", "gdp.n_qk_heads", cfg.gdp_qk_heads)) return false;
+    if (!req_int(*g, "n_v_heads", "gdp.n_v_heads", cfg.gdp_v_heads)) return false;
+    if (!req_int(*g, "qk_head_dim", "gdp.qk_head_dim", cfg.gdp_qk_head_dim)) return false;
+    if (!req_int(*g, "v_head_dim", "gdp.v_head_dim", cfg.gdp_v_head_dim)) return false;
+    if (!req_int(*g, "conv_kernel_size", "gdp.conv_kernel_size", cfg.gdp_conv_kernel)) return false;
+    if (!req_int(*g, "num_householder", "gdp.num_householder", cfg.gdp_num_householder)) return false;
+    cfg.gdp_decay_lower_bound = 0.0f;
+    if (g->has("decay")) {
+        const JsonVal& dec = (*g)["decay"];
+        if (dec.type != JsonVal::J_OBJ) return fail("invalid 'gdp.decay'");
+        if (dec.has("lower_bound")) {
+            const JsonVal& lb = dec["lower_bound"];
+            if (lb.type == JsonVal::J_NUM) {
+                if (!std::isfinite(lb.num)) return fail("invalid 'gdp.decay.lower_bound'");
+                cfg.gdp_decay_lower_bound = static_cast<float>(lb.num);
+            } else if (lb.type != JsonVal::J_NULL) {
+                return fail("invalid 'gdp.decay.lower_bound'");
+            }
+        }
     }
-    if (root.has("moe")) {
-        const auto& m = root["moe"];
-        cfg.n_experts = m["num_experts"].as_int(512);
-        cfg.top_k = m["num_experts_per_tok"].as_int(10);
-        cfg.expert_hidden_dim = m["expert_hidden_dim"].as_int(4096);
-        cfg.expert_latent_dim = m["expert_latent_dim"].as_int(768);
-        cfg.n_shared_experts = m["num_shared_experts"].as_int(1);
-        cfg.routed_scale = m["routed_scale"].as_float(3.16f);
-        cfg.router_bias_logit = (m["router_bias_space"].as_str("score") == "logit");
+
+    const JsonVal* d = nullptr;
+    if (!req_obj(root, "dsa", d)) return false;
+    if (!req_int(*d, "topk", "dsa.topk", cfg.dsa_top_k)) return false;
+    if (!req_int(*d, "n_heads", "dsa.n_heads", cfg.dsa_n_heads)) return false;
+    if (!req_int(*d, "head_dim", "dsa.head_dim", cfg.dsa_head_dim)) return false;
+    if (!req_float(*d, "norm_eps", "dsa.norm_eps", cfg.dsa_norm_eps)) return false;
+
+    const JsonVal* m = nullptr;
+    if (!req_obj(root, "moe", m)) return false;
+    if (!req_int(*m, "num_experts", "moe.num_experts", cfg.n_experts)) return false;
+    if (!req_int(*m, "num_experts_per_tok", "moe.num_experts_per_tok", cfg.top_k)) return false;
+    if (!req_int(*m, "expert_hidden_dim", "moe.expert_hidden_dim", cfg.expert_hidden_dim)) return false;
+    if (!req_int(*m, "expert_latent_dim", "moe.expert_latent_dim", cfg.expert_latent_dim)) return false;
+    if (!req_int(*m, "num_shared_experts", "moe.num_shared_experts", cfg.n_shared_experts)) return false;
+    if (!req_float(*m, "routed_scale", "moe.routed_scale", cfg.routed_scale)) return false;
+    cfg.router_bias_logit = false;
+    if (m->has("router_bias_space")) {
+        const JsonVal& space = (*m)["router_bias_space"];
+        if (space.type != JsonVal::J_STR || (space.str != "score" && space.str != "logit")) {
+            return fail("invalid 'moe.router_bias_space'");
+        }
+        cfg.router_bias_logit = (space.str == "logit");
     }
-    if (root.has("mtp") && root["mtp"].type == JsonVal::J_OBJ) {
-        cfg.has_mtp = root["mtp"]["n_layers"].as_int(0) > 0;
-        cfg.mtp_depth = root["mtp"]["depth"].as_int(3);
+
+    cfg.has_mtp = false;
+    cfg.mtp_depth = 3;
+    if (root.has("mtp")) {
+        const JsonVal& mtp = root["mtp"];
+        if (mtp.type == JsonVal::J_OBJ) {
+            int mtp_layers = 0;
+            if (!req_int(mtp, "n_layers", "mtp.n_layers", mtp_layers)) return false;
+            cfg.has_mtp = mtp_layers > 0;
+            if (mtp.has("depth") && !req_int(mtp, "depth", "mtp.depth", cfg.mtp_depth)) return false;
+        } else if (mtp.type != JsonVal::J_NULL) {
+            return fail("invalid 'mtp'");
+        }
     }
-    if (root.has("vision_encoder") && root["vision_encoder"].type == JsonVal::J_OBJ) {
-        const auto& v = root["vision_encoder"];
-        cfg.has_vision = true;
-        cfg.vis_dim = v["hidden_size"].as_int(2048);
-        cfg.vis_ff = v["intermediate_size"].as_int(6144);
-        cfg.vis_layers = v["num_hidden_layers"].as_int(30);
-        cfg.vis_heads = v["num_attention_heads"].as_int(16);
-        cfg.vis_patch = v["patch_size"].as_int(14);
-        cfg.vis_spatial_merge = v["spatial_merge_size"].as_int(2);
-        cfg.vis_max_image_size = v["max_image_size"].as_int(1540);
-        cfg.vis_rope_theta = v["rope_theta"].as_float(10000.0f);
-        cfg.vis_gelu_tanh = v["projector_gelu_tanh_approximate"].as_bool(false);
-        cfg.image_token_id = v["image_token_id"].as_int(10);
-        cfg.image_break_token_id = v["image_break_token_id"].as_int(12);
-        cfg.image_end_token_id = v["image_end_token_id"].as_int(13);
+
+    cfg.has_vision = false;
+    if (root.has("vision_encoder")) {
+        const JsonVal& v = root["vision_encoder"];
+        if (v.type == JsonVal::J_OBJ) {
+            cfg.has_vision = true;
+            if (!req_int(v, "hidden_size", "vision_encoder.hidden_size", cfg.vis_dim)) return false;
+            if (!req_int(v, "intermediate_size", "vision_encoder.intermediate_size", cfg.vis_ff)) return false;
+            if (!req_int(v, "num_hidden_layers", "vision_encoder.num_hidden_layers", cfg.vis_layers)) return false;
+            if (!req_int(v, "num_attention_heads", "vision_encoder.num_attention_heads", cfg.vis_heads)) return false;
+            if (!req_int(v, "patch_size", "vision_encoder.patch_size", cfg.vis_patch)) return false;
+            if (!req_int(v, "spatial_merge_size", "vision_encoder.spatial_merge_size", cfg.vis_spatial_merge)) return false;
+            if (!req_int(v, "max_image_size", "vision_encoder.max_image_size", cfg.vis_max_image_size)) return false;
+            if (!req_float(v, "rope_theta", "vision_encoder.rope_theta", cfg.vis_rope_theta)) return false;
+            cfg.vis_gelu_tanh = false;
+            if (v.has("projector_gelu_tanh_approximate")) {
+                const JsonVal& gt = v["projector_gelu_tanh_approximate"];
+                if (gt.type != JsonVal::J_BOOL) return fail("invalid 'vision_encoder.projector_gelu_tanh_approximate'");
+                cfg.vis_gelu_tanh = gt.b;
+            }
+            if (!req_int(v, "image_token_id", "vision_encoder.image_token_id", cfg.image_token_id)) return false;
+            if (!req_int(v, "image_break_token_id", "vision_encoder.image_break_token_id", cfg.image_break_token_id)) return false;
+            if (!req_int(v, "image_end_token_id", "vision_encoder.image_end_token_id", cfg.image_end_token_id)) return false;
+        } else if (v.type != JsonVal::J_NULL) {
+            return fail("invalid 'vision_encoder'");
+        }
     }
 
     // Build physical block schedule from hybrid_layer_pattern.
     cfg.blocks.clear();
     cfg.n_gdp_layers = cfg.n_attn_layers = cfg.n_moe_layers = cfg.n_dense_ffn_layers = 0;
     const std::string& pat = cfg.hybrid_layer_pattern;
+    if (pat.empty()) {
+        err = "invalid params.json: hybrid_layer_pattern is empty";
+        return false;
+    }
+    if (cfg.n_layers <= 0 || pat.size() != (size_t)cfg.n_layers) {
+        err = "invalid params.json: hybrid_layer_pattern length " + std::to_string(pat.size()) +
+              " does not match n_layers " + std::to_string(cfg.n_layers);
+        return false;
+    }
     for (size_t i = 0; i < pat.size(); ++i) {
         char c = pat[i];
         if (c == 'M' || c == '*') {
@@ -354,9 +455,16 @@ inline bool parse_mistral5_config_json(const JsonVal& root, Mistral5Config& cfg,
         } else if (c == 'E') {
             err = "unexpected standalone 'E' in hybrid_layer_pattern";
             return false;
+        } else {
+            err = "unknown character '" + std::string(1, c) + "' in hybrid_layer_pattern at index " + std::to_string(i);
+            return false;
         }
     }
-    return !cfg.blocks.empty();
+    if (cfg.blocks.empty()) {
+        err = "invalid params.json: hybrid_layer_pattern produced no blocks";
+        return false;
+    }
+    return true;
 }
 
 inline bool parse_mistral5_config(const std::string& model_dir, Mistral5Config& cfg, std::string& err) {
