@@ -321,6 +321,32 @@ struct Tp2Runner {
         return true;
     }
 
+    bool validate_config(std::string& err) const {
+        auto fail = [&](const std::string& msg) {
+            err = "unsupported Mistral5 TP=2 config: " + msg;
+            return false;
+        };
+        if (cfg.vocab_size <= 0 || (cfg.vocab_size % 2) != 0)
+            return fail("vocab_size must be even (LMHead is row-sharded across 2 GPUs)");
+        if ((cfg.gdp_qk_heads % 2) != 0 || (cfg.gdp_v_heads % 2) != 0)
+            return fail("gdp_qk_heads and gdp_v_heads must be even (GDP heads are split 50:50)");
+        if (cfg.gdp_qk_head_dim != 128 || cfg.gdp_v_head_dim != 64)
+            return fail("gdp_qk_head_dim must be 128 and gdp_v_head_dim must be 64");
+        if (cfg.gdp_num_householder != 3)
+            return fail("gdp_num_householder must be 3");
+        if (cfg.hidden_dim <= 0 || (cfg.hidden_dim % 2) != 0)
+            return fail("hidden_dim must be even");
+        if ((cfg.expert_hidden_dim % 256) != 0)
+            return fail("expert_hidden_dim must be a multiple of 256 (TP2 splits FE in half and tiles 128 rows)");
+        if (cfg.expert_latent_dim != 768)
+            return fail("expert_latent_dim must be 768");
+        if (cfg.n_heads != 16 || cfg.head_dim != 256 || cfg.n_kv_heads != 1)
+            return fail("n_heads/head_dim/n_kv_heads must be 16/256/1");
+        if (cfg.dsa_n_heads != 4 || cfg.dsa_head_dim != 128)
+            return fail("dsa_n_heads/dsa_head_dim must be 4/128");
+        return true;
+    }
+
     bool load(GgufReader& gguf, const Mistral5Config& c, const Mistral5Options& o,
               const std::vector<uint16_t>& emb_table, bool emb_is_f16, std::string& err) {
         destroy();
@@ -330,6 +356,7 @@ struct Tp2Runner {
             err = "--gpu-verify is not supported with --tp 2";
             return false;
         }
+        if (!validate_config(err)) return false;
         h_tok_embd = &emb_table;
         tok_embd_is_f16 = emb_is_f16;
 
