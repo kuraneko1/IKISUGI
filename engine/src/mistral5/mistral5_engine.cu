@@ -959,6 +959,9 @@ struct Mistral5Engine::Impl {
             if (!linear_fp16(d_logits, w_chunk, d_in_x, T, vc, E, err, /*reuse_f16_in=*/(v0 > 0))) return false;
             kernels::argmax_f32_chunk_kernel<<<(uint32_t)T, 1024, 0, stream>>>(
                 d_argmax, d_argmax_best_v, d_logits, (uint32_t)T, (uint32_t)vc, (uint32_t)v0);
+        }
+        return true;
+    }
 
     bool validate_config(std::string& err) const {
         auto fail = [&](const std::string& msg) {
