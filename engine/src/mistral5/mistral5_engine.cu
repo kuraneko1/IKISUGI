@@ -2595,7 +2595,12 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
                 stages[active_stage].d_R_base = d_R;
             }
-            const size_t dsa_scores_bytes = (size_t)dsa_batch * (size_t)opts.max_ctx * sizeof(float);
+            const size_t splitkv_floats =
+                (size_t)258 * (size_t)cfg.n_heads *
+                ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
+            const size_t dsa_scores_elems = std::max((size_t)dsa_batch * (size_t)opts.max_ctx,
+                                                     splitkv_floats);
+            const size_t dsa_scores_bytes = dsa_scores_elems * sizeof(float);
             const size_t q_bytes = (size_t)T * (size_t)std::max(Q_DIM, QK_DIM) * sizeof(float);
             const size_t qgdb_dim_chk = (size_t)QK_DIM + (size_t)V_DIM + (size_t)cfg.gdp_v_heads + (size_t)(NH * cfg.gdp_v_heads);
             const bool alias_2gpu = (n_stages == 2 && !ws_alias &&
@@ -2664,10 +2669,10 @@ struct Mistral5Engine::Impl {
                 if (dsa_scores_bytes <= ffn_h_bytes) {
                     d_dsa_scores = reinterpret_cast<float*>(d_moe_h_f16);
                 } else {
-                    if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                    if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
                 }
             } else {
-                if (!gpu_alloc(d_dsa_scores, (size_t)dsa_batch * opts.max_ctx, err)) return false;
+                if (!gpu_alloc(d_dsa_scores, dsa_scores_elems, err)) return false;
                 if (!gpu_alloc(d_ffn_h, (size_t)T * FD, err)) return false;
                 if (!gpu_alloc(d_moe_h, moe_h_rows * FE, err)) return false;
                 if (!gpu_alloc(d_x_f16, (size_t)T * FD, err)) return false;

@@ -183,6 +183,8 @@ struct Tp2Runner {
     static constexpr int kTpBatchT = 1024;      // Micro-batch T=1024 (2x1024=2048 Ping-Pong Prefill #70)
     static constexpr int kMaxMoETiles = 32768;
     static constexpr int kDsaBatch = 16;
+    // Split-K=8 decode partials (part_o/part_m/part_l) are carved out of d_dsa_scores for T<=4.
+    static constexpr size_t kSplitKPartFloats = (size_t)4 * 16 * 8 * (256 + 2);
 
     Mistral5Config cfg{};
     Mistral5Options opts{};
@@ -587,7 +589,9 @@ struct Tp2Runner {
             if (!x.alloc(x.d_idx_qi, (size_t)T * (IH * ID), err)) return false;
             if (!x.alloc(x.d_idx_k_tmp, (size_t)T * ID, err)) return false;
             if (!x.alloc(x.d_idx_wi, (size_t)T * IH, err)) return false;
-            if (!x.alloc(x.d_dsa_scores, (size_t)kDsaBatch * max_ctx_loc, err)) return false;
+            if (!x.alloc(x.d_dsa_scores, std::max((size_t)kDsaBatch * (size_t)max_ctx_loc,
+                                                   kSplitKPartFloats * 2),
+                         err)) return false;
             if (!x.alloc(x.d_dsa_my_slots, (size_t)T * cfg.dsa_top_k, err)) return false;
             if (!x.alloc(x.d_dsa_my_scores, (size_t)T * cfg.dsa_top_k, err)) return false;
             if (!x.alloc(x.d_dsa_peer_scores, (size_t)T * cfg.dsa_top_k, err)) return false;
@@ -1000,7 +1004,7 @@ struct Tp2Runner {
                     need_dsa ? x.d_dsa_sel : nullptr, need_dsa ? x.d_dsa_cnt : nullptr,
                     (uint32_t)T, (uint32_t)cfg.dsa_top_k, (uint32_t)pos0, (uint32_t)rk);
             } else if (T <= 4 && (need_dsa || pos0 >= 128)) {
-                // Reuse d_dsa_scores (16 MiB, free after DSA Top-K!) as Split-K=8 partial buffer (~512 KB for T=4)
+                // Reuse d_dsa_scores as the Split-K=8 partial buffer (allocation is sized >= T=4 partials)
                 float* part_o = reinterpret_cast<float*>(x.d_dsa_scores);
                 float* part_m = part_o + (size_t)T * 16 * 8 * 256;
                 float* part_l = part_m + (size_t)T * 16 * 8;
