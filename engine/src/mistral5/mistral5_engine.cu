@@ -2002,9 +2002,9 @@ struct Mistral5Engine::Impl {
             if (!overlapped_work()) return false;
         }
 
-        // V100 Fused MXFP4 -> FP16 WMMA Grouped GEMM (eliminates dequant VRAM writes + 71k kernel launches!)
-        const int n_tiles_w1 = FE / 64;
-        const int n_tiles_w2 = LD / 64;
+        // V100 Fused MXFP4 -> FP16 WMMA Grouped GEMM (M=32, N=128, K=256 coalesced + PTX prmt.b32)
+        const int n_tiles_w1 = FE / 128;
+        const int n_tiles_w2 = LD / 128;
         auto run_expert_batch_wmma = [&](const uint8_t* blob_base, const ExpGrp* grps, int n_grps, bool is_staged, int tile_slot) -> bool {
             kernels::MoETile* h_tl = h_moe_tiles_pin[tile_slot];
             kernels::MoETile* d_tl = d_moe_tiles[tile_slot];
@@ -2044,8 +2044,8 @@ struct Mistral5Engine::Impl {
                 int tot_tiles = t1_cnt + t2_cnt;
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_tl, h_tl, (size_t)tot_tiles * sizeof(kernels::MoETile),
                                               cudaMemcpyHostToDevice, stream));
-                int grid1 = std::min(320, t1_cnt);
-                int grid2 = std::min(320, t2_cnt);
+                int grid1 = std::min(240, t1_cnt);
+                int grid2 = std::min(240, t2_cnt);
                 kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
                     d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
                     FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
@@ -2548,14 +2548,14 @@ struct Mistral5Engine::Impl {
                 auto run_moe_body = [&]() -> bool {
                     if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm)) return false;
                     {
-                        dim3 ug((uint32_t)((FE + 7) / 8), (uint32_t)(T * K));
+                        dim3 ug((uint32_t)((FE + 15) / 16), (uint32_t)(T * K));
                         kernels::mxfp4_moe_up_sqrelu_kernel<<<ug, 128, 0, stream>>>(
-                            d_moe_h, d_latent, d_top_slot, d_expert_cache,
+                            reinterpret_cast<__half*>(d_moe_h), d_latent, d_top_slot, d_expert_cache,
                             (uint32_t)T, (uint32_t)K, (uint32_t)LD, (uint32_t)FE,
                             w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
-                        dim3 dg((uint32_t)((LD + 1) / 2), (uint32_t)T);
-                        kernels::mxfp4_moe_down_accum_kernel<<<dg, 256, 0, stream>>>(
-                            d_routed_lat, d_moe_h, d_top_slot, d_top_w, d_expert_cache,
+                        dim3 dg((uint32_t)((LD + 3) / 4), (uint32_t)T);
+                        kernels::mxfp4_moe_down_accum_kernel<<<dg, 320, 0, stream>>>(
+                            d_routed_lat, reinterpret_cast<const __half*>(d_moe_h), d_top_slot, d_top_w, d_expert_cache,
                             (uint32_t)T, (uint32_t)K, (uint32_t)FE, (uint32_t)LD,
                             w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half);
                     }
@@ -2905,14 +2905,14 @@ struct Mistral5Engine::Impl {
             if (!run_mtp_mqa()) return false;
 
             {
-                dim3 ug((uint32_t)((FE + 7) / 8), (uint32_t)(T * K));
+                dim3 ug((uint32_t)((FE + 15) / 16), (uint32_t)(T * K));
                 kernels::mxfp4_moe_up_sqrelu_kernel<<<ug, 128, 0, stream>>>(
-                    d_moe_h, d_latent, d_top_slot, d_expert_cache,
+                    reinterpret_cast<__half*>(d_moe_h), d_latent, d_top_slot, d_expert_cache,
                     (uint32_t)T, (uint32_t)K, (uint32_t)LD, (uint32_t)FE,
                     w1_row_bytes, expert_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
-                dim3 dg((uint32_t)((LD + 1) / 2), (uint32_t)T);
-                kernels::mxfp4_moe_down_accum_kernel<<<dg, 256, 0, stream>>>(
-                    d_routed_lat, d_moe_h, d_top_slot, d_top_w, d_expert_cache,
+                dim3 dg((uint32_t)((LD + 3) / 4), (uint32_t)T);
+                kernels::mxfp4_moe_down_accum_kernel<<<dg, 320, 0, stream>>>(
+                    d_routed_lat, reinterpret_cast<const __half*>(d_moe_h), d_top_slot, d_top_w, d_expert_cache,
                     (uint32_t)T, (uint32_t)K, (uint32_t)FE, (uint32_t)LD,
                     w1_bytes, w2_row_bytes, expert_bytes, opts.mxfp4_split_half);
             }
