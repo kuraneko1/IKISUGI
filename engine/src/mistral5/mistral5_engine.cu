@@ -1066,7 +1066,8 @@ struct Mistral5Engine::Impl {
     uint64_t* d_rng_seed = nullptr;         // [1] per-step RNG seed for CUDA Graph safe GPU sampling
 
     // Pinned host staging buffers for sub-microsecond Shortcut MoE CPU/GPU handoff
-    float* h_emb_pin = nullptr;             // [kMaxSlabT, E] -> kMainEmbRing slots of [kBaseBatchT, E]
+    uint8_t* h_emb_pin = nullptr;           // pinned main-embedding H2D staging: uint16 rows for text/MTP, float rows when vision is loaded
+    size_t h_emb_slot_bytes = 0;            // byte stride between ring slots (0 = single buffer)
     float* h_mtp_emb_ring[kMtpEmbRing] = {}; // each [kBaseBatchT, E] uint16 MTP H2D ring buffer
     int32_t* h_top_idx_pin = nullptr;       // [T, 10]
     int32_t* h_top_slot_pin = nullptr;      // [T, 10]
@@ -2582,7 +2583,21 @@ struct Mistral5Engine::Impl {
 
         // Pinned host buffers (shared across stages; per-stage MoE pinned buffers are allocated below
         // to avoid concurrent Stage 0 / Stage 1 GPipe races on h_moe_tiles_pin / h_top_*_pin / h_moe_tok_*_pin!)
-        if (!pin_alloc(h_emb_pin, std::max<size_t>((size_t)kMaxSlabT, (size_t)kMainEmbRing * (size_t)kBaseBatchT) * E, err)) return false;
+        // Issue #120: size the pinned main-embedding staging to the active path instead of always
+        // reserving float-precision 192 MiB. Text/MTP rows are uint16 (raw BF16/FP16 weights copied
+        // straight through), while the image-injection path writes FP32 embeddings and needs float
+        // capacity when Pixtral Vision is loaded. 2-GPU P2P prefills use the 8-slot ring up to
+        // kBaseBatchT; single-buffer fallbacks need at most the stage's max chunk T.
+        const bool emb_ring = (n_stages == 2 && p2p_ok);
+        const int emb_max_T = emb_ring ? kBaseBatchT : ((n_stages == 2) ? kBaseBatchT : kMaxSlabT);
+        const size_t emb_row_bytes = (vision.loaded ? sizeof(float) : sizeof(uint16_t)) * (size_t)E;
+        if (emb_ring) {
+            h_emb_slot_bytes = (size_t)kBaseBatchT * emb_row_bytes;
+            if (!pin_alloc(h_emb_pin, (size_t)kMainEmbRing * h_emb_slot_bytes, err)) return false;
+        } else {
+            h_emb_slot_bytes = 0;
+            if (!pin_alloc(h_emb_pin, (size_t)emb_max_T * emb_row_bytes, err)) return false;
+        }
         for (int i = 0; i < kMtpEmbRing; ++i) {
             // Stored as float* but holds kBaseBatchT * E uint16_t embedding values (half the float byte count).
             if (!pin_alloc(h_mtp_emb_ring[i], (size_t)kBaseBatchT * (size_t)E / 2, err)) return false;
@@ -4277,7 +4292,7 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
             emb_host_busy = false;
         }
-        float* emb_host_buf = use_emb_pipe ? (h_emb_pin + (size_t)emb_slot * (size_t)kBaseBatchT * (size_t)E) : h_emb_pin;
+        uint8_t* emb_host_buf = use_emb_pipe ? (h_emb_pin + (size_t)emb_slot * h_emb_slot_bytes) : h_emb_pin;
         const bool raw_u16_emb = (img_embeds == nullptr);
         if (raw_u16_emb) {
             // Issue #57: Copy raw FP16/BF16 rows (halves H2D bandwidth 600 -> 300 MiB, skips CPU conversion!)
@@ -4289,9 +4304,10 @@ struct Mistral5Engine::Impl {
             }
             M5_CUDA_CHECK(cudaMemcpyAsync(d_x, dst_u16, (size_t)T * E * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
         } else {
+            float* emb_host_f32 = reinterpret_cast<float*>(emb_host_buf);
             for (int t = 0; t < T; ++t) {
                 int32_t id = toks[t];
-                float* dst = emb_host_buf + (size_t)t * E;
+                float* dst = emb_host_f32 + (size_t)t * E;
                 if (img_embeds && img_cursor && id == cfg.image_token_id && *img_cursor < img_embed_count) {
                     std::memcpy(dst, img_embeds + (size_t)(*img_cursor) * E, (size_t)E * sizeof(float));
                     ++(*img_cursor);
@@ -4305,7 +4321,7 @@ struct Mistral5Engine::Impl {
                     }
                 }
             }
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_x, emb_host_buf, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_x, emb_host_f32, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
         if (use_emb_pipe) {
             M5_CUDA_CHECK(cudaEventRecord(ev_emb_done[emb_slot], stream));
@@ -5243,7 +5259,7 @@ struct Mistral5Engine::Impl {
         // 1. Upload token embeddings [T, E] -> concat(RMSNorm(e), RMSNorm(h)) -> mtp_linear -> d_mtp_res [T, E]
         const bool use_mtp_buf = (T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
         int mtp_emb_slot = 0;
-        float* mtp_emb_host = nullptr;
+        uint16_t* mtp_emb_u16 = nullptr;
         if (use_mtp_buf) {
             mtp_emb_slot = mtp_emb_idx;
             mtp_emb_idx = (mtp_emb_idx + 1) % kMtpEmbRing;
@@ -5251,15 +5267,14 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done[mtp_emb_slot]));
                 mtp_emb_busy[mtp_emb_slot] = false;
             }
-            mtp_emb_host = h_mtp_emb_ring[mtp_emb_slot];
+            mtp_emb_u16 = reinterpret_cast<uint16_t*>(h_mtp_emb_ring[mtp_emb_slot]);
         } else {
             if (emb_host_busy) {
                 M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
                 emb_host_busy = false;
             }
-            mtp_emb_host = h_emb_pin;
+            mtp_emb_u16 = reinterpret_cast<uint16_t*>(h_emb_pin);
         }
-        uint16_t* mtp_emb_u16 = reinterpret_cast<uint16_t*>(mtp_emb_host);
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
