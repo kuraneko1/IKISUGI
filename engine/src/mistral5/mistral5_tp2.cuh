@@ -620,6 +620,13 @@ struct Tp2Runner {
         const size_t per_gdp = s_el + qh_el + kh_el + vh_el;
         const int n_kv_layers = cfg.n_attn_layers + (has_mtp ? 1 : 0);
         const int T = kTpBatchT;
+        // Issue #174: exact worst-case tile count for moe_gpu_hist_and_plan_kernel:
+        // sum_e floor(c_e/32) <= floor(T*K/32), plus at most one M16 tail per expert (NE),
+        // times max(W1,W2) N tiles. For T=1024, K=10, NE=512, FE_loc=2048 this is 13312
+        // (vs the old fixed 32768 per table).
+        const int moe_nt1 = (FE_loc + 127) / 128;
+        const int moe_nt2 = (LD + 127) / 128;
+        const int moe_tile_cap = (int)(((int64_t)kTpBatchT * K / 32 + NE) * std::max(moe_nt1, moe_nt2));
 
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
@@ -714,7 +721,7 @@ struct Tp2Runner {
             if (!x.alloc(x.d_gpu_moe_cursors, (size_t)NE * 4, err, true)) return false;
             if (!x.alloc(x.d_gpu_moe_tile_cnts, 4, err, true)) return false;
             for (int ts = 0; ts < 4; ++ts) {
-                if (!x.alloc(x.d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
+                if (!x.alloc(x.d_moe_tiles[ts], (size_t)moe_tile_cap, err)) return false;
             }
             if (!x.alloc(x.d_emb_u16, (size_t)T * E, err)) return false;
             // Issue #161: safe MTP aliases (same stream order, disjoint live ranges).
