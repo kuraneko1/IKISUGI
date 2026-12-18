@@ -1035,8 +1035,9 @@ struct Tp2Runner {
                 cudaSetDevice(x.gpu_id);
                 kernels::layernorm_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
                     x.d_idx_qn, dx_in, a.idx_q_norm_w, a.idx_q_norm_b, (uint32_t)T, (uint32_t)E, cfg.dsa_norm_eps);
+                // Share the FP16 copy of dx_in produced by the QKV GEMMs above (T>4 cuBLAS path).
+                if (!linear_rank(rk, x.d_idx_wi, a.idx_weights, dx_in, T, IH, E, err, 0.0f, true)) return false;
                 if (!linear_rank(rk, x.d_idx_qi, a.idx_wq_b, x.d_idx_qn, T, IH * ID, E, err)) return false;
-                if (!linear_rank(rk, x.d_idx_wi, a.idx_weights, dx_in, T, IH, E, err)) return false;
                 cudaSetDevice(x.gpu_id);
                 const int32_t* dp = use_d_pos ? x.d_pos : nullptr;
                 for (int t0 = 0; t0 < T; t0 += dsa_step) {
