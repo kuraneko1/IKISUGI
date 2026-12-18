@@ -21,8 +21,25 @@ struct Mistral5Options {
     bool enable_vision = false;      // Load Pixtral Vision encoder (FP16, ~3.08 GiB)
     bool use_cuda_graph = true;      // Capture CUDA Graphs for T=1 decode
     bool mxfp4_split_half = false;   // false = OCP interleaved (2j, 2j+1); true = GGML split-half (j, j+16)
+    bool use_scaled_f16 = false;     // Issue #32: power-of-2 row-scaled FP16 packing [4096, 8192) + FP64 row repair
+    bool enable_gpu_verify = false;  // Issue #32: 32B GPU-resident verify state (NaN/max_abs/FNV-1a/expert hits in CUDA Graph)
+    bool use_qgemm4_tc_ref = false;  // Issue #32: voltamaxxing vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA kernel for A/B
+    int logits_chunk_vocab = 0;      // Issue #32: chunked greedy lm_head+argmax tile width (0 = full vocab)
     bool verbose = true;
 };
+
+// Issue #32: 32-byte device-resident verify state (voltamaxxing vm_step_state ABI, zero host sync, CUDA Graph safe).
+struct alignas(32) Mistral5VerifyState {
+    uint32_t token_fnv1a = 2166136261u; // Rolling 32-bit FNV-1a hash of greedy emitted token IDs
+    uint32_t nonfinite_count = 0;       // Atomic count of NaN/Inf activation elements detected
+    uint32_t max_abs_bits = 0;          // Atomic max IEEE-754 float bits of activation |x|
+    uint32_t overflow_rows = 0;         // Rows exceeding unscaled FP16 max (65504.0f)
+    uint32_t step_count = 0;            // Verified decode/prefill token steps recorded on-GPU
+    uint32_t expert_vram_hits = 0;      // On-GPU VRAM expert slot hit counter
+    uint32_t expert_ram_misses = 0;     // On-GPU Host RAM expert miss counter
+    uint32_t repair_rows = 0;           // Corrupted rows recomputed via FP64 FMA repair kernel
+};
+static_assert(sizeof(Mistral5VerifyState) == 32, "Mistral5VerifyState must be exactly 32 bytes");
 
 struct Mistral5BlockSpec {
     int block_idx = 0;        // 0..43
@@ -116,6 +133,8 @@ struct Mistral5Stats {
     int decode_tokens = 0;
     uint64_t mtp_proposed = 0;
     uint64_t mtp_accepted = 0;
+    Mistral5VerifyState verify_state{};
+    float verify_max_abs = 0.0f;
 };
 
 struct GenerateParams {
