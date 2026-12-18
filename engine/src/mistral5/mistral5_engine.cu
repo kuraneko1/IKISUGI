@@ -5826,7 +5826,23 @@ struct Mistral5Engine::Impl {
         std::vector<float> patches;
         int gh = 0, gw = 0;
         if (!pixtral_preprocess_image(image_path, cfg, patches, gh, gw, err)) return false;
+        return encode_image_patches(patches, gh, gw, out_embeds, out_hm, out_wm, err);
+    }
 
+    bool encode_image_memory(std::string_view image_bytes, std::vector<float>& out_embeds,
+                             int& out_hm, int& out_wm, std::string& err) {
+        if (!ensure_vision_in_vram(err)) return false;
+        if (!switch_stage(0, err)) return false;
+        std::vector<float> patches;
+        int gh = 0, gw = 0;
+        if (!pixtral_preprocess_image_memory(reinterpret_cast<const unsigned char*>(image_bytes.data()),
+                                             image_bytes.size(), cfg, patches, gh, gw, err)) return false;
+        return encode_image_patches(patches, gh, gw, out_embeds, out_hm, out_wm, err);
+    }
+
+    bool encode_image_patches(const std::vector<float>& patches, int gh, int gw,
+                              std::vector<float>& out_embeds, int& out_hm, int& out_wm,
+                              std::string& err) {
         const int N = gh * gw;
         const int hm = gh / cfg.vis_spatial_merge;
         const int wm = gw / cfg.vis_spatial_merge;
@@ -6801,6 +6817,48 @@ bool Mistral5Engine::generate_with_image(const std::string& prompt,
     auto text_ids = impl_->tokenizer.encode(prompt, false);
     ids.insert(ids.end(), text_ids.begin(), text_ids.end());
 
+    return generate_with_prepared_image(ids, img_embeds, hm, wm, params, on_token, err);
+}
+
+bool Mistral5Engine::generate_with_image_ids(const std::vector<int32_t>& prompt_ids,
+                                             std::string_view image_bytes,
+                                             const GenerateParams& params,
+                                             const std::function<void(int32_t, const std::string&)>& on_token,
+                                             std::string& err) {
+    auto tv0 = std::chrono::steady_clock::now();
+    std::vector<float> img_embeds;
+    int hm = 0, wm = 0;
+    if (!impl_->encode_image_memory(image_bytes, img_embeds, hm, wm, err)) return false;
+    auto tv1 = std::chrono::steady_clock::now();
+    if (impl_->opts.verbose) {
+        std::fprintf(stderr, "[mistral5] Pixtral Vision encoded '<in-memory image>' -> %dx%d (%d image tokens) in %.1f ms\n",
+                     hm, wm, hm * wm,
+                     std::chrono::duration<double, std::milli>(tv1 - tv0).count());
+    }
+
+    // prompt_ids comes from encode(prompt, true) = [BOS] + text tokens. Rebuild the
+    // same sequence as generate_with_image() without re-tokenizing the prompt:
+    // [BOS] + image grid + text tokens.
+    std::vector<int32_t> ids;
+    ids.reserve(prompt_ids.size() + (size_t)hm * (size_t)(wm + 1));
+    ids.push_back(prompt_ids.empty() ? impl_->tokenizer.bos_id() : prompt_ids[0]);
+    for (int r = 0; r < hm; ++r) {
+        for (int c = 0; c < wm; ++c) ids.push_back(impl_->cfg.image_token_id);
+        ids.push_back((r + 1 < hm) ? impl_->cfg.image_break_token_id : impl_->cfg.image_end_token_id);
+    }
+    if (prompt_ids.size() > 1) {
+        ids.insert(ids.end(), prompt_ids.begin() + 1, prompt_ids.end());
+    }
+
+    return generate_with_prepared_image(ids, img_embeds, hm, wm, params, on_token, err);
+}
+
+bool Mistral5Engine::generate_with_prepared_image(const std::vector<int32_t>& ids,
+                                                  const std::vector<float>& img_embeds,
+                                                  int hm, int wm,
+                                                  const GenerateParams& params,
+                                                  const std::function<void(int32_t, const std::string&)>& on_token,
+                                                  std::string& err) {
     // Prefill with vision embedding injection
     auto t0 = std::chrono::steady_clock::now();
     std::vector<float> logits;

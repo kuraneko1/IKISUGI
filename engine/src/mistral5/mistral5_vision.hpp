@@ -47,41 +47,25 @@ struct PixtralVisionWeights {
     __half* adapter_out = nullptr;  // [3072, 3072]
 };
 
-// Preprocess an RGB image file (PNG/JPG/BMP/PPM) into Pixtral patches:
-// - Resizes preserving aspect ratio so max(H, W) <= max_image_size (1540) and H, W are multiples of patch*merge (28).
-// - Normalizes with CLIP mean/std.
-// - Outputs patches [gh * gw, 3 * patch * patch] in CHW patch order.
-inline bool pixtral_preprocess_image(const std::string& path,
-                                     const Mistral5Config& cfg,
-                                     std::vector<float>& patches_out,
-                                     int& gh_out, int& gw_out,
-                                     std::string& err) {
-    constexpr unsigned long long kMaxImagePixels = 32ull * 1024ull * 1024ull;
-    int info_w = 0, info_h = 0, info_comp = 0;
-    if (!stbi_info(path.c_str(), &info_w, &info_h, &info_comp) || info_w <= 0 || info_h <= 0) {
-        err = "failed to read image header '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
-        return false;
-    }
-    if ((unsigned long long)info_w * (unsigned long long)info_h > kMaxImagePixels) {
-        err = "image too large '" + path + "' (" + std::to_string(info_w) + "x" + std::to_string(info_h) +
-              ", max " + std::to_string(kMaxImagePixels) + " pixels)";
-        return false;
-    }
+struct StbiImageFree { void operator()(unsigned char* p) const { stbi_image_free(p); } };
+using StbiImage = std::unique_ptr<unsigned char, StbiImageFree>;
 
-    int orig_w = 0, orig_h = 0, comp = 0;
-    // Load as RGBA so images with alpha can be composited over white like the reference.
-    struct StbiImageFree { void operator()(unsigned char* p) const { stbi_image_free(p); } };
-    std::unique_ptr<unsigned char, StbiImageFree> img_guard(stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 4));
-    unsigned char* img = img_guard.get();
-    if (!img || orig_w <= 0 || orig_h <= 0) {
-        err = "failed to load image '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
-        return false;
-    }
+// Shared Pixtral preprocessing once the source image is decoded to RGBA.
+inline bool pixtral_preprocess_rgba(StbiImage& img_guard,
+                                    int orig_w, int orig_h,
+                                    const std::string& label,
+                                    const Mistral5Config& cfg,
+                                    std::vector<float>& patches_out,
+                                    int& gh_out, int& gw_out,
+                                    std::string& err) {
+    constexpr unsigned long long kMaxImagePixels = 32ull * 1024ull * 1024ull;
     if ((unsigned long long)orig_w * (unsigned long long)orig_h > kMaxImagePixels) {
-        err = "image too large '" + path + "' (" + std::to_string(orig_w) + "x" + std::to_string(orig_h) +
+        err = "image too large '" + label + "' (" + std::to_string(orig_w) + "x" + std::to_string(orig_h) +
               ", max " + std::to_string(kMaxImagePixels) + " pixels)";
         return false;
     }
+    unsigned char* img = img_guard.get();
+    // Composite alpha over white like the reference.
     for (size_t i = 0; i < (size_t)orig_w * (size_t)orig_h; ++i) {
         unsigned char* px = img + i * 4u;
         const unsigned int a = px[3];
@@ -119,7 +103,7 @@ inline bool pixtral_preprocess_image(const std::string& path,
     try {
         chw.resize((size_t)3 * (size_t)new_h * (size_t)new_w);
     } catch (const std::bad_alloc&) {
-        err = "out of memory while preparing image '" + path + "'";
+        err = "out of memory while preparing image '" + label + "'";
         return false;
     }
     const float sx = (float)orig_w / (float)new_w;
@@ -148,15 +132,15 @@ inline bool pixtral_preprocess_image(const std::string& path,
             }
         }
     }
-    img_guard.reset();
 
+    img_guard.reset(); // release the RGBA source before allocating patch output
     const int gh = new_h / P;
     const int gw = new_w / P;
     const int patch_dim = 3 * P * P;
     try {
         patches_out.resize((size_t)gh * (size_t)gw * (size_t)patch_dim);
     } catch (const std::bad_alloc&) {
-        err = "out of memory while preparing image patches for '" + path + "'";
+        err = "out of memory while preparing image patches for '" + label + "'";
         return false;
     }
 
@@ -178,6 +162,76 @@ inline bool pixtral_preprocess_image(const std::string& path,
     gh_out = gh;
     gw_out = gw;
     return true;
+}
+
+// Preprocess an RGB image file (PNG/JPG/BMP/PPM) into Pixtral patches:
+// - Resizes preserving aspect ratio so max(H, W) <= max_image_size (1540) and H, W are multiples of patch*merge (28).
+// - Normalizes with CLIP mean/std.
+// - Outputs patches [gh * gw, 3 * patch * patch] in CHW patch order.
+inline bool pixtral_preprocess_image(const std::string& path,
+                                     const Mistral5Config& cfg,
+                                     std::vector<float>& patches_out,
+                                     int& gh_out, int& gw_out,
+                                     std::string& err) {
+    constexpr unsigned long long kMaxImagePixels = 32ull * 1024ull * 1024ull;
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (!stbi_info(path.c_str(), &info_w, &info_h, &info_comp) || info_w <= 0 || info_h <= 0) {
+        err = "failed to read image header '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    if ((unsigned long long)info_w * (unsigned long long)info_h > kMaxImagePixels) {
+        err = "image too large '" + path + "' (" + std::to_string(info_w) + "x" + std::to_string(info_h) +
+              ", max " + std::to_string(kMaxImagePixels) + " pixels)";
+        return false;
+    }
+
+    int orig_w = 0, orig_h = 0, comp = 0;
+    // Load as RGBA so images with alpha can be composited over white like the reference.
+    StbiImage img_guard(stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 4));
+    if (!img_guard || orig_w <= 0 || orig_h <= 0) {
+        err = "failed to load image '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    return pixtral_preprocess_rgba(img_guard, orig_w, orig_h, path, cfg, patches_out, gh_out, gw_out, err);
+}
+
+// Same preprocessing as pixtral_preprocess_image(), decoding directly from an
+// in-memory encoded image (PNG/JPG/BMP/PPM bytes) with stbi_load_from_memory.
+inline bool pixtral_preprocess_image_memory(const unsigned char* data, size_t size,
+                                            const Mistral5Config& cfg,
+                                            std::vector<float>& patches_out,
+                                            int& gh_out, int& gw_out,
+                                            std::string& err) {
+    constexpr unsigned long long kMaxImagePixels = 32ull * 1024ull * 1024ull;
+    if (!data || size == 0) {
+        err = "empty image data";
+        return false;
+    }
+    if (size > 0x7fffffffULL) {
+        err = "image data too large";
+        return false;
+    }
+    const int slen = (int)size;
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (!stbi_info_from_memory(data, slen, &info_w, &info_h, &info_comp) || info_w <= 0 || info_h <= 0) {
+        err = std::string("failed to read image header: ") +
+              (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    if ((unsigned long long)info_w * (unsigned long long)info_h > kMaxImagePixels) {
+        err = "image too large '" + std::string("in-memory image") + "' (" + std::to_string(info_w) + "x" +
+              std::to_string(info_h) + ", max " + std::to_string(kMaxImagePixels) + " pixels)";
+        return false;
+    }
+
+    int orig_w = 0, orig_h = 0, comp = 0;
+    StbiImage img_guard(stbi_load_from_memory(data, slen, &orig_w, &orig_h, &comp, 4));
+    if (!img_guard || orig_w <= 0 || orig_h <= 0) {
+        err = std::string("failed to load image: ") +
+              (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
+        return false;
+    }
+    return pixtral_preprocess_rgba(img_guard, orig_w, orig_h, "in-memory image", cfg, patches_out, gh_out, gw_out, err);
 }
 
 } // namespace strata::mistral5

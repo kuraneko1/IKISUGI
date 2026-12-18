@@ -25,6 +25,7 @@
 #include <new>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -55,7 +56,7 @@ inline std::string json_escape(const std::string& s) {
     return o;
 }
 
-inline std::string base64_decode_bytes(const std::string& in) {
+inline void base64_decode_span(std::string_view in, std::string& out) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -74,7 +75,7 @@ inline std::string base64_decode_bytes(const std::string& in) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
     };
-    std::string out;
+    out.clear();
     out.reserve((in.size() * 3) / 4);
     uint32_t val = 0;
     int valb = -8;
@@ -91,6 +92,11 @@ inline std::string base64_decode_bytes(const std::string& in) {
             valb -= 8;
         }
     }
+}
+
+inline std::string base64_decode_bytes(const std::string& in) {
+    std::string out;
+    base64_decode_span(in, out);
     return out;
 }
 
@@ -481,34 +487,16 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
     return prompt;
 }
 
-inline bool save_data_uri_to_tmp(const std::string& uri, std::string& out_path) {
-    auto comma = uri.find(',');
-    if (uri.rfind("data:", 0) != 0 || comma == std::string::npos || comma < 12) return false;
-    std::string meta = uri.substr(5, comma - 5);
+// Decode a data:image/...;base64,... URI directly into raw encoded-image bytes.
+inline bool decode_data_uri_image(std::string_view uri, std::string& out_bytes) {
+    out_bytes.clear();
+    const size_t comma = uri.find(',');
+    if (uri.rfind("data:", 0) != 0 || comma == std::string_view::npos || comma < 12) return false;
+    const std::string_view meta = uri.substr(5, comma - 5);
     if (meta.rfind("image/", 0) != 0 || meta.size() < 7 ||
         meta.compare(meta.size() - 7, 7, ";base64") != 0) return false;
-    std::string raw = base64_decode_bytes(uri.substr(comma + 1));
-    if (raw.empty()) return false;
-    char path_tmpl[] = "/tmp/m5_webui_img_XXXXXX";
-    int fd = ::mkstemp(path_tmpl);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < raw.size()) {
-        ssize_t n = ::write(fd, raw.data() + off, raw.size() - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            ::close(fd);
-            ::unlink(path_tmpl);
-            return false;
-        }
-        off += (size_t)n;
-    }
-    if (::close(fd) != 0) {
-        ::unlink(path_tmpl);
-        return false;
-    }
-    out_path = path_tmpl;
-    return true;
+    base64_decode_span(uri.substr(comma + 1), out_bytes);
+    return !out_bytes.empty();
 }
 
 // Streaming [THINK] ... [/THINK] and [TOOL_CALLS]<name>[ARGS]{json} parser for OpenAI SSE & non-streaming.
@@ -1038,17 +1026,17 @@ inline int run_http_server(Mistral5Engine& engine,
                 close_fd();
                 return;
             }
-            std::string img_tmp_path;
+            std::string img_bytes;
             bool has_img = false;
             if (!img_uri.empty()) {
-                bool saved = false;
+                bool decoded = false;
                 {
-                    // Serialize base64 decode + temp file write to cap peak host RAM.
+                    // Serialize base64 decode to cap transient peak host RAM.
                     std::lock_guard<std::mutex> ilk(image_decode_mu);
-                    saved = save_data_uri_to_tmp(img_uri, img_tmp_path);
+                    decoded = decode_data_uri_image(img_uri, img_bytes);
                 }
                 std::string().swap(img_uri);
-                if (!saved) {
+                if (!decoded) {
                     send_http_response(fd, 400, "Bad Request", "application/json",
                         "{\"error\":{\"message\":\"invalid or unsupported image data URI\"}}");
                     close_fd();
@@ -1056,17 +1044,10 @@ inline int run_http_server(Mistral5Engine& engine,
                 }
                 has_img = true;
             }
-            auto cleanup_img = [&]() {
-                if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
-            };
+            auto cleanup_img = [&]() { std::string().swap(img_bytes); };
             std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
+            std::string().swap(prompt);
             const int prompt_tokens = (int)prompt_ids.size();
-            if (has_img) {
-                // generate_with_image tokenizes the prompt internally; drop the duplicate id list.
-                std::vector<int32_t>().swap(prompt_ids);
-            } else {
-                std::string().swap(prompt);
-            }
             std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
                          stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
                          tools_count, has_img ? 1 : 0, engine.current_pos());
@@ -1123,7 +1104,7 @@ inline int run_http_server(Mistral5Engine& engine,
                     if (!send_failed) splitter.feed(piece, emit_delta, emit_tool);
                 };
                 if (has_img) {
-                    ok = engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
+                    ok = engine.generate_with_image_ids(prompt_ids, img_bytes, gp, cb, err);
                 } else {
                     ok = engine.generate_ids(prompt_ids, gp, cb, err);
                 }
@@ -1153,8 +1134,8 @@ inline int run_http_server(Mistral5Engine& engine,
                 std::string acc, err;
                 int comp_toks = 0;
                 bool ok = has_img
-                    ? engine.generate_with_image(prompt, img_tmp_path, gp,
-                                                 [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
+                    ? engine.generate_with_image_ids(prompt_ids, img_bytes, gp,
+                                                     [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
                     : engine.generate_ids(prompt_ids, gp,
                                           [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
                 cleanup_img();
