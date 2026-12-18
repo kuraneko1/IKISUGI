@@ -3791,12 +3791,34 @@ struct Mistral5Engine::Impl {
             for (int e = 0; e < NE; ++e) {
                 if (h_slot_of[(size_t)mi][(size_t)e] < 0) { all_vram = false; break; }
             }
-            if (all_vram) {
+            // This path builds every tile on the GPU with no host sync, so a tile list
+            // that could exceed a fixed d_moe_tiles array cannot be split mid-plan. Bound
+            // the worst-case tile counts from (n_pairs, NE, n_tiles) and fall back to the
+            // host-staged batcher below when the bound does not fit.
+            const int n_tiles_w1_chk = (FE + 127) / 128;
+            const int n_tiles_w2_chk = (LD + 127) / 128;
+            const int64_t m16_w1_ub = (int64_t)NE * n_tiles_w1_chk;
+            const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
+            const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
+            const int64_t m64_ub = (int64_t)(n_pairs / 64) + NE; // sum_e floor(c_e/64)+[rem>32] <= n_pairs/64+NE
+            bool use_m64 = (T >= 1024);
+            if (use_m64) {
+                const bool m64_fits = m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
+                    (int64_t)NE * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
+                    (int64_t)NE * n_tiles_w2_chk <= kMaxMoETiles / 2 &&
+                    m64_ub * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
+                    m64_ub * n_tiles_w2_chk <= kMaxMoETiles / 2;
+                if (!m64_fits) use_m64 = false;
+            }
+            const bool tile_capacity_ok = use_m64 ||
+                (m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
+                 m32_ub * n_tiles_w1_chk <= kMaxMoETiles &&
+                 m32_ub * n_tiles_w2_chk <= kMaxMoETiles);
+            if (all_vram && tile_capacity_ok) {
                 NvtxScope _nv_gpu_moe("MoE_GPU_ZeroSync");
                 add_hits((uint64_t)n_pairs, 0ull);
-                const int n_tiles_w1 = FE / 128;
-                const int n_tiles_w2 = LD / 128;
-                const bool use_m64 = (T >= 1024);
+                const int n_tiles_w1 = n_tiles_w1_chk;
+                const int n_tiles_w2 = n_tiles_w2_chk;
                 kernels::MoETile* tl_w1_64 = d_moe_tiles[1] + (kMaxMoETiles / 2);
                 kernels::MoETile* tl_w2_64 = d_moe_tiles[3] + (kMaxMoETiles / 2);
                 if (use_m64) {
@@ -3979,8 +4001,8 @@ struct Mistral5Engine::Impl {
         // V100 Fused MXFP4 -> FP16 WMMA Grouped GEMM (M=32, N=128, K=256 coalesced + PTX prmt.b32; or --moe-qgemm-ref 64x64x32)
         const bool qref = opts.use_qgemm4_tc_ref;
         const int m_step = qref ? 64 : 32;
-        const int n_tiles_w1 = qref ? ((FE + 63) / 64) : (FE / 128);
-        const int n_tiles_w2 = qref ? ((LD + 63) / 64) : (LD / 128);
+        const int n_tiles_w1 = qref ? ((FE + 63) / 64) : ((FE + 127) / 128);
+        const int n_tiles_w2 = qref ? ((LD + 63) / 64) : ((LD + 127) / 128);
         const int16_t* exp_x_ptr = (opts.use_scaled_f16 && d_moe_x_exp != nullptr) ? d_moe_x_exp : nullptr;
         auto run_expert_batch_wmma = [&](const uint8_t* blob_base, const ExpGrp* grps, int n_grps, bool is_staged, int tile_slot) -> bool {
             kernels::MoETile* h_tl = h_moe_tiles_pin[tile_slot];
@@ -4040,12 +4062,20 @@ struct Mistral5Engine::Impl {
                 int tot_tiles = t1_cnt + t2_cnt;
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_tl, h_tl, (size_t)tot_tiles * sizeof(kernels::MoETile),
                                               cudaMemcpyHostToDevice, stream));
+                auto repair_corrupt_w1 = [&](int tile_cols, int m_cap) {
+                    if (exp_x_ptr == nullptr || t1_cnt <= 0) return;
+                    kernels::repair_corrupted_moe_w1_f64_kernel<<<(uint32_t)t1_cnt, 128u, 0, stream>>>(
+                        d_moe_h_f16, blob_base, d_tl, t1_cnt, exp_x_ptr, d_moe_tok_idx, d_latent,
+                        (uint32_t)FE, (uint32_t)LD, (uint64_t)w1_row_bytes, cfg.sqrelu_clamp_scale,
+                        use_soa_now, opts.mxfp4_split_half, tile_cols, m_cap, d_verify_state);
+                };
                 if (qref) {
                     int grid1 = std::min((int)grid_m32, t1_cnt);
                     int grid2 = std::min((int)grid_m32, t2_cnt);
                     kernels::mxfp4_qgemm4_tc_ref_kernel<true><<<(uint32_t)grid1, 128u, 0, stream>>>(
                         d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, exp_x_ptr);
+                    repair_corrupt_w1(64, 64);
                     kernels::mxfp4_qgemm4_tc_ref_kernel<false><<<(uint32_t)grid2, 128u, 0, stream>>>(
                         d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
                         LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
@@ -4089,6 +4119,7 @@ struct Mistral5Engine::Impl {
                     kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
                         d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, exp_x_ptr);
+                    repair_corrupt_w1(128, 32);
                     kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
                         d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
                         LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, nullptr);

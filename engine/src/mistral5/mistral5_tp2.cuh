@@ -1284,8 +1284,8 @@ struct Tp2Runner {
                     (uint32_t)T, (uint32_t)K, (uint32_t)FE_loc, (uint32_t)LD, w1_bytes_loc, expert_bytes_loc);
             } else {
                 const int n_pairs = T * K;
-                const int nt1 = FE_loc / 128; // 16
-                const int nt2 = LD / 128;     // 6
+                const int nt1 = (FE_loc + 127) / 128;
+                const int nt2 = (LD + 127) / 128;
                 const uint32_t grid_m32 = (uint32_t)(x.sm_count * 4);
                 const uint32_t grid_m16 = (uint32_t)(x.sm_count * 7);
                 kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
@@ -1371,8 +1371,8 @@ struct Tp2Runner {
     // ---- Ping-Pong MoE Step 1 & Step 2 helpers (micro-batch mb in {0, 1}, #70) ----
     bool run_moe_step1_mb(int mi, int bi, int T, int mb, std::string& err) {
         const int n_pairs = T * K;
-        const int nt1 = FE_loc / 128;
-        const int nt2 = LD / 128;
+        const int nt1 = (FE_loc + 127) / 128;
+        const int nt2 = (LD + 127) / 128;
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
             const auto& m = x.blocks[(size_t)bi].moe;
