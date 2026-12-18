@@ -832,6 +832,8 @@ struct Mistral5Engine::Impl {
     cudaEvent_t ev_emb_done[kMainEmbRing] = {}; // GPU 0 finished H2D from h_emb_pin ring slot
     bool emb_buf_busy[kMainEmbRing] = {};
     int emb_buf_idx = 0;
+    cudaEvent_t ev_emb_host_done = nullptr; // single-buffer h_emb_pin H2D completion (non-P2P/slab fallback)
+    bool emb_host_busy = false;
     cudaEvent_t ev_mtp_emb_done[kMtpEmbRing] = {}; // GPU 1 finished H2D from h_mtp_emb_ring slot
     bool mtp_emb_busy[kMtpEmbRing] = {};
     int mtp_emb_idx = 0;
@@ -1165,6 +1167,11 @@ struct Mistral5Engine::Impl {
                 cudaSetDevice(stages[0].gpu_id);
                 cudaEventDestroy(ev_emb_done[i]);
             }
+        }
+        if (ev_emb_host_done) {
+            cudaSetDevice(stages[0].gpu_id);
+            cudaEventDestroy(ev_emb_host_done);
+            ev_emb_host_done = nullptr;
         }
         if (ev_stage1_done) {
             cudaSetDevice(stages[n_stages - 1].gpu_id);
@@ -2739,8 +2746,11 @@ struct Mistral5Engine::Impl {
             }
             if (!gpu_alloc(d_verify_state, 1, err, true)) return false;
             kernels::verify_init_kernel<<<1, 1, 0, stream>>>(d_verify_state);
-            if (s == 0 && n_stages == 2) {
-                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+            if (s == 0) {
+                if (n_stages == 2) {
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+                }
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_host_done, cudaEventDisableTiming));
                 for (int i = 0; i < kMainEmbRing; ++i) {
                     M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_done[i], cudaEventDisableTiming));
                 }
@@ -2748,9 +2758,9 @@ struct Mistral5Engine::Impl {
             if (s == n_stages - 1) {
                 if (n_stages == 2) {
                     M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage1_done, cudaEventDisableTiming));
-                    for (int i = 0; i < kMtpEmbRing; ++i) {
-                        M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_mtp_emb_done[i], cudaEventDisableTiming));
-                    }
+                }
+                for (int i = 0; i < kMtpEmbRing; ++i) {
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_mtp_emb_done[i], cudaEventDisableTiming));
                 }
                 logits_alloc_V = (opts.logits_chunk_vocab > 0 && opts.logits_chunk_vocab < cfg.vocab_size)
                     ? std::max(512, (opts.logits_chunk_vocab + 7) & ~7)
@@ -3278,6 +3288,7 @@ struct Mistral5Engine::Impl {
         stage1_r_busy = false;
         for (int i = 0; i < kMainEmbRing; ++i) emb_buf_busy[i] = false;
         for (int i = 0; i < kMtpEmbRing; ++i) mtp_emb_busy[i] = false;
+        emb_host_busy = false;
         if (tp2) {
             tp2->reset();
             return;
@@ -4180,6 +4191,9 @@ struct Mistral5Engine::Impl {
                 emb_buf_busy[emb_slot] = false;
             }
             emb_buf_idx = (emb_buf_idx + 1) % kMainEmbRing;
+        } else if (emb_host_busy) {
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
+            emb_host_busy = false;
         }
         float* emb_host_buf = use_emb_pipe ? (h_emb_pin + (size_t)emb_slot * (size_t)kBaseBatchT * (size_t)E) : h_emb_pin;
         const bool raw_u16_emb = (img_embeds == nullptr);
@@ -4214,6 +4228,9 @@ struct Mistral5Engine::Impl {
         if (use_emb_pipe) {
             M5_CUDA_CHECK(cudaEventRecord(ev_emb_done[emb_slot], stream));
             emb_buf_busy[emb_slot] = true;
+        } else {
+            M5_CUDA_CHECK(cudaEventRecord(ev_emb_host_done, stream));
+            emb_host_busy = true;
         }
         if (!use_verify_graph) {
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
@@ -5142,17 +5159,24 @@ struct Mistral5Engine::Impl {
         const int mi = mtp.moe_idx;
 
         // 1. Upload token embeddings [T, E] -> concat(RMSNorm(e), RMSNorm(h)) -> mtp_linear -> d_mtp_res [T, E]
-        const bool use_mtp_buf = (n_stages == 2 && p2p_ok && T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
+        const bool use_mtp_buf = (T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
         int mtp_emb_slot = 0;
+        float* mtp_emb_host = nullptr;
         if (use_mtp_buf) {
             mtp_emb_slot = mtp_emb_idx;
             mtp_emb_idx = (mtp_emb_idx + 1) % kMtpEmbRing;
+            if (mtp_emb_busy[mtp_emb_slot]) {
+                M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done[mtp_emb_slot]));
+                mtp_emb_busy[mtp_emb_slot] = false;
+            }
+            mtp_emb_host = h_mtp_emb_ring[mtp_emb_slot];
+        } else {
+            if (emb_host_busy) {
+                M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_host_done));
+                emb_host_busy = false;
+            }
+            mtp_emb_host = h_emb_pin;
         }
-        if (use_mtp_buf && mtp_emb_busy[mtp_emb_slot]) {
-            M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done[mtp_emb_slot]));
-            mtp_emb_busy[mtp_emb_slot] = false;
-        }
-        float* mtp_emb_host = use_mtp_buf ? h_mtp_emb_ring[mtp_emb_slot] : h_emb_pin;
         uint16_t* mtp_emb_u16 = reinterpret_cast<uint16_t*>(mtp_emb_host);
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
@@ -5163,6 +5187,9 @@ struct Mistral5Engine::Impl {
         if (use_mtp_buf) {
             M5_CUDA_CHECK(cudaEventRecord(ev_mtp_emb_done[mtp_emb_slot], stream));
             mtp_emb_busy[mtp_emb_slot] = true;
+        } else {
+            M5_CUDA_CHECK(cudaEventRecord(ev_emb_host_done, stream));
+            emb_host_busy = true;
         }
 
         // Issue #65: Prefill KV-only fast path! When MTP only needs to populate its KV + DSA indexer caches
