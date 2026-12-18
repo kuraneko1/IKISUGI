@@ -2871,6 +2871,10 @@ struct Mistral5Engine::Impl {
         }
         if (!dense_loader->drain(err)) return false;
         // 3. Allocate FP16 or Q8_0 KV Cache + DSA Indexer K Cache + GDP states on their owning stage.
+        // Issue #99: KV/DSA/MTP KV caches are not zeroed. Every slot at [0, seq_len) is written by kv_store/
+        // layernorm_to_*cache before being read, and every attention/scorer/top-k kernel bounds reads to
+        // j < seq_len (sparse selections are only consumed when seq_len > top_k and contain written indices;
+        // split-KV scratch parts with no keys write l=0 and are skipped by the reduce).
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
         if (opts.kv_q8) {
             kv_k_q8.resize((size_t)cfg.n_attn_layers);
@@ -2883,12 +2887,12 @@ struct Mistral5Engine::Impl {
             const size_t id_nb = (size_t)ID / 32u;
             for (int i = 0; i < cfg.n_attn_layers; ++i) {
                 if (!switch_stage(attn_stage[(size_t)i], err)) return false;
-                if (!gpu_alloc(kv_k_q8[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_k_s[i],  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(kv_v_q8[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_v_s[i],  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(idx_k_q8[i], (size_t)opts.max_ctx * ID,    err, true)) return false;
-                if (!gpu_alloc(idx_k_s[i],  (size_t)opts.max_ctx * id_nb, err, true)) return false;
+                if (!gpu_alloc(kv_k_q8[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_k_s[i],  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(kv_v_q8[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_v_s[i],  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(idx_k_q8[i], (size_t)opts.max_ctx * ID,    err)) return false;
+                if (!gpu_alloc(idx_k_s[i],  (size_t)opts.max_ctx * id_nb, err)) return false;
                 stats.vram_kv_state_bytes += (size_t)opts.max_ctx * ((2u * KV_DIM + ID) + (2u * kv_nb + id_nb) * sizeof(__half));
             }
         } else {
@@ -2897,9 +2901,9 @@ struct Mistral5Engine::Impl {
             idx_k.resize((size_t)cfg.n_attn_layers);
             for (int i = 0; i < cfg.n_attn_layers; ++i) {
                 if (!switch_stage(attn_stage[(size_t)i], err)) return false;
-                if (!gpu_alloc(kv_k[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(kv_v[i], (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(idx_k[i], (size_t)opts.max_ctx * ID, err, true)) return false;
+                if (!gpu_alloc(kv_k[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(kv_v[i], (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(idx_k[i], (size_t)opts.max_ctx * ID, err)) return false;
                 stats.vram_kv_state_bytes += (size_t)opts.max_ctx * (2 * KV_DIM + ID) * sizeof(__half);
             }
         }
@@ -2941,17 +2945,17 @@ struct Mistral5Engine::Impl {
             if (opts.kv_q8) {
                 const size_t kv_nb = (size_t)KV_DIM / 32u;
                 const size_t id_nb = (size_t)ID / 32u;
-                if (!gpu_alloc(mtp_kv_k_q8, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_k_s,  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v_q8, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v_s,  (size_t)opts.max_ctx * kv_nb,  err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k_q8, (size_t)opts.max_ctx * ID,    err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k_s,  (size_t)opts.max_ctx * id_nb, err, true)) return false;
+                if (!gpu_alloc(mtp_kv_k_q8, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_k_s,  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(mtp_kv_v_q8, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_v_s,  (size_t)opts.max_ctx * kv_nb,  err)) return false;
+                if (!gpu_alloc(mtp_idx_k_q8, (size_t)opts.max_ctx * ID,    err)) return false;
+                if (!gpu_alloc(mtp_idx_k_s,  (size_t)opts.max_ctx * id_nb, err)) return false;
                 stats.vram_kv_state_bytes += (size_t)opts.max_ctx * ((2u * KV_DIM + ID) + (2u * kv_nb + id_nb) * sizeof(__half));
             } else {
-                if (!gpu_alloc(mtp_kv_k, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_kv_v, (size_t)opts.max_ctx * KV_DIM, err, true)) return false;
-                if (!gpu_alloc(mtp_idx_k, (size_t)opts.max_ctx * ID, err, true)) return false;
+                if (!gpu_alloc(mtp_kv_k, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_kv_v, (size_t)opts.max_ctx * KV_DIM, err)) return false;
+                if (!gpu_alloc(mtp_idx_k, (size_t)opts.max_ctx * ID, err)) return false;
                 stats.vram_kv_state_bytes += (size_t)opts.max_ctx * (2 * KV_DIM + ID) * sizeof(__half);
             }
 
