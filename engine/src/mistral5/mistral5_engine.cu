@@ -518,11 +518,6 @@ struct Mistral5Engine::Impl {
     kernels::LmHeadPartial* d_lm_part_lo = nullptr; // Stage 1 GPU
     kernels::LmHeadPartial* d_lm_part_hi_mirror = nullptr; // Stage 1 GPU mirror of d_lm_part_hi
     cudaEvent_t ev_lm_hi_done = nullptr;
-    uint8_t* d_lm_head_i4 = nullptr; // [vocab_size, 3072/2] INT4 draft-only LMHead (4x less traffic than FP16)
-    float* d_lm_head_i4_scale = nullptr; // [vocab_size]
-    int8_t* d_draft_xq = nullptr;     // [E] int8 quantized + nibble-permuted draft input
-    float* d_draft_xscale = nullptr;  // [1]
-    int32_t* d_draft_sumxq = nullptr; // [1]
     bool mxfp4_soa_enabled = false; // Load-time 16B-aligned SOA MXFP4 layout (Issue #45, +0B VRAM!)
     int moe_down_variant = 0;       // Decode down-kernel selector (0=bit-exact monolithic; 1=r2w5 faster, FP reorder)
     int gemv_1r_mode = 0;           // 1-row/warp decode GEMV selector (0=bit-exact; 2=opt-in small-out/fused T=1)
@@ -6046,10 +6041,15 @@ struct Mistral5Engine::Impl {
                   (!vis_stream || (tmp_alloc(d_v_wstage, max_w_elems) && tmp_alloc(d_v_nstage, (size_t)VD)));
         if (!ok) { cleanup(); return false; }
 
-        auto vis_norm_ptr = [&](const float* p) -> const float* {
-            if (!vis_stream) return p;
-            cudaMemcpyAsync(d_v_nstage, p, (size_t)VD * sizeof(float), cudaMemcpyHostToDevice, stream);
-            return d_v_nstage;
+        auto vis_norm = [&](const float* p, const float*& dev_ptr) -> bool {
+            if (!vis_stream) { dev_ptr = p; return true; }
+            cudaError_t ce = cudaMemcpyAsync(d_v_nstage, p, (size_t)VD * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("vision norm H2D failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            dev_ptr = d_v_nstage;
+            return true;
         };
 
         auto vis_gemm = [&](float* dst, const __half* W, const float* src, int rows, int out_d, int in_d) -> bool {
@@ -6078,11 +6078,15 @@ struct Mistral5Engine::Impl {
         auto run_vis = [&]() -> bool {
             M5_CUDA_CHECK(cudaMemcpyAsync(d_patches, patches.data(), (size_t)N * PD * sizeof(float), cudaMemcpyHostToDevice, stream));
             if (!vis_gemm(d_vx, vision.patch_conv, d_patches, N, VD, PD)) return false;
-            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.ln_pre), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+            const float* vn_ptr = nullptr;
+            if (!vis_norm(vision.ln_pre, vn_ptr)) return false;
+            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vn_ptr, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
 
             for (int vl = 0; vl < cfg.vis_layers; ++vl) {
                 const auto& lw = vision.layers[(size_t)vl];
-                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.attn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+                const float* van_ptr = nullptr;
+                if (!vis_norm(lw.attn_norm, van_ptr)) return false;
+                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, van_ptr, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
                 if (!vis_gemm(d_vq, lw.wq, d_vh, N, VD, VD)) return false;
                 if (!vis_gemm(d_vk, lw.wk, d_vh, N, VD, VD)) return false;
                 if (!vis_gemm(d_vv, lw.wv, d_vh, N, VD, VD)) return false;
@@ -6099,7 +6103,9 @@ struct Mistral5Engine::Impl {
                 if (!vis_gemm(d_vh, lw.wo, d_vo, N, VD, VD)) return false;
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
 
-                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vis_norm_ptr(lw.ffn_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+                const float* vfn_ptr = nullptr;
+                if (!vis_norm(lw.ffn_norm, vfn_ptr)) return false;
+                kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vh, d_vx, vfn_ptr, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
                 if (!vis_gemm(d_vw1, lw.w1, d_vh, N, VF, VD)) return false;
                 if (!vis_gemm(d_vw3, lw.w3, d_vh, N, VF, VD)) return false;
                 kernels::swiglu_kernel<<<(uint32_t)(((size_t)N * VF + 255) / 256), 256, 0, stream>>>(d_vw1, d_vw1, d_vw3, (size_t)N * VF);
@@ -6107,7 +6113,9 @@ struct Mistral5Engine::Impl {
                 kernels::add_vec_kernel<<<(uint32_t)(((size_t)N * VD + 255) / 256), 256, 0, stream>>>(d_vx, d_vh, (size_t)N * VD);
             }
 
-            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vis_norm_ptr(vision.pre_proj_norm), (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
+            const float* vpp_ptr = nullptr;
+            if (!vis_norm(vision.pre_proj_norm, vpp_ptr)) return false;
+            kernels::rmsnorm_kernel<<<(uint32_t)N, 256, 0, stream>>>(d_vx, d_vx, vpp_ptr, (uint32_t)N, (uint32_t)VD, cfg.norm_eps);
             dim3 mg((uint32_t)((VD + 255) / 256), (uint32_t)Nm);
             kernels::vis_patch_merge_concat_kernel<<<mg, 256, 0, stream>>>(d_vcat, d_vx, (uint32_t)gh, (uint32_t)gw, (uint32_t)VD);
             if (!vis_gemm(d_vm, vision.patch_merge, d_vcat, Nm, VD, 4 * VD)) return false;
@@ -6495,7 +6503,7 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                 std::string se;
                 impl->switch_stage(impl->n_stages - 1, se);
                 impl->h_argmax_pin[0] = next_tok;
-                cudaMemcpyAsync(impl->d_argmax, impl->h_argmax_pin, sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream);
+                M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_argmax, impl->h_argmax_pin, sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream));
                 kernels::verify_inspect_and_hash_kernel<<<1, 32, 0, impl->stream>>>(
                     impl->d_verify_state, nullptr, 0u, impl->d_argmax, 1u, nullptr, 0u);
             }
@@ -6538,7 +6546,7 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
         std::string se;
         impl->switch_stage(impl->n_stages - 1, se);
         impl->h_argmax_pin[0] = cur_tok;
-        cudaMemcpyAsync(impl->d_argmax, impl->h_argmax_pin, sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream);
+        M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_argmax, impl->h_argmax_pin, sizeof(int32_t), cudaMemcpyHostToDevice, impl->stream));
         kernels::verify_inspect_and_hash_kernel<<<1, 32, 0, impl->stream>>>(
             impl->d_verify_state, nullptr, 0u, impl->d_argmax, 1u, nullptr, 0u);
     }
@@ -6660,8 +6668,8 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                 if (impl->tp2) {
                     if (!impl->tp2->copy_mtp_h_next_to_h(err)) return false;
                 } else {
-                    cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, impl->stream);
+                    M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h_next, (size_t)E * sizeof(float),
+                                                  cudaMemcpyDeviceToDevice, impl->stream));
                 }
                 d_in_tok = draft_toks[(size_t)d];
             }
