@@ -24,6 +24,7 @@ static void print_usage(const char* prog) {
         "  --gpu <id>              CUDA device ID for Stage 0 (default: 0)\n"
         "  --gpu2 <id>             CUDA device ID for Stage 1 (2-GPU layer-split; -1 = disabled)\n"
         "  --gpus <id0,id1>        Shorthand for 2-GPU layer-split (e.g. --gpus 0,1)\n"
+        "  --tp <1|2>              Tensor-parallel degree (default: 1 = layer-split; 2 = exact 2-GPU TP=2)\n"
         "  --split-block <N>       Block index starting Stage 1 (-1 = auto VRAM-balanced)\n"
         "  --cpu-threads <N>       CPU AVX2 worker threads (0 = auto)\n"
         "  --temp <T>              Sampling temperature (default: 0.0 greedy; serve default: 1.0)\n"
@@ -172,6 +173,8 @@ int main(int argc, char** argv) {
                 if (!parse_int_arg("--gpus", a0.c_str(), 0, 1024, opts.gpu_id)) return 2;
                 if (!parse_int_arg("--gpus", a1.c_str(), -1, 1024, opts.gpu2_id)) return 2;
             }
+        } else if (a == "--tp") {
+            if (!parse_int_arg("--tp", need("--tp"), 1, 2, opts.tp_size)) return 2;
         } else if (a == "--split-block") {
             if (!parse_int_arg("--split-block", need("--split-block"), -1, 1024, opts.split_block)) return 2;
         } else if (a == "--vram-cache-gb") {

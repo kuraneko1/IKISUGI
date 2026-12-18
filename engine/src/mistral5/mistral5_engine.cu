@@ -302,6 +302,98 @@ struct DecodeGraphs {
     }
 };
 
+// Issue #66: Exact FP32 2-GPU P2P AllReduce Engine (Decode spin-wait CUDA Graph + Prefill bidir PeerAsync)
+struct P2PAllReduceCtx {
+    bool initialized = false;
+    int gpu[2] = {0, 1};
+    size_t cap_floats = 0;
+    float* d_recv[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [gpu][slot 0..1 for Ping-Pong]
+    uint32_t* d_flag[2] = {nullptr, nullptr};
+    uint32_t* d_seq[2] = {nullptr, nullptr};
+    cudaEvent_t ev_ready[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    cudaEvent_t ev_copied[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+
+    bool init(int g0, int g1, size_t max_floats, std::string& err) {
+        destroy();
+        gpu[0] = g0;
+        gpu[1] = g1;
+        cap_floats = max_floats;
+        for (int r = 0; r < 2; ++r) {
+            cudaError_t ce = cudaSetDevice(gpu[r]);
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            for (int sl = 0; sl < 2; ++sl) {
+                ce = cudaMalloc(&d_recv[r][sl], max_floats * sizeof(float));
+                if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+                ce = cudaEventCreateWithFlags(&ev_ready[r][sl], cudaEventDisableTiming);
+                if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+                ce = cudaEventCreateWithFlags(&ev_copied[r][sl], cudaEventDisableTiming);
+                if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            }
+            ce = cudaMalloc(&d_flag[r], sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMalloc(&d_seq[r], sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMemset(d_flag[r], 0, sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMemset(d_seq[r], 0, sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+        }
+        initialized = true;
+        return true;
+    }
+
+    // Decode (T <= 8): zero-copy P2P spin-wait exact FP32 AllReduce (CUDA Graph safe!)
+    void launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream, int slot = 0) const {
+        kernels::p2p_allreduce_fp32_kernel<<<1u, 256u, 0, stream>>>(
+            local_buf, d_recv[rank][slot], d_recv[rank ^ 1][slot],
+            d_flag[rank], d_flag[rank ^ 1], d_seq[rank], n_floats);
+    }
+
+    // Prefill (large T): bidirectional cudaMemcpyPeerAsync on copy_stream + vectorized FP32 add on compute_stream
+    bool allreduce_peer_async(float* buf0, float* buf1, int n_floats, int slot,
+                              cudaStream_t st0, cudaStream_t st1,
+                              cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
+        const size_t bytes = (size_t)n_floats * sizeof(float);
+        cudaError_t ce;
+        ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaEventRecord(ev_ready[0][slot], st0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(cp0, ev_ready[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaMemcpyPeerAsync(d_recv[1][slot], gpu[1], buf0, gpu[0], bytes, cp0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaEventRecord(ev_copied[0][slot], cp0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+
+        ce = cudaSetDevice(gpu[1]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaEventRecord(ev_ready[1][slot], st1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(cp1, ev_ready[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaMemcpyPeerAsync(d_recv[0][slot], gpu[0], buf1, gpu[1], bytes, cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaEventRecord(ev_copied[1][slot], cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+
+        const uint32_t blk = (uint32_t)(((n_floats >> 2) + 255) / 256);
+        ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(st0, ev_copied[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        kernels::p2p_add_fp32_kernel<<<blk, 256u, 0, st0>>>(buf0, d_recv[0][slot], n_floats);
+
+        ce = cudaSetDevice(gpu[1]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        ce = cudaStreamWaitEvent(st1, ev_copied[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        kernels::p2p_add_fp32_kernel<<<blk, 256u, 0, st1>>>(buf1, d_recv[1][slot], n_floats);
+        return true;
+    }
+
+    void destroy() {
+        for (int r = 0; r < 2; ++r) {
+            if (!initialized && !d_flag[r] && !d_recv[r][0]) continue;
+            cudaSetDevice(gpu[r]);
+            for (int sl = 0; sl < 2; ++sl) {
+                if (d_recv[r][sl]) { cudaFree(d_recv[r][sl]); d_recv[r][sl] = nullptr; }
+                if (ev_ready[r][sl]) { cudaEventDestroy(ev_ready[r][sl]); ev_ready[r][sl] = nullptr; }
+                if (ev_copied[r][sl]) { cudaEventDestroy(ev_copied[r][sl]); ev_copied[r][sl] = nullptr; }
+            }
+            if (d_flag[r]) { cudaFree(d_flag[r]); d_flag[r] = nullptr; }
+            if (d_seq[r]) { cudaFree(d_seq[r]); d_seq[r] = nullptr; }
+        }
+        initialized = false;
+    }
+};
+
 struct Mistral5Engine::Impl {
     Mistral5Config cfg;
     Mistral5Options opts;

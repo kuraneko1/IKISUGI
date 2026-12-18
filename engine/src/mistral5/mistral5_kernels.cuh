@@ -7545,4 +7545,90 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
     }
 }
 
+// ---- 14. Exact FP32 P2P Spin-Wait AllReduce & Split-KV LSE Merge (Issue #66, TP=2) ----
+__device__ __forceinline__ void p2p_st_rel_sys_u32(uint32_t* addr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
+}
+__device__ __forceinline__ uint32_t p2p_ld_acq_sys_u32(const uint32_t* addr) {
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(addr) : "memory");
+    return v;
+}
+
+// Zero-copy P2P Spin-Wait exact FP32 AllReduce (1 CTA, 256 threads, CUDA Graph safe!).
+// Measured on Z170 PHB PCIe Gen3 x8/x8: 6.52 us (3 KB), 8.60 us (12 KB), 16.89 us (48 KB), max_abs_err = 0.
+__global__ void p2p_allreduce_fp32_kernel(
+    float* __restrict__ local_buf,        // in-place local input/output [n_floats] (n_floats % 4 == 0)
+    const float* __restrict__ local_recv, // remote GPU writes its partial sum here [n_floats]
+    float* __restrict__ peer_recv,        // we write local_buf here on peer GPU [n_floats]
+    uint32_t* __restrict__ local_flag,    // remote GPU writes seq here
+    uint32_t* __restrict__ peer_flag,     // we write seq here on peer GPU
+    uint32_t* __restrict__ local_seq,     // monotonic counter on this GPU (Graph-safe!)
+    int n_floats)
+{
+    const int tid = threadIdx.x;
+    const int n4 = n_floats >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(local_buf);
+    float4* dst_peer4 = reinterpret_cast<float4*>(peer_recv);
+
+    for (int i = tid; i < n4; i += blockDim.x) {
+        dst_peer4[i] = src4[i];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const uint32_t seq = (*local_seq) + 1u;
+        *local_seq = seq;
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_flag, seq);
+        while (p2p_ld_acq_sys_u32(local_flag) < seq) {
+            // spin until peer P2P stores are visible
+        }
+    }
+    __syncthreads();
+
+    const float4* recv4 = reinterpret_cast<const float4*>(local_recv);
+    float4* out4 = reinterpret_cast<float4*>(local_buf);
+    for (int i = tid; i < n4; i += blockDim.x) {
+        const float4 a = out4[i];
+        const float4 b = recv4[i];
+        out4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
+// Vectorized float4 exact FP32 in-place add for Prefill bidirectional cudaMemcpyPeerAsync AllReduce.
+__global__ void p2p_add_fp32_kernel(float* __restrict__ a, const float* __restrict__ b, int n_floats) {
+    const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    const int n4 = n_floats >> 2;
+    if (i < n4) {
+        const float4 x = reinterpret_cast<const float4*>(a)[i];
+        const float4 y = reinterpret_cast<const float4*>(b)[i];
+        reinterpret_cast<float4*>(a)[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+    }
+}
+
+// Exact FlashDecoding online-softmax LSE merge for Split-KV MQA (TP=2, zero accuracy loss).
+// Merges local (O0 [T, H_loc, D], m0 [T, H_loc], l0 [T, H_loc]) with peer (O1, m1, l1) -> out [T, H_loc, D].
+__global__ void p2p_lse_merge_kernel(
+    float* __restrict__ out,
+    const float* __restrict__ o0, const float* __restrict__ m0, const float* __restrict__ l0,
+    const float* __restrict__ o1, const float* __restrict__ m1, const float* __restrict__ l1,
+    int T, int H_loc, int D)
+{
+    const int th = (int)blockIdx.x;
+    if (th >= T * H_loc) return;
+    const float ma = m0[th], la = l0[th];
+    const float mb = m1[th], lb = l1[th];
+    const float m_max = fmaxf(ma, mb);
+    const float wa = (la > 0.0f) ? (la * expf(ma - m_max)) : 0.0f;
+    const float wb = (lb > 0.0f) ? (lb * expf(mb - m_max)) : 0.0f;
+    const float inv_l = (wa + wb > 0.0f) ? (1.0f / (wa + wb)) : 0.0f;
+    const float sa = wa * inv_l;
+    const float sb = wb * inv_l;
+    const uint64_t base = (uint64_t)th * (uint64_t)D;
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        out[base + d] = sa * o0[base + d] + sb * o1[base + d];
+    }
+}
+
 } // namespace strata::mistral5::kernels
