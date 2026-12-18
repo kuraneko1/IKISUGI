@@ -230,14 +230,15 @@ class TekkenTokenizer {
         };
         std::string out;
         out.reserve((in.size() * 3) / 4);
-        int val = 0, valb = -8;
+        uint32_t val = 0;
+        int valb = -8;
         for (unsigned char c : in) {
             int8_t d = T[c];
             if (d == -1) {
                 if (c == '=') break;
                 continue;
             }
-            val = (val << 6) + d;
+            val = (val << 6) + (uint32_t)d;
             valb += 6;
             if (valb >= 0) {
                 out.push_back((char)((val >> valb) & 0xFF));
