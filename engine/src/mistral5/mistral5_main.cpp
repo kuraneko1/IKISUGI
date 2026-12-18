@@ -177,6 +177,10 @@ int main(int argc, char** argv) {
             if (!parse_int_arg("--tp", need("--tp"), 1, 2, opts.tp_size)) return 2;
         } else if (a == "--split-block") {
             if (!parse_int_arg("--split-block", need("--split-block"), -1, 1024, opts.split_block)) return 2;
+            if (opts.split_block == 0) {
+                std::fprintf(stderr, "invalid value for --split-block: '0' (expected -1 or 1..1024)\n");
+                return 2;
+            }
         } else if (a == "--vram-cache-gb") {
             double v = 0.0;
             if (!parse_double_arg("--vram-cache-gb", need("--vram-cache-gb"), 0.0, 4096.0, v)) return 2;
@@ -210,7 +214,9 @@ int main(int argc, char** argv) {
         else if (a == "--scaled-f16") opts.use_scaled_f16 = true;
         else if (a == "--gpu-verify") opts.enable_gpu_verify = true;
         else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
-        else if (a == "--logits-chunk") opts.logits_chunk_vocab = std::atoi(need("--logits-chunk"));
+        else if (a == "--logits-chunk") {
+            if (!parse_int_arg("--logits-chunk", need("--logits-chunk"), 0, 10000000, opts.logits_chunk_vocab)) return 2;
+        }
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {
             double v = 1.5;

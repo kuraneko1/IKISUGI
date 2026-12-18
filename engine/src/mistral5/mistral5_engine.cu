@@ -2008,6 +2008,14 @@ struct Mistral5Engine::Impl {
             if (!st.open_dir(model_dir, err)) return false;
         }
         if (!validate_config(err)) return false;
+        if (opts.split_block >= 0) {
+            const int n_blocks = (int)cfg.blocks.size();
+            if (opts.split_block < 1 || opts.split_block >= n_blocks) {
+                err = "invalid split_block " + std::to_string(opts.split_block) +
+                      " (expected -1 for auto or 1.." + std::to_string(n_blocks - 1) + ")";
+                return false;
+            }
+        }
 
         // Create streams & cuBLAS handle on each stage
         for (int s = 0; s < n_stages; ++s) {
@@ -2047,7 +2055,7 @@ struct Mistral5Engine::Impl {
         // Compute VRAM-balanced split_block for 2-GPU Layer-Split
         if (n_stages == 1) {
             split_block = (int)cfg.blocks.size();
-        } else if (opts.split_block > 0 && opts.split_block < (int)cfg.blocks.size()) {
+        } else if (opts.split_block > 0) {
             split_block = opts.split_block;
         } else {
             // Balance total VRAM (dense + KV + Vision + LMHead + MTP + all experts) across GPU 0 and GPU 1
@@ -2751,7 +2759,7 @@ struct Mistral5Engine::Impl {
                     }
                 }
                 logits_alloc_V = (opts.logits_chunk_vocab > 0 && opts.logits_chunk_vocab < cfg.vocab_size)
-                    ? std::max(512, (opts.logits_chunk_vocab + 7) & ~7)
+                    ? (int)std::max<long long>(512, ((long long)opts.logits_chunk_vocab + 7) & ~7LL)
                     : cfg.vocab_size;
                 if (!gpu_alloc(d_logits, (size_t)mtp_max_verify * (size_t)logits_alloc_V, err)) return false;
                 if (!gpu_alloc(d_argmax, (size_t)mtp_max_verify, err, true)) return false;
