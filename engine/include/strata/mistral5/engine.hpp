@@ -35,6 +35,7 @@ struct Mistral5Options {
     int draft_lmhead = 0;            // 0=auto (MXFP4 if fits, else INT8), 1=FP16, 2=INT8, 3=MXFP4 (draft-only, verified output exact)
     bool target_lmhead_mx = false;   // APPROXIMATE: use MXFP4 SOA LM head for the verified/final target path too (default false = exact)
     bool split_lm_draft_partial = false; // Issue #140: opt-in 2-GPU draft partial max/sum-exp merge (drops hi-logits P2P copy; confidence grouping differs)
+    int dr_double_mode = 0;          // Issue #141: 0=default legacy (2-GPU P2P on unless STRATA_NO_DR_DOUBLE=1), 1=on, 2=off, 3=auto (free-VRAM aware)
     bool verbose = true;
 };
 

@@ -1164,6 +1164,7 @@ struct Mistral5Engine::Impl {
     bool stage1_r_busy = false;
     // Double-buffered residual handoff for 2-GPU prefill GPipe (pipeline agent)
     bool dR_double = false;
+    bool dR_auto_pending = false; // Issue #141: defer opt-in auto mode until workspace allocations are known
     size_t dR_stride_elems = 0;
     int dR_cur_buf = 0;
     bool dR_async_chunk = false;
@@ -2730,6 +2731,30 @@ struct Mistral5Engine::Impl {
         if (const char* e = std::getenv("STRATA_SPLIT_LM_DRAFT_PARTIAL")) {
             if (e[0] == '1') opts.split_lm_draft_partial = true;
         }
+        // Issue #141: resolve d_R double-buffer mode (CLI > STRATA_DR_DOUBLE > legacy STRATA_NO_DR_DOUBLE > default).
+        {
+            int m = opts.dr_double_mode;
+            if (m < 0 || m > 3) {
+                err = "invalid dR double-buffer mode " + std::to_string(m) + " (expected 0..3)";
+                return false;
+            }
+            if (m == 0) {
+                if (const char* dv = std::getenv("STRATA_DR_DOUBLE")) {
+                    if (*dv) {
+                        const std::string s(dv);
+                        if (s == "on" || s == "1") m = 1;
+                        else if (s == "off" || s == "0") m = 2;
+                        else if (s == "auto") m = 3;
+                        else {
+                            err = std::string("invalid STRATA_DR_DOUBLE='") + dv +
+                                  "' (expected on|off|auto|1|0)";
+                            return false;
+                        }
+                    }
+                }
+            }
+            opts.dr_double_mode = m;
+        }
         // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (default 2048 unchanged; CLI wins over env).
         {
             int chunk = opts.gpipe_chunk;
@@ -2862,8 +2887,24 @@ struct Mistral5Engine::Impl {
         ev_aux_dep = stages[0].ev_aux_dep;
         ev_aux_done = stages[0].ev_aux_done;
         cublas = stages[0].cublas;
-        dR_double = (n_stages == 2 && p2p_ok && opts.tp_size != 2 &&
-                     !(std::getenv("STRATA_NO_DR_DOUBLE") != nullptr && std::getenv("STRATA_NO_DR_DOUBLE")[0] == '1'));
+        {
+            const bool dr_base_ok = (n_stages == 2 && p2p_ok && opts.tp_size != 2);
+            dR_double = false;
+            dR_auto_pending = false;
+            if (opts.dr_double_mode == 0) {
+                const char* no_dr = std::getenv("STRATA_NO_DR_DOUBLE");
+                dR_double = dr_base_ok && !(no_dr != nullptr && no_dr[0] == '1');
+            } else if (opts.dr_double_mode == 1) {
+                dR_double = dr_base_ok;
+            } else if (opts.dr_double_mode == 2) {
+                dR_double = false;
+            } else {
+                // Issue #141 opt-in auto: keep double buffering only if both stages can hold all
+                // their experts plus a 512 MiB margin after every other allocation (decided below).
+                dR_double = dr_base_ok;
+                dR_auto_pending = dr_base_ok;
+            }
+        }
         if (dR_double) {
             M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
             M5_CUDA_CHECK(cudaStreamCreate(&handoff_stream));
@@ -3485,12 +3526,6 @@ struct Mistral5Engine::Impl {
             cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
-            {
-                const size_t d_r_elems = (size_t)T * WR * E;
-                dR_stride_elems = d_r_elems;
-                if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
-                stages[active_stage].d_R_base = d_R;
-            }
             const size_t splitkv_floats =
                 (size_t)258 * (size_t)cfg.n_heads *
                 ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
@@ -3707,8 +3742,6 @@ struct Mistral5Engine::Impl {
             }
             save_stage_state(s);
         }
-        if (!switch_stage(0, err)) return false;
-        base_ptrs = stages[0].ptrs;
 
         // 5. Strata 2-Tier MXFP4 Expert Cache: auto-size per GPU stage!
         n_moe_total = cfg.n_moe_layers + (mtp.loaded ? 1 : 0);
@@ -3726,6 +3759,48 @@ struct Mistral5Engine::Impl {
             moe_stage[(size_t)mtp.moe_idx] = n_stages - 1;
             ++stage_moe_layers[n_stages - 1];
         }
+
+        // Issue #141: allocate d_R (1x, or 2x for the GPipe async handoff) after all other per-stage
+        // workspaces. The opt-in auto mode checks both stages' remaining free VRAM before expert-cache
+        // sizing and drops the second buffer unless every stage can hold all of its MoE experts plus a
+        // 512 MiB margin; the default mode preserves the previous behavior exactly.
+        {
+            const size_t d_r_elems = (size_t)T * WR * E;
+            const size_t d_r_bytes = d_r_elems * sizeof(float);
+            dR_stride_elems = d_r_elems;
+            if (dR_auto_pending) {
+                const size_t auto_margin = 512ull << 20;
+                bool keep_double = true;
+                size_t free_b[2] = {0, 0};
+                for (int s = 0; s < n_stages; ++s) {
+                    if (!switch_stage(s, err)) return false;
+                    size_t tot_b = 0;
+                    M5_CUDA_CHECK(cudaMemGetInfo(&free_b[s], &tot_b));
+                    const size_t experts_bytes = (size_t)stage_moe_layers[s] * (size_t)NE * expert_bytes;
+                    const size_t need = experts_bytes + auto_margin;
+                    if (free_b[s] < 2u * d_r_bytes || (free_b[s] - 2u * d_r_bytes) < need) {
+                        keep_double = false;
+                        break;
+                    }
+                }
+                dR_double = keep_double;
+                dR_auto_pending = false;
+                if (opts.verbose) {
+                    std::fprintf(stderr,
+                                 "[mistral5] d_R double buffer auto: %s (Issue #141 opt-in; Stage0 free=%.2f GiB Stage1 free=%.2f GiB)\n",
+                                 dR_double ? "ON" : "OFF (VRAM tight, reclaimed second buffer)",
+                                 (double)free_b[0] / (1024.0 * 1024.0 * 1024.0),
+                                 n_stages > 1 ? (double)free_b[1] / (1024.0 * 1024.0 * 1024.0) : 0.0);
+                }
+            }
+            for (int s = 0; s < n_stages; ++s) {
+                if (!switch_stage(s, err)) return false;
+                if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
+                stages[s].d_R_base = d_R;
+            }
+        }
+        if (!switch_stage(0, err)) return false;
+        base_ptrs = stages[0].ptrs;
 
         vram_slots = 0;
         for (int s = 0; s < n_stages; ++s) {

@@ -45,6 +45,7 @@ static void print_usage(const char* prog) {
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
         "  --gpipe-chunk <N>       Opt-in 2-GPU P2P GPipe prefill chunk (64..2048 multiple of 64; default 2048) (#111)\n"
         "  --split-lm-draft-partial Opt-in 2-GPU draft partial max/sum-exp merge, drops logits P2P copy (#140)\n"
+        "  --dr-double <m>         d_R double buffer mode: on|off|auto (default: on for 2-GPU P2P) (#141)\n"
         "  --draft-lmhead <m>      Draft-only MTP LMHead quantization: auto (default) | fp16 | int8 | mxfp4\n"
         "  --bench-runs <N>        Repeat full prefill+decode N times in one process (fresh state each)\n"
         "  --sweep-mtp-conf <csv>  Benchmark mtp_conf_threshold values in one loaded process\n"
@@ -231,6 +232,13 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--split-lm-draft-partial") opts.split_lm_draft_partial = true;
+        else if (a == "--dr-double") {
+            std::string v = need("--dr-double");
+            if (v == "on" || v == "1") opts.dr_double_mode = 1;
+            else if (v == "off" || v == "0") opts.dr_double_mode = 2;
+            else if (v == "auto") opts.dr_double_mode = 3;
+            else { std::fprintf(stderr, "invalid value for --dr-double: '%s' (on|off|auto)\n", v.c_str()); return 2; }
+        }
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {
             double v = 1.5;
