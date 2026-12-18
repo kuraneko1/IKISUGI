@@ -354,12 +354,43 @@ struct P2PAllReduceCtx {
         return true;
     }
 
+    bool check_capacity(int n_floats, const char* op, std::string& err) const {
+        if (n_floats < 0 || (size_t)n_floats > cap_floats) {
+            err = std::string("TP2 P2P ") + op + " payload " + std::to_string(n_floats) +
+                  " floats exceeds d_recv capacity " + std::to_string(cap_floats) +
+                  " (sized for T*max(E,LD)) (issue #160)";
+            return false;
+        }
+        return true;
+    }
+
     // Decode (T <= 8): zero-copy P2P spin-wait exact FP32 AllReduce (CUDA Graph safe!)
-    void launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream, int slot = 0) const {
+    bool launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream,
+                          int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce", err)) return false;
         kernels::p2p_allreduce_fp32_kernel<<<1u, 256u, 0, stream>>>(
             local_buf, d_recv[rank][slot], d_recv[rank ^ 1][slot],
             d_flag[rank], d_flag[rank ^ 1], d_seq[rank],
             d_done[rank], d_done[rank ^ 1], n_floats);
+        return true;
+    }
+
+    // Issue #94: split spin-wait allreduce into publish + wait-add so independent compute can
+    // be scheduled between the two kernels on the same (CUDA-Graph-safe) compute stream.
+    bool launch_spin_publish(int rank, const float* local_buf, int n_floats, cudaStream_t stream,
+                             int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce publish", err)) return false;
+        kernels::p2p_allreduce_publish_fp32_kernel<<<1u, 256u, 0, stream>>>(
+            local_buf, d_recv[rank ^ 1][slot], d_flag[rank ^ 1], d_seq[rank], d_done[rank], n_floats);
+        return true;
+    }
+
+    bool launch_spin_wait_add(int rank, float* local_buf, int n_floats, cudaStream_t stream,
+                              int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce wait_add", err)) return false;
+        kernels::p2p_allreduce_wait_add_fp32_kernel<<<1u, 256u, 0, stream>>>(
+            local_buf, d_recv[rank][slot], d_flag[rank], d_seq[rank], d_done[rank ^ 1], n_floats);
+        return true;
     }
 
     // Signals the peer (on its GPU) that this rank finished consuming its previous P2P exchange.
@@ -371,6 +402,7 @@ struct P2PAllReduceCtx {
     bool start_peer_copy(float* buf0, float* buf1, int n_floats, int slot,
                          cudaStream_t st0, cudaStream_t st1,
                          cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
+        if (!check_capacity(n_floats, "peer copy", err)) return false;
         const size_t bytes = (size_t)n_floats * sizeof(float);
         cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
@@ -391,6 +423,7 @@ struct P2PAllReduceCtx {
 
     bool finish_peer_add(float* buf0, float* buf1, int n_floats, int slot,
                          cudaStream_t st0, cudaStream_t st1, std::string& err) const {
+        if (!check_capacity(n_floats, "peer add", err)) return false;
         const uint32_t blk = (uint32_t)(((n_floats >> 2) + 255) / 256);
         cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
@@ -2904,6 +2937,12 @@ struct Mistral5Engine::Impl {
                 return false;
             }
             mtp.loaded = tp2->r[0].mtp.loaded;
+            stats.vram_expert_cache_bytes = tp2->mem_expert_bytes_per_gpu;
+            stats.vram_kv_state_bytes = tp2->mem_kv_state_bytes_per_gpu;
+            stats.vram_dense_bytes = tp2->mem_dense_workspace_bytes_per_gpu;
+            stats.vram_expert_slots = tp2->total_experts_loaded;
+            stats.total_experts = tp2->total_experts_loaded;
+            stats.ram_expert_bytes = 0;
             max_batch_T = 2 * Tp2Runner::kTpBatchT;
             n_stages = 1;
             p2p_ok = true;
@@ -4503,6 +4542,29 @@ struct Mistral5Engine::Impl {
 
     bool materialize_pending_front(std::string& err) {
         if (pending_ckpts.empty()) return true;
+        if (tp2) {
+            int prev_dev = 0;
+            M5_CUDA_CHECK(cudaGetDevice(&prev_dev));
+            for (auto& cp : pending_ckpts) {
+                for (int rk = 0; rk < 2; ++rk) {
+                    if (cp.ev_done[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventSynchronize(cp.ev_done[rk]));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_done[rk]));
+                        cp.ev_done[rk] = nullptr;
+                    }
+                    if (cp.ev_ready[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_ready[rk]));
+                        cp.ev_ready[rk] = nullptr;
+                    }
+                }
+                if (materialize) store_prefix_checkpoint(std::move(cp));
+            }
+            pending_ckpts.clear();
+            M5_CUDA_CHECK(cudaSetDevice(prev_dev));
+            return true;
+        }
         const int prev_stage = active_stage;
         for (int s = 0; s < n_stages; ++s) {
             if (pending_ckpts.front().ev_done[s]) {
@@ -4584,9 +4646,14 @@ struct Mistral5Engine::Impl {
         }
         if (mtp.loaded && !cp.mtp_h.alloc((size_t)cfg.dim, err)) return false;
         if (tp2) {
-            if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr, err)) return false;
-            store_prefix_checkpoint(std::move(cp));
+            if (!tp2->save_prefix_checkpoint(cp.gdp_blob.data(), mtp.loaded ? cp.mtp_h.data() : nullptr,
+                                             cp.ev_ready, cp.ev_done, err)) return false;
+            pending_ckpts.push_back(std::move(cp));
             last_ckpt_pos = pos;
+            // Keep the async pinned checkpoint ring bounded during long prompts (matches kMaxPrefixCkpts).
+            if (pending_ckpts.size() >= 8) {
+                if (!flush_pending_checkpoint(true, err)) return false;
+            }
             return true;
         }
         // Issue #130: gdp_live_base[s] is packed contiguously per stage, so save each stage with one
