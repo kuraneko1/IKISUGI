@@ -4234,7 +4234,9 @@ struct Mistral5Engine::Impl {
         const int KV_DIM = cfg.n_kv_heads * cfg.head_dim;
         const int IH = cfg.dsa_n_heads;
         const int ID = cfg.dsa_head_dim;
-        const uint32_t wr_tpb = 1024u; // E/4 = 768 <= 1024 -> single-pass register-resident WR+RMS!
+        // One float4 per thread covers E <= 4096; round to a full warp so block_sum keeps the
+        // same warp reduction tree (extra lanes contribute +0) and avoid idle warps at E=3072.
+        const uint32_t wr_tpb = std::min<uint32_t>(1024u, std::max<uint32_t>(32u, (((uint32_t)(E >> 2) + 31u) & ~31u)));
 
         const bool use_graph = (T == 1 && opts.use_cuda_graph && phase_borrowed == 0 && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
