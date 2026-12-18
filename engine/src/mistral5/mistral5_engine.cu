@@ -522,6 +522,13 @@ struct Mistral5Engine::Impl {
     int active_stage = 0;
     bool p2p_ok = false;
     cudaEvent_t ev_handoff_0 = nullptr;
+    cudaEvent_t ev_stage1_done = nullptr;      // GPipe (#53): GPU 1 finished reading stages[1].ptrs.d_R
+    bool stage1_r_busy = false;
+    cudaEvent_t ev_emb_done[2] = {nullptr, nullptr}; // GPipe (#53): GPU 0 finished H2D from h_emb_pin / h_emb_pin_alt
+    bool emb_buf_busy[2] = {false, false};
+    int emb_buf_idx = 0;
+    cudaEvent_t ev_mtp_emb_done = nullptr;     // GPipe (#53): GPU 1 finished H2D from h_mtp_emb_pin
+    bool mtp_emb_busy = false;
     float* h_handoff_R_pin = nullptr;
     std::vector<int> moe_stage;   // [n_moe_total] -> 0 or 1
     std::vector<int> gdp_stage;   // [n_gdp_layers] -> 0 or 1
@@ -607,6 +614,9 @@ struct Mistral5Engine::Impl {
         const size_t bytes = (size_t)T * (size_t)cfg.wr_count * (size_t)cfg.dim * sizeof(float);
         save_stage_state(0);
         if (p2p_ok) {
+            if (stage1_r_busy && ev_stage1_done) {
+                M5_CUDA_CHECK(cudaStreamWaitEvent(stages[0].stream, ev_stage1_done, 0));
+            }
             M5_CUDA_CHECK(cudaMemcpyPeerAsync(stages[1].ptrs.d_R, stages[1].gpu_id,
                                               stages[0].ptrs.d_R, stages[0].gpu_id,
                                               bytes, stages[0].stream));
@@ -690,6 +700,8 @@ struct Mistral5Engine::Impl {
 
     // Pinned host staging buffers for sub-microsecond Shortcut MoE CPU/GPU handoff
     float* h_emb_pin = nullptr;             // [T, E]
+    float* h_emb_pin_alt = nullptr;         // [kBaseBatchT, E] GPipe double-buffer (#53)
+    float* h_mtp_emb_pin = nullptr;         // [kBaseBatchT, E] dedicated MTP H2D buffer (#53)
     int32_t* h_top_idx_pin = nullptr;       // [T, 10]
     int32_t* h_top_slot_pin = nullptr;      // [T, 10]
     float* h_top_w_pin = nullptr;           // [T, 10]
@@ -791,6 +803,20 @@ struct Mistral5Engine::Impl {
         if (ev_handoff_0) {
             cudaSetDevice(stages[0].gpu_id);
             cudaEventDestroy(ev_handoff_0);
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_emb_done[i]) {
+                cudaSetDevice(stages[0].gpu_id);
+                cudaEventDestroy(ev_emb_done[i]);
+            }
+        }
+        if (ev_stage1_done) {
+            cudaSetDevice(stages[n_stages - 1].gpu_id);
+            cudaEventDestroy(ev_stage1_done);
+        }
+        if (ev_mtp_emb_done) {
+            cudaSetDevice(stages[n_stages - 1].gpu_id);
+            cudaEventDestroy(ev_mtp_emb_done);
         }
         for (int s = 0; s < n_stages; ++s) {
             cudaSetDevice(stages[s].gpu_id);
@@ -1664,6 +1690,8 @@ struct Mistral5Engine::Impl {
 
         // Pinned host buffers (shared across stages)
         if (!pin_alloc(h_emb_pin, (size_t)kMaxSlabT * E, err)) return false;
+        if (!pin_alloc(h_emb_pin_alt, (size_t)kBaseBatchT * E, err)) return false;
+        if (!pin_alloc(h_mtp_emb_pin, (size_t)kBaseBatchT * E, err)) return false;
         if (!pin_alloc(h_top_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         if (!pin_alloc(h_top_slot_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         if (!pin_alloc(h_top_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
@@ -1768,8 +1796,14 @@ struct Mistral5Engine::Impl {
             kernels::verify_init_kernel<<<1, 1, 0, stream>>>(d_verify_state);
             if (s == 0 && n_stages == 2) {
                 M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_handoff_0, cudaEventDisableTiming));
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_done[0], cudaEventDisableTiming));
+                M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_emb_done[1], cudaEventDisableTiming));
             }
             if (s == n_stages - 1) {
+                if (n_stages == 2) {
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage1_done, cudaEventDisableTiming));
+                    M5_CUDA_CHECK(cudaEventCreateWithFlags(&ev_mtp_emb_done, cudaEventDisableTiming));
+                }
                 logits_alloc_V = (opts.logits_chunk_vocab > 0 && opts.logits_chunk_vocab < cfg.vocab_size)
                     ? std::max(512, (opts.logits_chunk_vocab + 7) & ~7)
                     : cfg.vocab_size;
@@ -2128,6 +2162,10 @@ struct Mistral5Engine::Impl {
         pos_pub.store(0, std::memory_order_relaxed);
         mtp_pos = 0;
         prefix_valid = false;
+        stage1_r_busy = false;
+        emb_buf_busy[0] = false;
+        emb_buf_busy[1] = false;
+        mtp_emb_busy = false;
         std::string dummy_err;
         const int KV_DIM = cfg.n_kv_heads * cfg.head_dim;
         const int ID = cfg.dsa_head_dim;
@@ -2902,9 +2940,19 @@ struct Mistral5Engine::Impl {
         const int32_t* pos_dev = (use_graph || use_verify_graph) ? d_pos : nullptr;
 
         // 1. Lookup embeddings from Host RAM (or inject Pixtral Vision embeddings) -> upload [T, E] -> replicate across WR=3 streams.
+        const bool use_emb_pipe = (n_stages == 2 && p2p_ok && T <= kBaseBatchT && ev_emb_done[0] != nullptr);
+        const int emb_slot = use_emb_pipe ? emb_buf_idx : 0;
+        if (use_emb_pipe) {
+            if (emb_buf_busy[emb_slot]) {
+                M5_CUDA_CHECK(cudaEventSynchronize(ev_emb_done[emb_slot]));
+                emb_buf_busy[emb_slot] = false;
+            }
+            emb_buf_idx ^= 1;
+        }
+        float* emb_host_buf = (use_emb_pipe && emb_slot == 1) ? h_emb_pin_alt : h_emb_pin;
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
-            float* dst = h_emb_pin + (size_t)t * E;
+            float* dst = emb_host_buf + (size_t)t * E;
             if (img_embeds && img_cursor && id == cfg.image_token_id && *img_cursor < img_embed_count) {
                 std::memcpy(dst, img_embeds + (size_t)(*img_cursor) * E, (size_t)E * sizeof(float));
                 ++(*img_cursor);
@@ -2918,7 +2966,11 @@ struct Mistral5Engine::Impl {
                 }
             }
         }
-        M5_CUDA_CHECK(cudaMemcpyAsync(d_x, h_emb_pin, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaMemcpyAsync(d_x, emb_host_buf, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+        if (use_emb_pipe) {
+            M5_CUDA_CHECK(cudaEventRecord(ev_emb_done[emb_slot], stream));
+            emb_buf_busy[emb_slot] = true;
+        }
         if (!use_verify_graph) {
             dim3 grid((uint32_t)((E + 255) / 256), (uint32_t)T);
             kernels::embed_replicate_f32_kernel<<<grid, 256, 0, stream>>>(d_R, d_x, (uint32_t)T, (uint32_t)E, (uint32_t)WR);
@@ -3621,6 +3673,10 @@ struct Mistral5Engine::Impl {
                                               (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
+            stage1_r_busy = false;
+        } else if (n_stages == 2 && p2p_ok && ev_stage1_done != nullptr) {
+            M5_CUDA_CHECK(cudaEventRecord(ev_stage1_done, stages[1].stream));
+            stage1_r_busy = true;
         }
         return true;
     }
@@ -3648,18 +3704,28 @@ struct Mistral5Engine::Impl {
         const int mi = mtp.moe_idx;
 
         // 1. Upload token embeddings [T, E] -> concat(RMSNorm(e), RMSNorm(h)) -> mtp_linear -> d_mtp_res [T, E]
+        const bool use_mtp_buf = (n_stages == 2 && p2p_ok && T <= kBaseBatchT && h_mtp_emb_pin != nullptr && ev_mtp_emb_done != nullptr);
+        if (use_mtp_buf && mtp_emb_busy) {
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_mtp_emb_done));
+            mtp_emb_busy = false;
+        }
+        float* mtp_emb_host = use_mtp_buf ? h_mtp_emb_pin : h_emb_pin;
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
             const uint16_t* row = h_tok_embd_bf16.data() + (size_t)id * E;
-            float* dst = h_emb_pin + (size_t)t * E;
+            float* dst = mtp_emb_host + (size_t)t * E;
             if (tok_embd_is_f16) {
                 for (int d = 0; d < E; ++d) dst[d] = f16_bits_to_f32(row[d]);
             } else {
                 for (int d = 0; d < E; ++d) dst[d] = bf16_to_f32(row[d]);
             }
         }
-        M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, h_emb_pin, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+        M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_emb, mtp_emb_host, (size_t)T * E * sizeof(float), cudaMemcpyHostToDevice, stream));
+        if (use_mtp_buf) {
+            M5_CUDA_CHECK(cudaEventRecord(ev_mtp_emb_done, stream));
+            mtp_emb_busy = true;
+        }
 
         const bool mtp_need_dsa = (start_mtp_pos + T > cfg.dsa_top_k);
         const bool chunked_vocab = (logits_alloc_V > 0 && logits_alloc_V < cfg.vocab_size);
@@ -4282,8 +4348,10 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
         }
     }
 
-    // Prompt-adaptive large prefill slab (Issue #18): {1024, 4096, 8192} via Phase-Split VRAM elasticity
-    if (tokens.size() > (size_t)Impl::kBaseBatchT) {
+    // Prompt-adaptive large prefill slab (Issue #18): {1024, 4096, 8192} via Phase-Split VRAM elasticity.
+    // On 2-GPU P2P Layer-Split (#53), keep 1024-tok GPipe micro-batches so GPU 0 and GPU 1 execute concurrently!
+    const bool use_2gpu_gpipe = (impl_->n_stages == 2 && impl_->p2p_ok);
+    if (!use_2gpu_gpipe && tokens.size() > (size_t)Impl::kBaseBatchT) {
         int want_T = (tokens.size() <= 4096) ? (int)tokens.size() : std::min<int>(Impl::kMaxSlabT, (int)tokens.size());
         if (!impl_->enter_prefill_slab(want_T, err)) {
             if (nsys_prof) cudaProfilerStop();
