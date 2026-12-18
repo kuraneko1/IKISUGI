@@ -1022,7 +1022,10 @@ struct Mistral5Engine::Impl {
     bool ram_registered = false;
     int phase_backup_cap = 0;                // tail VRAM slots backed up in h_ram_experts for Phase-Split slab
     int phase_borrowed = 0;                  // currently borrowed tail VRAM slots during large-slab prefill
+    bool slab_eager_restore = false;         // opt-in STRATA_SLAB_RESTORE_EAGER=1 restores old eager slab exit
+    bool slab_stats = false;                 // opt-in STRATA_SLAB_STATS=1 prints borrowed/restored slot diagnostics
     std::vector<std::pair<int, int>> phase_tail_owner; // [phase_backup_cap] -> (mi, e)
+    std::vector<uint8_t> phase_slot_free;    // [phase_backup_cap] 1 = borrowed tail slot free for demand restore (#139)
     kernels::MoETile* d_moe_tiles[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     kernels::MoETile* h_moe_tiles_pin[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     __half* d_moe_x_f16 = nullptr;          // [T * K, LD] gathered FP16 latent inputs
@@ -2737,6 +2740,12 @@ struct Mistral5Engine::Impl {
             const char* ov = std::getenv("STRATA_MOE_MIXER_OVERLAP");
             moe_overlap_enabled = !(ov != nullptr && ov[0] == '0');
         }
+        {
+            const char* ev = std::getenv("STRATA_SLAB_RESTORE_EAGER");
+            slab_eager_restore = (ev != nullptr && ev[0] == '1');
+            const char* sv = std::getenv("STRATA_SLAB_STATS");
+            slab_stats = (sv != nullptr && sv[0] == '1');
+        }
         const bool request_alias_1gpu = []() {
             const char* v = std::getenv("STRATA_1GPU_ALIAS");
             return v != nullptr && std::atoi(v) != 0;
@@ -3920,6 +3929,7 @@ struct Mistral5Engine::Impl {
                 if (!switch_stage(s, err)) return false;
                 if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
                 stages[s].d_R_base = d_R;
+                stages[s].ptrs.d_R = d_R; // d_R is allocated after save_stage_state(); keep slab restore valid
             }
         }
         if (!switch_stage(0, err)) return false;
@@ -4050,6 +4060,7 @@ struct Mistral5Engine::Impl {
         // the host packer can emit SOA bytes directly (RAM/CPU experts stay AOS).
         mxfp4_soa_enabled = ((ram_slots == 0 || (n_stages == 2 && phase_backup_cap == 0)) && !opts.mxfp4_split_half);
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
+        phase_slot_free.assign((size_t)phase_backup_cap, 0);
         h_ram_experts.ensure((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
         h_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
         h_ram_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
@@ -4549,6 +4560,77 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
+    // Issue #139: lazy/demand restore of slab-borrowed tail experts. enter_prefill_slab marks the
+    // borrowed owners as RAM (backup copy in h_ram_experts[ram_slots+ti]) and the tail slots free.
+    // exit_prefill_slab leaves them RAM-mapped; each expert is copied back to its designated tail
+    // slot only when a router actually selects it.
+    bool sync_slot_table(std::string& err) {
+        std::vector<int32_t> flat((size_t)n_moe_total * cfg.n_experts);
+        for (int m = 0; m < n_moe_total; ++m) {
+            std::memcpy(flat.data() + (size_t)m * cfg.n_experts,
+                        h_slot_of[(size_t)m].data(), (size_t)cfg.n_experts * sizeof(int32_t));
+        }
+        M5_CUDA_CHECK(cudaMemcpy(d_slot_of, flat.data(), flat.size() * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice));
+        return true;
+    }
+
+    bool try_restore_phase_expert(int mi, int e, bool& restored, std::string& err) {
+        restored = false;
+        // While a slab is active the borrowed tail slots are live activation workspace: never
+        // restore into them during prefill; only demand-restore after exit_prefill_slab.
+        if (phase_backup_cap <= 0 || n_stages > 1 || phase_borrowed > 0) return true;
+        if (mi < 0 || mi >= n_moe_total || e < 0 || e >= cfg.n_experts) return true;
+        if (h_slot_of[(size_t)mi][(size_t)e] >= 0) return true;
+        const int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
+        if (rslot < ram_slots || rslot >= ram_slots + phase_backup_cap) return true;
+        const int ti = rslot - ram_slots;
+        if (ti < 0 || ti >= (int)phase_slot_free.size() || !phase_slot_free[(size_t)ti]) return true;
+        const int tail_start = vram_slots - phase_backup_cap;
+        const int vslot = tail_start + ti;
+        const auto ts0 = std::chrono::steady_clock::now();
+        M5_CUDA_CHECK(cudaMemcpy(d_expert_cache + (size_t)vslot * expert_bytes,
+                                 h_ram_experts.data() + (size_t)rslot * expert_bytes,
+                                 expert_bytes, cudaMemcpyHostToDevice));
+        if (slab_stats) {
+            const double us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - ts0).count();
+            std::fprintf(stderr, "[slab] demand_restore slot=%d expert=%d/%d bytes=%zu us=%.1f\n",
+                         vslot, mi, e, expert_bytes, us);
+        }
+        phase_slot_free[(size_t)ti] = 0;
+        h_slot_of[(size_t)mi][(size_t)e] = vslot;
+        h_ram_slot_of[(size_t)mi][(size_t)e] = -1;
+        restored = true;
+        return true;
+    }
+
+    bool restore_all_free_phase_slots(std::string& err) {
+        if (phase_backup_cap <= 0 || phase_borrowed > 0) return true;
+        bool any = false;
+        const int tail_start = vram_slots - phase_backup_cap;
+        for (int ti = 0; ti < phase_backup_cap; ++ti) {
+            if (!phase_slot_free[(size_t)ti]) continue;
+            auto [mi, e] = phase_tail_owner[(size_t)ti];
+            if (mi < 0 || e < 0) { phase_slot_free[(size_t)ti] = 0; any = true; continue; }
+            const int rslot = ram_slots + ti;
+            const int vslot = tail_start + ti;
+            if (h_ram_slot_of[(size_t)mi][(size_t)e] != rslot || h_slot_of[(size_t)mi][(size_t)e] >= 0) {
+                phase_slot_free[(size_t)ti] = 0;
+                continue;
+            }
+            M5_CUDA_CHECK(cudaMemcpy(d_expert_cache + (size_t)vslot * expert_bytes,
+                                     h_ram_experts.data() + (size_t)rslot * expert_bytes,
+                                     expert_bytes, cudaMemcpyHostToDevice));
+            h_slot_of[(size_t)mi][(size_t)e] = vslot;
+            h_ram_slot_of[(size_t)mi][(size_t)e] = -1;
+            phase_slot_free[(size_t)ti] = 0;
+            any = true;
+        }
+        if (any) return sync_slot_table(err);
+        return true;
+    }
+
     // Phase-Split VRAM Elasticity (Issue #18): temporarily borrow tail slots of d_expert_cache
     // to form a contiguous 4096- or 8192-token prefill slab with ZERO cudaMalloc and ZERO OOM risk!
     bool enter_prefill_slab(int target_T, std::string& err) {
@@ -4609,6 +4691,12 @@ struct Mistral5Engine::Impl {
             if (need_slots > phase_backup_cap) return true; // stay on base 1024 slab
         }
 
+        if (slab_stats) {
+            std::fprintf(stderr, "[slab] enter T=%d borrowed_slots=%d bytes=%zu (%.2f MiB) free_before=%d\n",
+                         target_T, need_slots, (size_t)need_slots * expert_bytes,
+                         (double)((size_t)need_slots * expert_bytes) / (1024.0 * 1024.0),
+                         (int)std::count(phase_slot_free.begin(), phase_slot_free.end(), (uint8_t)1));
+        }
         // Decode/verify CUDA graphs embed the base workspace pointers. Finish any in-flight
         // graph work and destroy them before swapping workspaces into the borrowed arena.
         M5_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4620,6 +4708,7 @@ struct Mistral5Engine::Impl {
         const int borrow_start = vram_slots - need_slots;
         for (int s = borrow_start; s < vram_slots; ++s) {
             int ti = s - tail_start;
+            if (ti >= 0 && ti < (int)phase_slot_free.size()) phase_slot_free[(size_t)ti] = 1;
             auto [mi, e] = phase_tail_owner[(size_t)ti];
             if (mi >= 0 && e >= 0) {
                 h_slot_of[(size_t)mi][(size_t)e] = -1;
@@ -4699,7 +4788,7 @@ struct Mistral5Engine::Impl {
         // Graphs captured with slab pointers must not survive restoration of the base pointers.
         decode_graphs.destroy();
 
-        // Restore base 1024-tok pointers
+        // Restore base workspace pointers (d_R is restored from base_ptrs.d_R fixed at load).
         d_R = base_ptrs.d_R; d_x = base_ptrs.d_x; d_rx = base_ptrs.d_rx;
         d_sx = base_ptrs.d_sx; d_u = base_ptrs.d_u; d_u2 = base_ptrs.d_u2;
         d_q = base_ptrs.d_q; d_k = base_ptrs.d_k; d_v = base_ptrs.d_v;
@@ -4722,40 +4811,52 @@ struct Mistral5Engine::Impl {
         d_mtp_res = base_ptrs.d_mtp_res;
         max_batch_T = kBaseBatchT;
 
-        // Restore borrowed experts back into d_expert_cache tail via 3-buffer staging ring
-        const int tail_start = vram_slots - phase_backup_cap;
-        const int borrow_start = vram_slots - phase_borrowed;
-        int n_waves = (phase_borrowed + kPpStageSlots - 1) / kPpStageSlots;
-        for (int w = 0; w < n_waves; ++w) {
-            int s0 = borrow_start + w * kPpStageSlots;
-            int cnt = std::min(kPpStageSlots, vram_slots - s0);
-            int b = w % kPpStageBufs;
-            if (w >= kPpStageBufs) M5_CUDA_CHECK(cudaEventSynchronize(ev_pp_copy[b]));
-            for (int i = 0; i < cnt; ++i) {
-                int ti = (s0 + i) - tail_start;
-                h_wave_slots[(size_t)i] = ram_slots + ti;
+        if (slab_eager_restore) {
+            // Opt-in legacy behavior: restore every borrowed slot eagerly via 3-buffer staging ring.
+            const int tail_start = vram_slots - phase_backup_cap;
+            const int borrow_start = vram_slots - phase_borrowed;
+            int n_waves = (phase_borrowed + kPpStageSlots - 1) / kPpStageSlots;
+            for (int w = 0; w < n_waves; ++w) {
+                int s0 = borrow_start + w * kPpStageSlots;
+                int cnt = std::min(kPpStageSlots, vram_slots - s0);
+                int b = w % kPpStageBufs;
+                if (w >= kPpStageBufs) M5_CUDA_CHECK(cudaEventSynchronize(ev_pp_copy[b]));
+                for (int i = 0; i < cnt; ++i) {
+                    int ti = (s0 + i) - tail_start;
+                    h_wave_slots[(size_t)i] = ram_slots + ti;
+                }
+                wave_copy_pool->copy_wave(h_ram_experts.data(), h_pp_stage_pin[b], h_wave_slots.data(), cnt, expert_bytes);
+                M5_CUDA_CHECK(cudaMemcpyAsync(d_expert_cache + (size_t)s0 * expert_bytes,
+                                              h_pp_stage_pin[b], (size_t)cnt * expert_bytes,
+                                              cudaMemcpyHostToDevice, copy_stream));
+                M5_CUDA_CHECK(cudaEventRecord(ev_pp_copy[b], copy_stream));
             }
-            wave_copy_pool->copy_wave(h_ram_experts.data(), h_pp_stage_pin[b], h_wave_slots.data(), cnt, expert_bytes);
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_expert_cache + (size_t)s0 * expert_bytes,
-                                          h_pp_stage_pin[b], (size_t)cnt * expert_bytes,
-                                          cudaMemcpyHostToDevice, copy_stream));
-            M5_CUDA_CHECK(cudaEventRecord(ev_pp_copy[b], copy_stream));
-        }
-        M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-        for (int s = borrow_start; s < vram_slots; ++s) {
-            int ti = s - tail_start;
-            auto [mi, e] = phase_tail_owner[(size_t)ti];
-            if (mi >= 0 && e >= 0) {
-                h_slot_of[(size_t)mi][(size_t)e] = s;
-                h_ram_slot_of[(size_t)mi][(size_t)e] = -1;
+            M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+            for (int s = borrow_start; s < vram_slots; ++s) {
+                int ti = s - tail_start;
+                if (ti >= 0 && ti < (int)phase_slot_free.size()) phase_slot_free[(size_t)ti] = 0;
+                auto [mi, e] = phase_tail_owner[(size_t)ti];
+                if (mi >= 0 && e >= 0) {
+                    h_slot_of[(size_t)mi][(size_t)e] = s;
+                    h_ram_slot_of[(size_t)mi][(size_t)e] = -1;
+                }
             }
+            std::vector<int32_t> flat((size_t)n_moe_total * cfg.n_experts);
+            for (int m = 0; m < n_moe_total; ++m) {
+                std::memcpy(flat.data() + (size_t)m * cfg.n_experts, h_slot_of[(size_t)m].data(),
+                            (size_t)cfg.n_experts * sizeof(int32_t));
+            }
+            M5_CUDA_CHECK(cudaMemcpy(d_slot_of, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         }
+        if (slab_stats) {
+            std::fprintf(stderr, "[slab] exit borrowed_slots=%d mode=%s free_after=%d\n",
+                         phase_borrowed, slab_eager_restore ? "eager" : "lazy",
+                         (int)std::count(phase_slot_free.begin(), phase_slot_free.end(), (uint8_t)1));
+        }
+        // Default lazy path: enter_prefill_slab already marked borrowed owners h_slot_of=-1 /
+        // h_ram_slot_of=ram_slots+ti and synced d_slot_of; tail slots remain free in
+        // phase_slot_free for try_restore_phase_expert() on first real use.
         phase_borrowed = 0;
-        std::vector<int32_t> flat((size_t)n_moe_total * cfg.n_experts);
-        for (int m = 0; m < n_moe_total; ++m) {
-            std::memcpy(flat.data() + (size_t)m * cfg.n_experts, h_slot_of[(size_t)m].data(), (size_t)cfg.n_experts * sizeof(int32_t));
-        }
-        M5_CUDA_CHECK(cudaMemcpy(d_slot_of, flat.data(), flat.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         return true;
     }
 
@@ -5124,6 +5225,19 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaMemcpyAsync(h_top_idx_pin, top_idx_in, (size_t)n_pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, top_w_in, (size_t)n_pairs * sizeof(float), cudaMemcpyDeviceToHost, stream));
             M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        if (phase_backup_cap > 0) {
+            bool restored_any = false;
+            for (int tk = 0; tk < n_pairs; ++tk) {
+                int e = h_top_idx_pin[tk];
+                if (e < 0 || e >= NE) continue;
+                if (h_slot_of[(size_t)mi][(size_t)e] >= 0) continue;
+                bool did = false;
+                if (!try_restore_phase_expert(mi, e, did, err)) return false;
+                if (did) restored_any = true;
+            }
+            if (restored_any && !sync_slot_table(err)) return false;
         }
 
         {
@@ -6285,6 +6399,25 @@ struct Mistral5Engine::Impl {
                 }
                 if (need_cpu_moe) {
                     M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (phase_backup_cap > 0) {
+                        bool restored_any = false;
+                        for (int tk = 0; tk < T * K; ++tk) {
+                            if (h_top_slot_pin[tk] >= 0) continue;
+                            int e = h_top_idx_pin[tk];
+                            if (e < 0 || e >= NE) continue;
+                            bool did = false;
+                            if (!try_restore_phase_expert(mi, e, did, err)) return false;
+                            if (did) restored_any = true;
+                            int vs = h_slot_of[(size_t)mi][(size_t)e];
+                            if (vs >= 0) h_top_slot_pin[tk] = vs;
+                        }
+                        if (restored_any) {
+                            if (!sync_slot_table(err)) return false;
+                            M5_CUDA_CHECK(cudaMemcpyAsync(d_top_slot, h_top_slot_pin,
+                                                          (size_t)T * K * sizeof(int32_t),
+                                                          cudaMemcpyHostToDevice, stream));
+                        }
+                    }
                 }
             }
 
@@ -7034,6 +7167,25 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaMemcpyAsync(h_top_w_pin, d_top_w, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 M5_CUDA_CHECK(cudaMemcpyAsync(h_latent_pin, d_latent, (size_t)T * LD * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (phase_backup_cap > 0) {
+                    bool restored_any = false;
+                    for (int tk = 0; tk < T * K; ++tk) {
+                        if (h_top_slot_pin[tk] >= 0) continue;
+                        int e = h_top_idx_pin[tk];
+                        if (e < 0 || e >= NE) continue;
+                        bool did = false;
+                        if (!try_restore_phase_expert(mi, e, did, err)) return false;
+                        if (did) restored_any = true;
+                        int vs = h_slot_of[(size_t)mi][(size_t)e];
+                        if (vs >= 0) h_top_slot_pin[tk] = vs;
+                    }
+                    if (restored_any) {
+                        if (!sync_slot_table(err)) return false;
+                        M5_CUDA_CHECK(cudaMemcpyAsync(d_top_slot, h_top_slot_pin,
+                                                      (size_t)T * K * sizeof(int32_t),
+                                                      cudaMemcpyHostToDevice, stream));
+                    }
+                }
 
                 cpu_jobs.clear();
                 uint64_t hit_inc = 0, miss_inc = 0;
@@ -7426,6 +7578,10 @@ struct Mistral5Engine::Impl {
 
     int rebalance_expert_cache() {
         if (n_stages > 1 || vram_slots <= 0 || ram_slots <= 0) return 0;
+        {
+            std::string rerr;
+            if (!restore_all_free_phase_slots(rerr)) return 0;
+        }
         const int NE = cfg.n_experts;
         const int total = n_moe_total * NE;
         std::vector<uint32_t> hits((size_t)total);
@@ -7442,11 +7598,17 @@ struct Mistral5Engine::Impl {
 
         std::vector<int> to_promote;
         std::vector<int> to_evict;
+        const int tail_reserved_start = (phase_backup_cap > 0) ? (vram_slots - phase_backup_cap) : vram_slots;
         for (int idx = 0; idx < total; ++idx) {
             int m = idx / NE, e = idx % NE;
             bool in_vram = h_slot_of[(size_t)m][(size_t)e] >= 0;
             if (want_vram[(size_t)idx] && !in_vram) to_promote.push_back(idx);
-            else if (!want_vram[(size_t)idx] && in_vram) to_evict.push_back(idx);
+            else if (!want_vram[(size_t)idx] && in_vram) {
+                // Reserve tail slab-backup slots for their phase_tail_owner experts so a later
+                // Phase-Split slab can always borrow/restore them from their immutable host backup.
+                if (h_slot_of[(size_t)m][(size_t)e] >= tail_reserved_start) continue;
+                to_evict.push_back(idx);
+            }
         }
         int swaps = (int)std::min(to_promote.size(), to_evict.size());
         if (swaps == 0) return 0;
