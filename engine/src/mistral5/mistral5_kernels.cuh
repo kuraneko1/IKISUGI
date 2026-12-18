@@ -3944,13 +3944,23 @@ mxfp4_moe_grouped_m8n8k4_kernel(
         for (int kb0 = 0; kb0 < nb_k; kb0 += 8) {
             const int n_sub = (nb_k - kb0 < 8) ? (nb_k - kb0) : 8;
             // 1. 100% COALESCED warp-per-row HBM2 load of 8 SOA blocks (128B quants + 8B scales) + preload sA[0]
-            #pragma unroll
-            for (int ri = 0; ri < 16; ++ri) {
-                const int r = warp * 16 + ri;
-                const bool row_ok = (n0 + r < N);
-                const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
-                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+            if (n0 + 128 <= N) {
+                #pragma unroll
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp * 16 + ri;
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = __ldg(sc_base + blk_off + (uint64_t)lane);
+                }
+            } else {
+                #pragma unroll
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp * 16 + ri;
+                    const bool row_ok = (n0 + r < N);
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+                }
             }
             if (ar < m_valid) {
                 const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K + (uint64_t)(kb0 << 5) + ac4;
@@ -4078,13 +4088,23 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
 
         for (int kb0 = 0; kb0 < nb_k; kb0 += 4) {
             const int n_sub = (nb_k - kb0 < 4) ? (nb_k - kb0) : 4;
-            #pragma unroll
-            for (int ri = 0; ri < 16; ++ri) {
-                const int r = warp * 32 + ri * 2 + l_row;
-                const bool row_ok = (n0 + r < N);
-                const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (l_col < n_sub * 4) sRaw[r][l_col] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)l_col) : 0u;
-                if (l_col < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][16])[l_col] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)l_col) : 0u;
+            if (n0 + 128 <= N) {
+                #pragma unroll
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp * 32 + ri * 2 + l_row;
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (l_col < n_sub * 4) sRaw[r][l_col] = __ldg(q32_base + blk_off * 4ull + (uint64_t)l_col);
+                    if (l_col < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][16])[l_col] = __ldg(sc_base + blk_off + (uint64_t)l_col);
+                }
+            } else {
+                #pragma unroll
+                for (int ri = 0; ri < 16; ++ri) {
+                    const int r = warp * 32 + ri * 2 + l_row;
+                    const bool row_ok = (n0 + r < N);
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (l_col < n_sub * 4) sRaw[r][l_col] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)l_col) : 0u;
+                    if (l_col < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][16])[l_col] = row_ok ? __ldg(sc_base + blk_off + (uint64_t)l_col) : 0u;
+                }
             }
             if (ar < m_valid) {
                 const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K + (uint64_t)(kb0 << 5) + ac4;
@@ -4214,14 +4234,24 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
         }
         for (int kb0 = 0; kb0 < nb_k; kb0 += 8) {
             const int n_sub = (nb_k - kb0 < 8) ? (nb_k - kb0) : 8;
-            #pragma unroll
-            for (int ri = 0; ri < 32; ++ri) {
-                const int r = warp * 32 + ri;
-                const bool row_ok = (n0 + r < N);
-                const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
-                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
-                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
-                    row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+            if (n0 + 128 <= N) {
+                #pragma unroll
+                for (int ri = 0; ri < 32; ++ri) {
+                    const int r = warp * 32 + ri;
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = __ldg(q32_base + blk_off * 4ull + (uint64_t)lane);
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] = __ldg(sc_base + blk_off + (uint64_t)lane);
+                }
+            } else {
+                #pragma unroll
+                for (int ri = 0; ri < 32; ++ri) {
+                    const int r = warp * 32 + ri;
+                    const bool row_ok = (n0 + r < N);
+                    const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                    if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
+                    if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
+                        row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+                }
             }
             #pragma unroll
             for (int g = 0; g < MG; ++g) {
