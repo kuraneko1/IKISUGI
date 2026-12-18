@@ -917,7 +917,8 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "GET" && path == "/metrics") {
-            auto s = engine.stats();
+            // Host-only stats: avoid CUDA verify-state readback while generation may be running.
+            auto s = engine.stats(false);
             uint64_t tot = s.expert_hits + s.expert_misses;
             double hit = tot ? (100.0 * (double)s.expert_hits / (double)tot) : 0.0;
             double dtps = s.decode_ms > 0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0;
@@ -936,7 +937,7 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "GET" && path == "/api/stats") {
-            auto s = engine.stats();
+            auto s = engine.stats(false);
             uint64_t tot = s.expert_hits + s.expert_misses;
             double hit = tot ? (100.0 * (double)s.expert_hits / (double)tot) : 0.0;
             double dtps = s.decode_ms > 0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0;

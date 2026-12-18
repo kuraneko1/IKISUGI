@@ -6754,13 +6754,13 @@ std::vector<int32_t> Mistral5Engine::encode(const std::string& text, bool add_bo
 std::string Mistral5Engine::decode(const std::vector<int32_t>& ids) const { return impl_->tokenizer.decode(ids); }
 std::string Mistral5Engine::decode_token(int32_t id) const { return impl_->tokenizer.decode_token(id); }
 const Mistral5Config& Mistral5Engine::config() const { return impl_->cfg; }
-Mistral5Stats Mistral5Engine::stats() const {
+Mistral5Stats Mistral5Engine::stats(bool include_gpu_verify) const {
     Mistral5Stats out;
     {
         std::lock_guard<std::mutex> lk(impl_->stats_mu);
         out = impl_->stats;
     }
-    if (impl_->opts.enable_gpu_verify || impl_->opts.use_scaled_f16) {
+    if (include_gpu_verify && (impl_->opts.enable_gpu_verify || impl_->opts.use_scaled_f16)) {
         Mistral5VerifyState merged{};
         uint32_t max_bits = 0u;
         int prev_dev = 0;
