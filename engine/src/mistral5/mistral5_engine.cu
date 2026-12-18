@@ -3443,7 +3443,6 @@ struct Mistral5Engine::Impl {
                   std::to_string(stats.ram_expert_bytes >> 30) + " GiB); check V100 free VRAM.";
             return false;
         }
-        st.advise_dontneed();
         // Phase-Split tail backup only needed in single-GPU mode when experts overflow to Host RAM
         phase_backup_cap = (n_stages == 1 && ram_slots > 0) ? std::min(vram_slots / 3, 1200) : 0;
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
@@ -3601,8 +3600,6 @@ struct Mistral5Engine::Impl {
                 if (!io_ok.load()) { err = "GGUF read_tensor failed for RAM experts layer " + std::to_string(m); return false; }
             }
             M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-            if (use_gguf) gguf_reader.advise_dontneed();
-            else st.advise_dontneed();
             return true;
         };
 
@@ -3613,7 +3610,10 @@ struct Mistral5Engine::Impl {
         if (mtp.loaded) {
             if (!load_moe_layer_experts(mtp.moe_idx, "mtp_layers.0")) return false;
         }
-        st.advise_dontneed();
+        // Drop page cache once after every weight has been consumed (never per MoE layer:
+        // per-layer DONTNEED discarded readahead pages needed by the following layers).
+        if (use_gguf) gguf_reader.advise_dontneed();
+        else st.advise_dontneed();
 
         // Load-time GPU SOA repack (Issue #45): converts 17B AOS -> 16B-aligned uint4 quants + uint8_t scales (+0B VRAM, ~55ms!)
         // Safe on 2-GPU even when ram_slots > 0 (e.g. 1M ctx where only MTP mi=28 spills to RAM):

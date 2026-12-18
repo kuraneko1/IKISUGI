@@ -557,6 +557,9 @@ public:
             if (st.st_size < 8) { ::close(fd); err = "truncated safetensors " + files[si]; return false; }
             void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (p == MAP_FAILED) { ::close(fd); err = "mmap failed " + files[si]; return false; }
+            // We walk each shard sequentially (layer by layer) during load.
+            (void)madvise(p, (size_t)st.st_size, MADV_SEQUENTIAL);
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
             shards_.push_back({files[si], fd, p, (size_t)st.st_size});
 
             uint64_t hlen = 0;
