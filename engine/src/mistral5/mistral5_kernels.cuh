@@ -7925,14 +7925,36 @@ __global__ void dsa_splitkv_merge_global_topk_kernel(
     __syncthreads();
 
     const uint16_t thresh = (uint16_t)((hi_bin << 8) | s_lo_bin);
-    uint32_t peq = 0u;
-    for (uint32_t i = tid; i < K_top; i += blockDim.x) {
-        int32_t sl = ms[i];
-        if (sl >= 0 && f16_ord(__half_as_ushort(msc[i])) > thresh) {
-            uint32_t po = atomicAdd(&s_out_cnt, 1u);
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    __shared__ uint32_t s_wcnt[8];
+
+    auto emit_deterministic = [&](bool take, int32_t sl, uint32_t max_add) {
+        uint32_t m = __ballot_sync(0xffffffffu, take);
+        if (lane == 0u) s_wcnt[warp] = __popc(m);
+        __syncthreads();
+        uint32_t w_off = 0u;
+        for (uint32_t w = 0u; w < warp; ++w) w_off += s_wcnt[w];
+        uint32_t tot = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_wcnt[w];
+        uint32_t my_idx = w_off + __popc(m & lane_mask);
+        if (take && my_idx < max_add) {
+            uint32_t po = s_out_cnt + my_idx;
             if (po < K_top) os[po] = sl;
         }
-        if (rank == 1u) {
+        __syncthreads();
+        if (tid == 0u) s_out_cnt += (tot < max_add ? tot : max_add);
+        __syncthreads();
+    };
+
+    uint32_t peq = 0u;
+    for (uint32_t base = 0u; base < K_top; base += 256u) {
+        uint32_t i = base + tid;
+        int32_t sl = (i < K_top) ? ms[i] : -1;
+        bool take = (sl >= 0 && f16_ord(__half_as_ushort(msc[i])) > thresh);
+        emit_deterministic(take, sl, K_top);
+        if (i < K_top && rank == 1u) {
             uint16_t pb = __half_as_ushort(psc[i]);
             if (pb != __half_as_ushort(__float2half_rn(-65504.0f)) && f16_ord(pb) == thresh) ++peq;
         }
@@ -7942,19 +7964,16 @@ __global__ void dsa_splitkv_merge_global_topk_kernel(
 
     // Exact tie-break budget: rank 0 takes up to s_eq_need; rank 1 takes remaining (s_eq_need - peer_eq) -> exact K_top total!
     const uint32_t eq_budget = (rank == 0u) ? s_eq_need : ((s_eq_need > s_peer_eq) ? (s_eq_need - s_peer_eq) : 0u);
-    __shared__ uint32_t s_eq_taken;
-    if (tid == 0u) s_eq_taken = 0u;
-    __syncthreads();
     if (eq_budget > 0u) {
-        for (uint32_t i = tid; i < K_top; i += blockDim.x) {
-            int32_t sl = ms[i];
-            if (sl >= 0 && f16_ord(__half_as_ushort(msc[i])) == thresh) {
-                uint32_t et = atomicAdd(&s_eq_taken, 1u);
-                if (et < eq_budget) {
-                    uint32_t po = atomicAdd(&s_out_cnt, 1u);
-                    if (po < K_top) os[po] = sl;
-                }
-            }
+        uint32_t eq_rem = eq_budget;
+        for (uint32_t base = 0u; base < K_top && eq_rem > 0u; base += 256u) {
+            uint32_t i = base + tid;
+            int32_t sl = (i < K_top) ? ms[i] : -1;
+            bool take = (sl >= 0 && f16_ord(__half_as_ushort(msc[i])) == thresh);
+            uint32_t before = s_out_cnt;
+            emit_deterministic(take, sl, eq_rem);
+            uint32_t added = s_out_cnt - before;
+            eq_rem = (eq_rem > added) ? (eq_rem - added) : 0u;
         }
     }
     __syncthreads();

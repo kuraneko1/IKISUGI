@@ -28,6 +28,8 @@ struct Tp2Rank {
     int sm_count = 80;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
+    cudaEvent_t ev_mqa_ready = nullptr;
+    cudaEvent_t ev_mqa_copied = nullptr;
     cublasHandle_t cublas = nullptr;
     std::vector<void*> gpu_allocs;
 
@@ -55,13 +57,20 @@ struct Tp2Rank {
     std::vector<int8_t*> kv_k_q8, kv_v_q8, dsa_k_q8;
     std::vector<__half*> kv_k_s, kv_v_s, dsa_k_s;
 
-    // Work buffers (sized for kTpBatchT = 512)
+    // Work buffers (sized for kTpBatchT = 1024; *_mb[0] aliases d_* for zero-overhead Decode/Graph, *_mb[1] enables Ping-Pong #70)
     float* d_R = nullptr;               // [T, WR, E]
     float* d_x = nullptr;               // [T, E]
     float* d_rx = nullptr;              // [T, E]
     float* d_sx = nullptr;              // [T, E]
     float* d_u = nullptr;               // [T, E]
     float* d_u2 = nullptr;              // [T, E]
+    float* d_R_mb[2] = {nullptr, nullptr};
+    float* d_x_mb[2] = {nullptr, nullptr};
+    float* d_rx_mb[2] = {nullptr, nullptr};
+    float* d_sx_mb[2] = {nullptr, nullptr};
+    float* d_u_mb[2] = {nullptr, nullptr};
+    float* d_u2_mb[2] = {nullptr, nullptr};
+    float* d_routed_lat_mb[2] = {nullptr, nullptr};
     float* d_q = nullptr;               // [T, max(Q_DIM, QK_DIM_loc)]
     float* d_k = nullptr;               // [T, NH * QK_DIM_loc]
     float* d_v = nullptr;               // [T, NH * V_DIM_loc]
@@ -163,13 +172,15 @@ struct Tp2Rank {
         for (void* p : gpu_allocs) if (p) cudaFree(p);
         gpu_allocs.clear();
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        if (ev_mqa_ready) { cudaEventDestroy(ev_mqa_ready); ev_mqa_ready = nullptr; }
+        if (ev_mqa_copied) { cudaEventDestroy(ev_mqa_copied); ev_mqa_copied = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     }
 };
 
 struct Tp2Runner {
-    static constexpr int kTpBatchT = 512;       // Micro-batch T=512 (ideal for Ping-Pong & VRAM)
+    static constexpr int kTpBatchT = 1024;      // Micro-batch T=1024 (2x1024=2048 Ping-Pong Prefill #70)
     static constexpr int kMaxMoETiles = 32768;
     static constexpr int kDsaBatch = 16;
 
@@ -357,6 +368,8 @@ struct Tp2Runner {
             cudaGetLastError();
             if (cudaStreamCreate(&r[i].stream) != cudaSuccess ||
                 cudaStreamCreate(&r[i].copy_stream) != cudaSuccess ||
+                cudaEventCreateWithFlags(&r[i].ev_mqa_ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&r[i].ev_mqa_copied, cudaEventDisableTiming) != cudaSuccess ||
                 cublasCreate(&r[i].cublas) != CUBLAS_STATUS_SUCCESS) {
                 err = "TP2 stream/cublas init failed"; return false;
             }
@@ -539,13 +552,22 @@ struct Tp2Runner {
                 if (!x.alloc(x.dsa_k_q8[i], (size_t)max_ctx_loc * ID, err)) return false;
                 if (!x.alloc(x.dsa_k_s[i], (size_t)max_ctx_loc * (ID / 32), err)) return false;
             }
-            // Work buffers
+            // Work buffers (mb[0] aliases d_*, mb[1] enables Dual-Microbatch Ping-Pong #70)
             if (!x.alloc(x.d_R, (size_t)T * WR * E, err)) return false;
             if (!x.alloc(x.d_x, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_rx, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_sx, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_u, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_u2, (size_t)T * E, err)) return false;
+            x.d_R_mb[0] = x.d_R; x.d_x_mb[0] = x.d_x; x.d_rx_mb[0] = x.d_rx;
+            x.d_sx_mb[0] = x.d_sx; x.d_u_mb[0] = x.d_u; x.d_u2_mb[0] = x.d_u2;
+            if (!x.alloc(x.d_R_mb[1], (size_t)T * WR * E, err)) return false;
+            if (!x.alloc(x.d_x_mb[1], (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_rx_mb[1], (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_sx_mb[1], (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_u_mb[1], (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_u2_mb[1], (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_routed_lat_mb[1], (size_t)T * LD, err)) return false;
             if (!x.alloc(x.d_q, (size_t)T * std::max(Q_DIM, QK_DIM_loc), err)) return false;
             if (!x.alloc(x.d_k, (size_t)T * (NH * QK_DIM_loc), err)) return false;
             if (!x.alloc(x.d_v, (size_t)T * (NH * V_DIM_loc), err)) return false;
@@ -581,6 +603,7 @@ struct Tp2Runner {
             if (!x.alloc(x.d_top_w, (size_t)T * K, err)) return false;
             if (!x.alloc(x.d_latent, (size_t)T * LD, err)) return false;
             if (!x.alloc(x.d_routed_lat, (size_t)T * LD, err)) return false;
+            x.d_routed_lat_mb[0] = x.d_routed_lat;
             if (!x.alloc(x.d_routed_lat_n, (size_t)T * LD, err)) return false;
             if (!x.alloc(x.d_x_f16, (size_t)T * std::max({E, Q_DIM, FD_loc, 2 * E}), err)) return false;
             if (!x.alloc(x.d_moe_x_f16, (size_t)T * K * LD, err)) return false;
@@ -594,7 +617,7 @@ struct Tp2Runner {
             for (int ts = 0; ts < 4; ++ts) {
                 if (!x.alloc(x.d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
             }
-            if (!x.alloc(x.d_mtp_h, (size_t)T * E, err)) return false;
+            if (!x.alloc(x.d_mtp_h, (size_t)(2 * T) * E, err)) return false;
             if (!x.alloc(x.d_mtp_h_next, (size_t)E, err)) return false;
             if (!x.alloc(x.d_mtp_emb, (size_t)T * E, err)) return false;
             if (!x.alloc(x.d_mtp_cat, (size_t)T * 2 * E, err)) return false;
@@ -848,7 +871,7 @@ struct Tp2Runner {
     // ---- Exact Split-KV MQA + Global Top-2048 DSA + LSE Reduce-Scatter (Issue #69) ----
     bool run_mqa_splitkv(int kv_idx, const MqaDsaWeights& a0, const MqaDsaWeights& a1,
                          int T, int pos0, bool use_d_pos, bool use_spin, std::string& err,
-                         int only_rank = -1) {
+                         int only_rank = -1, int mb_idx = 0, bool defer_allreduce = false) {
         const MqaDsaWeights* aw[2] = {&a0, &a1};
         const bool need_dsa = (pos0 + T > cfg.dsa_top_k);
         const uint32_t max_loc = use_d_pos ? (uint32_t)max_ctx_loc : (uint32_t)((pos0 + T + 1) >> 1);
@@ -859,18 +882,19 @@ struct Tp2Runner {
         for (int rk = rk_begin; rk < rk_end; ++rk) {
             auto& x = r[rk];
             const auto& a = *aw[rk];
+            float* dx_in = x.d_x_mb[mb_idx];
             if (T <= 4 && (E & 7) == 0) {
                 kernels::FusedGemvSpec<4> sp{};
                 sp.W[0] = a.wq;     sp.out[0] = x.d_q;         sp.out_dim[0] = (uint32_t)Q_DIM;  sp.blk_end[0] = ((uint32_t)Q_DIM + 7u) / 8u;
                 sp.W[1] = a.wk;     sp.out[1] = x.d_k;         sp.out_dim[1] = (uint32_t)KV_DIM; sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)KV_DIM + 7u) / 8u;
                 sp.W[2] = a.wv;     sp.out[2] = x.d_v;         sp.out_dim[2] = (uint32_t)KV_DIM; sp.blk_end[2] = sp.blk_end[1] + ((uint32_t)KV_DIM + 7u) / 8u;
                 sp.W[3] = a.idx_wk; sp.out[3] = x.d_idx_k_tmp; sp.out_dim[3] = (uint32_t)ID;     sp.blk_end[3] = sp.blk_end[2] + ((uint32_t)ID + 7u) / 8u;
-                linear_fused_rank(rk, sp, x.d_x, T, E);
+                linear_fused_rank(rk, sp, dx_in, T, E);
             } else {
-                if (!linear_rank(rk, x.d_q, a.wq, x.d_x, T, Q_DIM, E, err)) return false;
-                if (!linear_rank(rk, x.d_k, a.wk, x.d_x, T, KV_DIM, E, err, 0.0f, true)) return false;
-                if (!linear_rank(rk, x.d_v, a.wv, x.d_x, T, KV_DIM, E, err, 0.0f, true)) return false;
-                if (!linear_rank(rk, x.d_idx_k_tmp, a.idx_wk, x.d_x, T, ID, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_q, a.wq, dx_in, T, Q_DIM, E, err)) return false;
+                if (!linear_rank(rk, x.d_k, a.wk, dx_in, T, KV_DIM, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_v, a.wv, dx_in, T, KV_DIM, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_idx_k_tmp, a.idx_wk, dx_in, T, ID, E, err, 0.0f, true)) return false;
             }
             cudaSetDevice(x.gpu_id);
             const int32_t* dp = use_d_pos ? x.d_pos : nullptr;
@@ -889,11 +913,12 @@ struct Tp2Runner {
             for (int rk = rk_begin; rk < rk_end; ++rk) {
                 auto& x = r[rk];
                 const auto& a = *aw[rk];
+                float* dx_in = x.d_x_mb[mb_idx];
                 cudaSetDevice(x.gpu_id);
                 kernels::layernorm_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
-                    x.d_idx_qn, x.d_x, a.idx_q_norm_w, a.idx_q_norm_b, (uint32_t)T, (uint32_t)E, cfg.dsa_norm_eps);
+                    x.d_idx_qn, dx_in, a.idx_q_norm_w, a.idx_q_norm_b, (uint32_t)T, (uint32_t)E, cfg.dsa_norm_eps);
                 if (!linear_rank(rk, x.d_idx_qi, a.idx_wq_b, x.d_idx_qn, T, IH * ID, E, err)) return false;
-                if (!linear_rank(rk, x.d_idx_wi, a.idx_weights, x.d_x, T, IH, E, err)) return false;
+                if (!linear_rank(rk, x.d_idx_wi, a.idx_weights, dx_in, T, IH, E, err)) return false;
                 cudaSetDevice(x.gpu_id);
                 const int32_t* dp = use_d_pos ? x.d_pos : nullptr;
                 for (int t0 = 0; t0 < T; t0 += dsa_step) {
@@ -936,21 +961,21 @@ struct Tp2Runner {
                 }
             } else {
                 cudaSetDevice(r[0].gpu_id);
-                cudaEventRecord(p2p.ev_ready[0][0], r[0].stream);
-                cudaStreamWaitEvent(r[0].copy_stream, p2p.ev_ready[0][0], 0);
+                cudaEventRecord(r[0].ev_mqa_ready, r[0].stream);
+                cudaStreamWaitEvent(r[0].copy_stream, r[0].ev_mqa_ready, 0);
                 cudaMemcpyPeerAsync(r[1].d_dsa_peer_scores, r[1].gpu_id, r[0].d_dsa_my_scores, r[0].gpu_id, sc_bytes, r[0].copy_stream);
-                cudaEventRecord(p2p.ev_copied[0][0], r[0].copy_stream);
+                cudaEventRecord(r[0].ev_mqa_copied, r[0].copy_stream);
 
                 cudaSetDevice(r[1].gpu_id);
-                cudaEventRecord(p2p.ev_ready[1][0], r[1].stream);
-                cudaStreamWaitEvent(r[1].copy_stream, p2p.ev_ready[1][0], 0);
+                cudaEventRecord(r[1].ev_mqa_ready, r[1].stream);
+                cudaStreamWaitEvent(r[1].copy_stream, r[1].ev_mqa_ready, 0);
                 cudaMemcpyPeerAsync(r[0].d_dsa_peer_scores, r[0].gpu_id, r[1].d_dsa_my_scores, r[1].gpu_id, sc_bytes, r[1].copy_stream);
-                cudaEventRecord(p2p.ev_copied[1][0], r[1].copy_stream);
+                cudaEventRecord(r[1].ev_mqa_copied, r[1].copy_stream);
 
                 for (int rk = 0; rk < 2; ++rk) {
                     cudaSetDevice(r[rk].gpu_id);
-                    cudaStreamWaitEvent(r[rk].stream, p2p.ev_copied[rk ^ 1][0], 0);
-                    cudaStreamWaitEvent(r[rk].stream, p2p.ev_copied[rk][0], 0);
+                    cudaStreamWaitEvent(r[rk].stream, r[rk ^ 1].ev_mqa_copied, 0);
+                    cudaStreamWaitEvent(r[rk].stream, r[rk].ev_mqa_copied, 0);
                     kernels::dsa_splitkv_merge_global_topk_kernel<<<(uint32_t)T, 256u, 0, r[rk].stream>>>(
                         r[rk].d_dsa_sel, r[rk].d_dsa_cnt,
                         r[rk].d_dsa_my_slots, r[rk].d_dsa_my_scores, r[rk].d_dsa_peer_scores,
@@ -1061,20 +1086,20 @@ struct Tp2Runner {
             const int dst_rk = rk ^ 1;
             const int h_off = dst_rk * 8;
             cudaSetDevice(r[rk].gpu_id);
-            cudaEventRecord(p2p.ev_ready[rk][1], r[rk].stream);
-            cudaStreamWaitEvent(r[rk].copy_stream, p2p.ev_ready[rk][1], 0);
+            cudaEventRecord(r[rk].ev_mqa_ready, r[rk].stream);
+            cudaStreamWaitEvent(r[rk].copy_stream, r[rk].ev_mqa_ready, 0);
             cudaMemcpy2DAsync(r[dst_rk].d_attn_o_peer, o_h_bytes, r[rk].d_attn_o_loc + (size_t)h_off * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
             cudaMemcpy2DAsync(r[dst_rk].d_attn_m_peer, ml_h_bytes, r[rk].d_attn_m_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
             cudaMemcpy2DAsync(r[dst_rk].d_attn_l_peer, ml_h_bytes, r[rk].d_attn_l_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
-            cudaEventRecord(p2p.ev_copied[rk][1], r[rk].copy_stream);
+            cudaEventRecord(r[rk].ev_mqa_copied, r[rk].copy_stream);
         }
 
         // 5. Merge exact LSE into 8 local heads -> row-parallel wo [3072, 2048] -> exact FP32 AllReduce [T, 3072]
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
-            cudaStreamWaitEvent(x.stream, p2p.ev_copied[rk ^ 1][1], 0);
-            cudaStreamWaitEvent(x.stream, p2p.ev_copied[rk][1], 0);
+            cudaStreamWaitEvent(x.stream, r[rk ^ 1].ev_mqa_copied, 0);
+            cudaStreamWaitEvent(x.stream, r[rk].ev_mqa_copied, 0);
             const int h_loc0 = rk * 8;
             float* loc_o = x.d_q;
             float* loc_m = x.d_k;
@@ -1085,9 +1110,10 @@ struct Tp2Runner {
             kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
                 x.d_attn_o_merged, loc_o, loc_m, loc_l,
                 x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, T, 8, 256);
-            if (!linear_rank(rk, x.d_u, aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
+            if (!linear_rank(rk, x.d_u_mb[mb_idx], aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
         }
-        return allreduce_fp32(r[0].d_u, r[1].d_u, T * E, false, 0, err);
+        if (defer_allreduce) return true;
+        return allreduce_fp32(r[0].d_u_mb[mb_idx], r[1].d_u_mb[mb_idx], T * E, false, mb_idx, err);
     }
 
     // ---- Exact MoE TP=2 (FE_loc=2048 + LD=768 FP32 AllReduce + fused Shared+up_proj AllReduce, Issue #67) ----
@@ -1113,7 +1139,7 @@ struct Tp2Runner {
         for (int rk = rk_begin; rk < rk_end; ++rk) {
             auto& x = r[rk];
             if (!linear_rank(rk, x.d_router_logits, gate[rk], x.d_rx, T, NE, E, err)) return false;
-            if (!linear_rank(rk, x.d_latent, down_p[rk], x.d_rx, T, LD, E, err)) return false;
+            if (!linear_rank(rk, x.d_latent, down_p[rk], x.d_rx, T, LD, E, err, 0.0f, true)) return false;
             cudaSetDevice(x.gpu_id);
             kernels::moe_router_split_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
                 x.d_top_idx, x.d_top_slot, x.d_top_w, nullptr,
@@ -1166,19 +1192,29 @@ struct Tp2Runner {
             }
         }
 
-        // 2. Exact FP32 AllReduce in Latent space LD=768 (1/4 bytes of dim=3072!)
+        // 2. Exact FP32 AllReduce in Latent space LD=768 — overlap P2P copy with independent Shared Expert (#70)!
         if (!use_spin) {
-            if (!allreduce_fp32(r[0].d_routed_lat, r[1].d_routed_lat, T * LD, false, 0, err)) return false;
+            if (!p2p.start_peer_copy(r[0].d_routed_lat, r[1].d_routed_lat, T * LD, 0,
+                                     r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                if (!linear_rank(rk, x.d_ffn_h, sh_w1[rk], x.d_sx, T, FE_loc, E, err)) return false;
+                if (!sqrelu_linear_rank(rk, x.d_u2, sh_w2[rk], x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
+            }
+            if (!p2p.finish_peer_add(r[0].d_routed_lat, r[1].d_routed_lat, T * LD, 0,
+                                     r[0].stream, r[1].stream, err)) return false;
         }
 
-        // 3. up_norm + sharded up_proj[3072, 384] + sharded Shared Expert[2048] -> 1 fused FP32 AllReduce [T, 3072]
+        // 3. up_norm + sharded up_proj[3072, 384] (+ Shared Expert for spin path) -> 1 fused FP32 AllReduce [T, 3072]
         for (int rk = rk_begin; rk < rk_end; ++rk) {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
                 x.d_routed_lat_n, x.d_routed_lat, up_n[rk], (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
-            if (!linear_rank(rk, x.d_ffn_h, sh_w1[rk], x.d_sx, T, FE_loc, E, err)) return false;
-            if (!sqrelu_linear_rank(rk, x.d_u2, sh_w2[rk], x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
+            if (use_spin) {
+                if (!linear_rank(rk, x.d_ffn_h, sh_w1[rk], x.d_sx, T, FE_loc, E, err)) return false;
+                if (!sqrelu_linear_rank(rk, x.d_u2, sh_w2[rk], x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
+            }
             cudaSetDevice(x.gpu_id);
             const size_t n_lat = (size_t)T * (size_t)LD;
             kernels::f32_to_f16_kernel<<<(uint32_t)((n_lat + 255) / 256), 256u, 0, x.stream>>>(x.d_x_f16, x.d_routed_lat_n, n_lat);
@@ -1200,6 +1236,79 @@ struct Tp2Runner {
         }
         if (!use_spin) {
             return allreduce_fp32(r[0].d_u2, r[1].d_u2, T * E, false, 1, err);
+        }
+        return true;
+    }
+
+    // ---- Ping-Pong MoE Step 1 & Step 2 helpers (micro-batch mb in {0, 1}, #70) ----
+    bool run_moe_step1_mb(int mi, int bi, int T, int mb, std::string& err) {
+        const int n_pairs = T * K;
+        const int nt1 = FE_loc / 128;
+        const int nt2 = LD / 128;
+        for (int rk = 0; rk < 2; ++rk) {
+            auto& x = r[rk];
+            const auto& m = x.blocks[(size_t)bi].moe;
+            if (!linear_rank(rk, x.d_router_logits, m.gate, x.d_rx_mb[mb], T, NE, E, err)) return false;
+            if (!linear_rank(rk, x.d_latent, m.down_proj, x.d_rx_mb[mb], T, LD, E, err, 0.0f, true)) return false;
+            cudaSetDevice(x.gpu_id);
+            kernels::moe_router_split_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
+                x.d_top_idx, x.d_top_slot, x.d_top_w, nullptr,
+                x.d_slot_of + (size_t)mi * NE, x.d_router_logits, m.router_bias,
+                (uint32_t)T, (uint32_t)NE, (uint32_t)K, cfg.router_bias_logit, cfg.routed_scale);
+            const uint32_t grid_m32 = (uint32_t)(x.sm_count * 4);
+            const uint32_t grid_m16 = (uint32_t)(x.sm_count * 7);
+            kernels::moe_gpu_hist_and_plan_kernel<<<1u, 512u, 0, x.stream>>>(
+                x.d_top_idx, x.d_slot_of + (size_t)mi * (size_t)NE,
+                x.d_gpu_moe_cursors, x.d_gpu_moe_tile_cnts,
+                x.d_moe_tiles[0], x.d_moe_tiles[1], x.d_moe_tiles[2], x.d_moe_tiles[3],
+                n_pairs, NE, nt1, nt2, (uint64_t)expert_bytes_loc);
+            kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256u, 0, x.stream>>>(
+                x.d_top_idx, x.d_top_w, x.d_gpu_moe_cursors, x.d_moe_tok_idx, x.d_moe_tok_w,
+                n_pairs, NE, K);
+            kernels::moe_gather_f32_to_f16_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
+                x.d_moe_x_f16, x.d_latent, x.d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
+            kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, x.stream>>>(
+                x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[0], 0,
+                FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 0);
+            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true><<<grid_m32, 128u, 0, x.stream>>>(
+                x.d_moe_h_f16, x.d_moe_x_f16, x.d_expert_cache, x.d_moe_tiles[1], 0,
+                FE_loc, LD, 0ull, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 1);
+            kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, x.stream>>>(
+                x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[2], 0,
+                LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 2);
+            kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, x.stream>>>(
+                x.d_moe_y_f32, x.d_moe_h_f16, x.d_expert_cache, x.d_moe_tiles[3], 0,
+                LD, FE_loc, (uint64_t)w1_bytes_loc, cfg.sqrelu_clamp_scale, x.d_gpu_moe_tile_cnts + 3);
+            cudaMemsetAsync(x.d_routed_lat_mb[mb], 0, (size_t)T * LD * sizeof(float), x.stream);
+            kernels::moe_scatter_accum_kernel<<<dim3((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs), 256u, 0, x.stream>>>(
+                x.d_routed_lat_mb[mb], x.d_moe_y_f32, x.d_moe_tok_idx, x.d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+        }
+        return true;
+    }
+
+    bool run_moe_step2_mb(int bi, int T, int mb, std::string& err) {
+        for (int rk = 0; rk < 2; ++rk) {
+            auto& x = r[rk];
+            const auto& m = x.blocks[(size_t)bi].moe;
+            cudaSetDevice(x.gpu_id);
+            kernels::rmsnorm_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
+                x.d_routed_lat_n, x.d_routed_lat_mb[mb], m.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
+            if (!linear_rank(rk, x.d_ffn_h, m.sh_w1, x.d_sx_mb[mb], T, FE_loc, E, err)) return false;
+            if (!sqrelu_linear_rank(rk, x.d_u2_mb[mb], m.sh_w2, x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
+            cudaSetDevice(x.gpu_id);
+            const size_t n_lat = (size_t)T * (size_t)LD;
+            kernels::f32_to_f16_kernel<<<(uint32_t)((n_lat + 255) / 256), 256u, 0, x.stream>>>(x.d_x_f16, x.d_routed_lat_n, n_lat);
+            const float alpha = 1.0f, beta = 1.0f;
+            cublasStatus_t st = cublasGemmEx(
+                x.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                E, T, LD / 2,
+                &alpha,
+                m.up_proj, CUDA_R_16F, LD / 2,
+                x.d_x_f16 + rk * (LD / 2), CUDA_R_16F, LD,
+                &beta,
+                x.d_u2_mb[mb], CUDA_R_32F, E,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) { err = "TP2 up_proj cublasGemmEx failed"; return false; }
         }
         return true;
     }
@@ -1782,12 +1891,335 @@ struct Tp2Runner {
         return true;
     }
 
+    // ---- Dual-Microbatch Ping-Pong Exact TP=2 Prefill (Issue #70) ----
+    // Splits chunk T (up to 2*kTpBatchT=2048) into A (T0) and B (T1), overlapping 100% of
+    // bidirectional P2P FP32 AllReduces on copy_stream behind the alternate micro-batch's GPU compute!
+    bool forward_prefill_pingpong(const int32_t* toks, int T, int pos0, bool compute_logits,
+                                  std::vector<float>* logits_out, bool save_mtp_h, std::string& err) {
+        const int t_mb[2] = {T / 2, T - T / 2};
+        const int p_mb[2] = {pos0, pos0 + t_mb[0]};
+
+        // 1. Upload & replicate embeddings for both micro-batches (A -> d_R_mb[0], B -> d_R_mb[1])
+        for (int m = 0; m < 2; ++m) {
+            const int tm = t_mb[m];
+            const int32_t* tok_m = toks + (m == 0 ? 0 : t_mb[0]);
+            for (int t = 0; t < tm; ++t) {
+                int32_t id = tok_m[t];
+                if (id < 0 || id >= cfg.vocab_size) id = 0;
+                std::memcpy(h_emb_pin[m] + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            }
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                cudaSetDevice(x.gpu_id);
+                cudaMemcpyAsync(x.d_emb_u16, h_emb_pin[m], (size_t)tm * E * sizeof(uint16_t), cudaMemcpyHostToDevice, x.stream);
+                dim3 eg((uint32_t)((E + 255) / 256), (uint32_t)tm);
+                if (tok_embd_is_f16) {
+                    kernels::embed_replicate_u16_kernel<true><<<eg, 256u, 0, x.stream>>>(x.d_R_mb[m], x.d_emb_u16, (uint32_t)tm, (uint32_t)E, (uint32_t)WR);
+                } else {
+                    kernels::embed_replicate_u16_kernel<false><<<eg, 256u, 0, x.stream>>>(x.d_R_mb[m], x.d_emb_u16, (uint32_t)tm, (uint32_t)E, (uint32_t)WR);
+                }
+            }
+        }
+
+        auto run_gdp_mb = [&](int bi, int gi, int m) -> bool {
+            const int tm = t_mb[m];
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                const auto& g = x.blocks[(size_t)bi].gdp;
+                float* dx = x.d_x_mb[m];
+                if (!linear_rank(rk, x.d_q, g.wq, dx, tm, QK_DIM_loc, E, err)) return false;
+                if (!linear_rank(rk, x.d_k, g.wk, dx, tm, NH * QK_DIM_loc, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_v, g.wv, dx, tm, NH * V_DIM_loc, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_gate, g.wo_gate, dx, tm, V_DIM_loc, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_dec, g.w_decay, dx, tm, VH_loc, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_beta, g.w_beta, dx, tm, NH * VH_loc, E, err, 0.0f, true)) return false;
+                cudaSetDevice(x.gpu_id);
+                const uint32_t ty = (uint32_t)((tm + 63) / 64);
+                kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((QK_DIM_loc + 255) / 256), ty), 256u, 0, x.stream>>>(
+                    x.d_qc, x.gdp_q_hist[gi], x.d_q, g.q_conv, (uint32_t)tm, (uint32_t)QK_DIM_loc, (uint32_t)cfg.gdp_conv_kernel);
+                kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * QK_DIM_loc + 255) / 256), ty), 256u, 0, x.stream>>>(
+                    x.d_kc, x.gdp_k_hist[gi], x.d_k, g.k_conv, (uint32_t)tm, (uint32_t)(NH * QK_DIM_loc), (uint32_t)cfg.gdp_conv_kernel);
+                kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * V_DIM_loc + 255) / 256), ty), 256u, 0, x.stream>>>(
+                    x.d_vc, x.gdp_v_hist[gi], x.d_v, g.v_conv, (uint32_t)tm, (uint32_t)(NH * V_DIM_loc), (uint32_t)cfg.gdp_conv_kernel);
+                kernels::gdp_chunkwise_wmma_kernel<<<dim3((uint32_t)VH_loc, 2u), 256u, sizeof(kernels::GdpChunkSmem), x.stream>>>(
+                    x.d_gdp_o, x.gdp_S[gi], x.d_qc, x.d_kc, x.d_vc, x.d_dec, x.d_beta,
+                    g.a_log, g.dt_bias, (uint32_t)tm, (uint32_t)QKH_loc, (uint32_t)VH_loc, cfg.gdp_decay_lower_bound);
+                const uint32_t grp_sz = (uint32_t)(V_DIM_loc / QKH_loc);
+                kernels::gdp_gated_rms_kernel<<<dim3((uint32_t)QKH_loc, (uint32_t)tm), 256u, 0, x.stream>>>(
+                    x.d_gdp_on, x.d_gdp_o, x.d_gate, g.o_norm, (uint32_t)tm, (uint32_t)QKH_loc, grp_sz, cfg.norm_eps);
+                if (!linear_rank(rk, x.d_u_mb[m], g.wo, x.d_gdp_on, tm, E, V_DIM_loc, err)) return false;
+            }
+            return true;
+        };
+
+        auto finish_ffn_write = [&](int bi_prev, int m) -> bool {
+            const auto& bs_p = cfg.blocks[(size_t)bi_prev];
+            if (!p2p.finish_peer_add(r[0].d_u2_mb[m], r[1].d_u2_mb[m], t_mb[m] * E, m,
+                                     r[0].stream, r[1].stream, err)) return false;
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                const auto& bw = x.blocks[(size_t)bi_prev];
+                cudaSetDevice(x.gpu_id);
+                const float* fw = (bs_p.ffn == 'E') ? bw.moe.ffn_write : bw.dense_ffn.ffn_write;
+                const float* frt = (bs_p.ffn == 'E') ? bw.moe.ffn_retain : bw.dense_ffn.ffn_retain;
+                dim3 wg((uint32_t)((E + 255) / 256), (uint32_t)t_mb[m]);
+                kernels::wr_write_kernel<<<wg, 256u, 0, x.stream>>>(
+                    x.d_R_mb[m], x.d_u2_mb[m], nullptr, fw, frt, (uint32_t)t_mb[m], (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget);
+            }
+            return true;
+        };
+
+        bool pending_u2_m1 = false;
+        int pending_u2_bi = -1;
+
+        for (int bi = 0; bi < (int)cfg.blocks.size(); ++bi) {
+            const auto& bs = cfg.blocks[(size_t)bi];
+
+            if (bs.mixer != 0) {
+                // Mixer Micro-batch 0 (runs in parallel with pending_u2_m1 from previous block!)
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                        x.d_x_mb[0], x.d_R_mb[0], bw.attn_read, bw.attn_norm, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    if (bs.ffn == 'E') {
+                        kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_rx_mb[0], x.d_R_mb[0], bw.moe.sc_read, bw.moe.sc_norm, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    }
+                }
+                if (bs.mixer == 'M') {
+                    if (!run_gdp_mb(bi, bs.gdp_idx, 0)) return false;
+                } else {
+                    if (!run_mqa_splitkv(bs.attn_idx, r[0].blocks[bi].mqa, r[1].blocks[bi].mqa,
+                                         t_mb[0], p_mb[0], false, false, err, -1, 0, true)) return false;
+                }
+                if (!p2p.start_peer_copy(r[0].d_u_mb[0], r[1].d_u_mb[0], t_mb[0] * E, 0,
+                                         r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+
+                // Flush previous block's m=1 FFN write before m=1 reads d_R_mb[1]
+                if (pending_u2_m1) {
+                    if (!finish_ffn_write(pending_u2_bi, 1)) return false;
+                    pending_u2_m1 = false;
+                }
+
+                // Mixer Micro-batch 1 (runs in parallel with d_u_mb[0] P2P copy!)
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                        x.d_x_mb[1], x.d_R_mb[1], bw.attn_read, bw.attn_norm, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    if (bs.ffn == 'E') {
+                        kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_rx_mb[1], x.d_R_mb[1], bw.moe.sc_read, bw.moe.sc_norm, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    }
+                }
+                if (bs.mixer == 'M') {
+                    if (!run_gdp_mb(bi, bs.gdp_idx, 1)) return false;
+                } else {
+                    if (!run_mqa_splitkv(bs.attn_idx, r[0].blocks[bi].mqa, r[1].blocks[bi].mqa,
+                                         t_mb[1], p_mb[1], false, false, err, -1, 1, true)) return false;
+                }
+                if (!p2p.start_peer_copy(r[0].d_u_mb[1], r[1].d_u_mb[1], t_mb[1] * E, 1,
+                                         r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+
+                // Finish Mixer m=0 (+ launch FFN step1 m=0 in parallel with d_u_mb[1] copy!)
+                if (!p2p.finish_peer_add(r[0].d_u_mb[0], r[1].d_u_mb[0], t_mb[0] * E, 0,
+                                         r[0].stream, r[1].stream, err)) return false;
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    if (bs.ffn != 0) {
+                        const float* fr = (bs.ffn == 'E') ? bw.moe.ffn_read : bw.dense_ffn.ffn_read;
+                        const float* fn = (bs.ffn == 'E') ? bw.moe.ffn_norm : bw.dense_ffn.ffn_norm;
+                        kernels::wr_write_and_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_sx_mb[0], x.d_R_mb[0], x.d_u_mb[0], nullptr, bw.attn_write, bw.attn_retain, fr, fn,
+                            (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget, cfg.norm_eps);
+                    } else {
+                        dim3 wg((uint32_t)((E + 255) / 256), (uint32_t)t_mb[0]);
+                        kernels::wr_write_kernel<<<wg, 256u, 0, x.stream>>>(
+                            x.d_R_mb[0], x.d_u_mb[0], nullptr, bw.attn_write, bw.attn_retain, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget);
+                    }
+                }
+                if (bs.ffn == 'E') {
+                    if (!run_moe_step1_mb(bs.moe_idx, bi, t_mb[0], 0, err)) return false;
+                    if (!p2p.start_peer_copy(r[0].d_routed_lat_mb[0], r[1].d_routed_lat_mb[0], t_mb[0] * LD, 0,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                } else if (bs.ffn == '-') {
+                    for (int rk = 0; rk < 2; ++rk) {
+                        auto& x = r[rk];
+                        const auto& f = x.blocks[(size_t)bi].dense_ffn;
+                        if (!linear_rank(rk, x.d_ffn_h, f.w1, x.d_sx_mb[0], t_mb[0], FD_loc, E, err)) return false;
+                        if (!sqrelu_linear_rank(rk, x.d_u2_mb[0], f.w2, x.d_ffn_h, t_mb[0], E, FD_loc, err)) return false;
+                    }
+                    if (!p2p.start_peer_copy(r[0].d_u2_mb[0], r[1].d_u2_mb[0], t_mb[0] * E, 0,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                }
+
+                // Finish Mixer m=1 (+ launch FFN step1 m=1 in parallel with m=0 FFN copy!)
+                if (!p2p.finish_peer_add(r[0].d_u_mb[1], r[1].d_u_mb[1], t_mb[1] * E, 1,
+                                         r[0].stream, r[1].stream, err)) return false;
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    if (bs.ffn != 0) {
+                        const float* fr = (bs.ffn == 'E') ? bw.moe.ffn_read : bw.dense_ffn.ffn_read;
+                        const float* fn = (bs.ffn == 'E') ? bw.moe.ffn_norm : bw.dense_ffn.ffn_norm;
+                        kernels::wr_write_and_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_sx_mb[1], x.d_R_mb[1], x.d_u_mb[1], nullptr, bw.attn_write, bw.attn_retain, fr, fn,
+                            (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget, cfg.norm_eps);
+                    } else {
+                        dim3 wg((uint32_t)((E + 255) / 256), (uint32_t)t_mb[1]);
+                        kernels::wr_write_kernel<<<wg, 256u, 0, x.stream>>>(
+                            x.d_R_mb[1], x.d_u_mb[1], nullptr, bw.attn_write, bw.attn_retain, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget);
+                    }
+                }
+                if (bs.ffn == 'E') {
+                    if (!run_moe_step1_mb(bs.moe_idx, bi, t_mb[1], 1, err)) return false;
+                    if (!p2p.start_peer_copy(r[0].d_routed_lat_mb[1], r[1].d_routed_lat_mb[1], t_mb[1] * LD, 1,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                } else if (bs.ffn == '-') {
+                    for (int rk = 0; rk < 2; ++rk) {
+                        auto& x = r[rk];
+                        const auto& f = x.blocks[(size_t)bi].dense_ffn;
+                        if (!linear_rank(rk, x.d_ffn_h, f.w1, x.d_sx_mb[1], t_mb[1], FD_loc, E, err)) return false;
+                        if (!sqrelu_linear_rank(rk, x.d_u2_mb[1], f.w2, x.d_ffn_h, t_mb[1], E, FD_loc, err)) return false;
+                    }
+                    if (!p2p.start_peer_copy(r[0].d_u2_mb[1], r[1].d_u2_mb[1], t_mb[1] * E, 1,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                }
+            } else if (bs.ffn != 0) {
+                // Standalone FFN block (no mixer)
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    const float* fr = (bs.ffn == 'E') ? bw.moe.ffn_read : bw.dense_ffn.ffn_read;
+                    const float* fn = (bs.ffn == 'E') ? bw.moe.ffn_norm : bw.dense_ffn.ffn_norm;
+                    kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                        x.d_sx_mb[0], x.d_R_mb[0], fr, fn, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    if (bs.ffn == 'E') {
+                        kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_rx_mb[0], x.d_R_mb[0], bw.moe.sc_read, bw.moe.sc_norm, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    }
+                }
+                if (bs.ffn == 'E') {
+                    if (!run_moe_step1_mb(bs.moe_idx, bi, t_mb[0], 0, err)) return false;
+                    if (!p2p.start_peer_copy(r[0].d_routed_lat_mb[0], r[1].d_routed_lat_mb[0], t_mb[0] * LD, 0,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                } else {
+                    for (int rk = 0; rk < 2; ++rk) {
+                        auto& x = r[rk];
+                        const auto& f = x.blocks[(size_t)bi].dense_ffn;
+                        if (!linear_rank(rk, x.d_ffn_h, f.w1, x.d_sx_mb[0], t_mb[0], FD_loc, E, err)) return false;
+                        if (!sqrelu_linear_rank(rk, x.d_u2_mb[0], f.w2, x.d_ffn_h, t_mb[0], E, FD_loc, err)) return false;
+                    }
+                    if (!p2p.start_peer_copy(r[0].d_u2_mb[0], r[1].d_u2_mb[0], t_mb[0] * E, 0,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                }
+
+                if (pending_u2_m1) {
+                    if (!finish_ffn_write(pending_u2_bi, 1)) return false;
+                    pending_u2_m1 = false;
+                }
+                for (int rk = 0; rk < 2; ++rk) {
+                    auto& x = r[rk];
+                    const auto& bw = x.blocks[(size_t)bi];
+                    cudaSetDevice(x.gpu_id);
+                    const float* fr = (bs.ffn == 'E') ? bw.moe.ffn_read : bw.dense_ffn.ffn_read;
+                    const float* fn = (bs.ffn == 'E') ? bw.moe.ffn_norm : bw.dense_ffn.ffn_norm;
+                    kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                        x.d_sx_mb[1], x.d_R_mb[1], fr, fn, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    if (bs.ffn == 'E') {
+                        kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                            x.d_rx_mb[1], x.d_R_mb[1], bw.moe.sc_read, bw.moe.sc_norm, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    }
+                }
+                if (bs.ffn == 'E') {
+                    if (!run_moe_step1_mb(bs.moe_idx, bi, t_mb[1], 1, err)) return false;
+                    if (!p2p.start_peer_copy(r[0].d_routed_lat_mb[1], r[1].d_routed_lat_mb[1], t_mb[1] * LD, 1,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                } else {
+                    for (int rk = 0; rk < 2; ++rk) {
+                        auto& x = r[rk];
+                        const auto& f = x.blocks[(size_t)bi].dense_ffn;
+                        if (!linear_rank(rk, x.d_ffn_h, f.w1, x.d_sx_mb[1], t_mb[1], FD_loc, E, err)) return false;
+                        if (!sqrelu_linear_rank(rk, x.d_u2_mb[1], f.w2, x.d_ffn_h, t_mb[1], E, FD_loc, err)) return false;
+                    }
+                    if (!p2p.start_peer_copy(r[0].d_u2_mb[1], r[1].d_u2_mb[1], t_mb[1] * E, 1,
+                                             r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+                }
+            }
+
+            // Finish FFN (MoE Step 2 Ping-Pong + defer m=1 wr_write across block boundary!)
+            if (bs.ffn == 'E') {
+                if (!p2p.finish_peer_add(r[0].d_routed_lat_mb[0], r[1].d_routed_lat_mb[0], t_mb[0] * LD, 0,
+                                         r[0].stream, r[1].stream, err)) return false;
+                if (!run_moe_step2_mb(bi, t_mb[0], 0, err)) return false;
+                if (!p2p.start_peer_copy(r[0].d_u2_mb[0], r[1].d_u2_mb[0], t_mb[0] * E, 0,
+                                         r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+
+                if (!p2p.finish_peer_add(r[0].d_routed_lat_mb[1], r[1].d_routed_lat_mb[1], t_mb[1] * LD, 1,
+                                         r[0].stream, r[1].stream, err)) return false;
+                if (!run_moe_step2_mb(bi, t_mb[1], 1, err)) return false;
+                if (!p2p.start_peer_copy(r[0].d_u2_mb[1], r[1].d_u2_mb[1], t_mb[1] * E, 1,
+                                         r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
+            }
+            if (bs.ffn != 0) {
+                if (!finish_ffn_write(bi, 0)) return false;
+                pending_u2_m1 = true;
+                pending_u2_bi = bi;
+            }
+        }
+
+        if (pending_u2_m1) {
+            if (!finish_ffn_write(pending_u2_bi, 1)) return false;
+        }
+
+        if (save_mtp_h) {
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                cudaSetDevice(x.gpu_id);
+                kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[0], (uint32_t)(E >> 2), 0, x.stream>>>(
+                    x.d_mtp_h, x.d_R_mb[0], x.d_wr_readout, x.d_final_norm, (uint32_t)t_mb[0], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                kernels::wr_read_rms_kernel<<<(uint32_t)t_mb[1], (uint32_t)(E >> 2), 0, x.stream>>>(
+                    x.d_mtp_h + (size_t)t_mb[0] * E, x.d_R_mb[1], x.d_wr_readout, x.d_final_norm, (uint32_t)t_mb[1], (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+            }
+        }
+
+        if (compute_logits && logits_out) {
+            logits_out->resize((size_t)cfg.vocab_size);
+            for (int rk = 0; rk < 2; ++rk) {
+                auto& x = r[rk];
+                cudaSetDevice(x.gpu_id);
+                const float* R_last = x.d_R_mb[1] + (size_t)(t_mb[1] - 1) * WR * E;
+                kernels::wr_read_rms_kernel<<<1u, (uint32_t)(E >> 2), 0, x.stream>>>(
+                    x.d_x_mb[1], R_last, x.d_wr_readout, x.d_final_norm, 1u, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                if (!linear_rank(rk, x.d_logits, x.d_lm_head, x.d_x_mb[1], 1, x.v_loc, E, err)) return false;
+                cudaMemcpyAsync(logits_out->data() + x.v_offset, x.d_logits, (size_t)x.v_loc * sizeof(float), cudaMemcpyDeviceToHost, x.stream);
+            }
+            for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
+        }
+        return true;
+    }
+
     bool forward_chunk(int start_pos, const int32_t* toks, int T, bool compute_logits, std::vector<float>* logits_out,
                        std::string& err, bool save_gdp_snap = false, bool all_logits_argmax = false,
                        int32_t* out_argmax_toks = nullptr, bool save_mtp_h = false,
                        std::vector<float>* all_logits_out = nullptr,
                        kernels::MtpVerifyResult* out_gpu_verify = nullptr,
                        const int32_t* gpu_verify_draft_toks = nullptr) {
+        if (T >= 256 && T <= 2 * kTpBatchT && !save_gdp_snap && !all_logits_argmax &&
+            !out_gpu_verify && !all_logits_out) {
+            if (!forward_prefill_pingpong(toks, T, start_pos, compute_logits, logits_out, save_mtp_h, err)) {
+                return false;
+            }
+            pos = start_pos + T;
+            return true;
+        }
         int off = 0;
         while (off < T) {
             const int cur = std::min(kTpBatchT, T - off);
@@ -1808,8 +2240,23 @@ struct Tp2Runner {
 
     bool mtp_forward(const int32_t* toks, int T, int start_mtp_pos, bool compute_next_tok,
                      bool write_h_next, int32_t* next_tok_out, std::vector<float>* draft_logits_out,
-                     float* out_conf_prob, std::string& err) {
+                     float* out_conf_prob, std::string& err, int h_off = 0) {
         if (!r[0].mtp.loaded) { err = "TP2 MTP not loaded"; return false; }
+        if (T > kTpBatchT) {
+            int off = 0;
+            while (off < T) {
+                const int cur = std::min(kTpBatchT, T - off);
+                const bool is_last = (off + cur == T);
+                if (!mtp_forward(toks + off, cur, start_mtp_pos + off,
+                                 is_last && compute_next_tok, is_last && write_h_next,
+                                 is_last ? next_tok_out : nullptr, is_last ? draft_logits_out : nullptr,
+                                 is_last ? out_conf_prob : nullptr, err, h_off + off)) {
+                    return false;
+                }
+                off += cur;
+            }
+            return true;
+        }
         const bool use_spin = (T <= 4);
         const int kv_idx = cfg.n_attn_layers;
         const bool fast_draft = (T == 1 && compute_next_tok && draft_logits_out == nullptr);
@@ -1919,12 +2366,13 @@ struct Tp2Runner {
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
+            const float* mtp_h_in = x.d_mtp_h + (size_t)h_off * E;
             if (tok_embd_is_f16) {
                 kernels::mtp_concat_norm_u16_kernel<true><<<(uint32_t)T, 256u, 0, x.stream>>>(
-                    x.d_mtp_cat, x.d_mtp_emb, x.d_mtp_h, x.mtp.norm_e, x.mtp.norm_h, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+                    x.d_mtp_cat, x.d_mtp_emb, mtp_h_in, x.mtp.norm_e, x.mtp.norm_h, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
             } else {
                 kernels::mtp_concat_norm_u16_kernel<false><<<(uint32_t)T, 256u, 0, x.stream>>>(
-                    x.d_mtp_cat, x.d_mtp_emb, x.d_mtp_h, x.mtp.norm_e, x.mtp.norm_h, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+                    x.d_mtp_cat, x.d_mtp_emb, mtp_h_in, x.mtp.norm_e, x.mtp.norm_h, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
             }
             if (!linear_rank(rk, x.d_mtp_res, x.mtp.linear, x.d_mtp_cat, T, E, 2 * E, err)) return false;
             cudaSetDevice(x.gpu_id);
@@ -1937,13 +2385,12 @@ struct Tp2Runner {
             for (int rk = 0; rk < 2; ++rk) {
                 auto& x = r[rk];
                 if (!linear_rank(rk, x.d_k, x.mtp.mqa.wk, x.d_x, T, KV_DIM, E, err)) return false;
-                if (!linear_rank(rk, x.d_v, x.mtp.mqa.wv, x.d_x, T, KV_DIM, E, err)) return false;
+                if (!linear_rank(rk, x.d_v, x.mtp.mqa.wv, x.d_x, T, KV_DIM, E, err, 0.0f, true)) return false;
+                if (!linear_rank(rk, x.d_idx_k_tmp, x.mtp.mqa.idx_wk, x.d_x, T, ID, E, err, 0.0f, true)) return false;
                 cudaSetDevice(x.gpu_id);
                 kernels::kv_store_q8_splitkv_kernel<<<dim3(1u, (uint32_t)T), 256u, 0, x.stream>>>(
                     x.kv_k_q8[kv_idx], x.kv_k_s[kv_idx], x.kv_v_q8[kv_idx], x.kv_v_s[kv_idx],
                     x.d_k, x.d_v, (uint32_t)T, (uint32_t)KV_DIM, (uint32_t)start_mtp_pos, nullptr, (uint32_t)rk);
-                if (!linear_rank(rk, x.d_idx_k_tmp, x.mtp.mqa.idx_wk, x.d_x, T, ID, E, err)) return false;
-                cudaSetDevice(x.gpu_id);
                 kernels::layernorm_to_q8_cache_splitkv_kernel<<<(uint32_t)T, (uint32_t)ID, 0, x.stream>>>(
                     x.dsa_k_q8[kv_idx], x.dsa_k_s[kv_idx], x.d_idx_k_tmp, x.mtp.mqa.idx_k_norm_w, x.mtp.mqa.idx_k_norm_b,
                     (uint32_t)T, (uint32_t)ID, (uint32_t)start_mtp_pos, nullptr, cfg.dsa_norm_eps, (uint32_t)rk);

@@ -352,10 +352,10 @@ struct P2PAllReduceCtx {
             d_flag[rank], d_flag[rank ^ 1], d_seq[rank], n_floats);
     }
 
-    // Prefill (large T): bidirectional cudaMemcpyPeerAsync on copy_stream + vectorized FP32 add on compute_stream
-    bool allreduce_peer_async(float* buf0, float* buf1, int n_floats, int slot,
-                              cudaStream_t st0, cudaStream_t st1,
-                              cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
+    // Prefill (large T): split async P2P copy & FP32 add so Dual-Microbatch Ping-Pong overlaps copy_stream with compute (#70)
+    bool start_peer_copy(float* buf0, float* buf1, int n_floats, int slot,
+                         cudaStream_t st0, cudaStream_t st1,
+                         cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
         const size_t bytes = (size_t)n_floats * sizeof(float);
         cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
@@ -371,8 +371,13 @@ struct P2PAllReduceCtx {
         ce = cudaStreamWaitEvent(cp1, ev_done[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaMemcpyPeerAsync(d_recv[0][slot], gpu[0], buf1, gpu[1], bytes, cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaEventRecord(ev_copied[1][slot], cp1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
+        return true;
+    }
 
+    bool finish_peer_add(float* buf0, float* buf1, int n_floats, int slot,
+                         cudaStream_t st0, cudaStream_t st1, std::string& err) const {
         const uint32_t blk = (uint32_t)(((n_floats >> 2) + 255) / 256);
+        cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(st0, ev_copied[0][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         ce = cudaStreamWaitEvent(st0, ev_copied[1][slot], 0); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
@@ -385,6 +390,13 @@ struct P2PAllReduceCtx {
         kernels::p2p_add_fp32_kernel<<<blk, 256u, 0, st1>>>(buf1, d_recv[1][slot], n_floats);
         ce = cudaEventRecord(ev_done[1][slot], st1); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
         return true;
+    }
+
+    bool allreduce_peer_async(float* buf0, float* buf1, int n_floats, int slot,
+                              cudaStream_t st0, cudaStream_t st1,
+                              cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
+        if (!start_peer_copy(buf0, buf1, n_floats, slot, st0, st1, cp0, cp1, err)) return false;
+        return finish_peer_add(buf0, buf1, n_floats, slot, st0, st1, err);
     }
 
     void destroy() {
@@ -2136,7 +2148,7 @@ struct Mistral5Engine::Impl {
                 return false;
             }
             mtp.loaded = tp2->r[0].mtp.loaded;
-            max_batch_T = Tp2Runner::kTpBatchT;
+            max_batch_T = 2 * Tp2Runner::kTpBatchT;
             n_stages = 1;
             p2p_ok = true;
             pos = 0;
