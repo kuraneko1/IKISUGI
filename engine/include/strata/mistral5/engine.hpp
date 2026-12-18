@@ -16,8 +16,8 @@ struct Mistral5Options {
     int split_block = -1;            // Block index where Stage 1 begins (-1 = auto VRAM-balanced split)
     int max_ctx = 65536;             // Target context length (FP16 KV + FP16 DSA K)
     int cpu_threads = 0;             // 0 = auto (physical cores)
-    double vram_cache_gb = 0.0;      // 0 = auto-fill remaining V100 VRAM minus headroom
-    double vram_headroom_gb = 1.5;   // Safety margin on V100 32GB
+    double vram_cache_gb = 0.0;      // 0 = auto-fill remaining V100 VRAM minus headroom (rejected with tp_size==2)
+    double vram_headroom_gb = 1.5;   // Safety margin on V100 32GB (ignored with tp_size==2)
     bool enable_mtp = true;          // Load MTP layer (FP16 dense + MXFP4 experts)
     bool enable_vision = false;      // Load Pixtral Vision encoder (FP16, ~3.08 GiB)
     bool vision_ondemand = false;    // Issue #37: keep Pixtral Vision weights in pinned RAM and load to GPU on-demand

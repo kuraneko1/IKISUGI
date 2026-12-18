@@ -32,6 +32,7 @@ struct Tp2Rank {
     cudaEvent_t ev_mqa_copied = nullptr;
     cublasHandle_t cublas = nullptr;
     std::vector<void*> gpu_allocs;
+    size_t total_alloc_bytes = 0;
 
     // Weights (all 44 blocks + MTP + final norm + half LMHead)
     std::vector<BlockWeights> blocks;
@@ -158,6 +159,7 @@ struct Tp2Rank {
             if (ce != cudaSuccess) { cudaFree(p); err = cudaGetErrorString(ce); return false; }
         }
         gpu_allocs.push_back(p);
+        total_alloc_bytes += count * sizeof(T);
         ptr = static_cast<T*>(p);
         return true;
     }
@@ -170,6 +172,7 @@ struct Tp2Rank {
         if (mtp_graph) { cudaGraphExecDestroy(mtp_graph); mtp_graph = nullptr; }
         for (void* p : gpu_allocs) if (p) cudaFree(p);
         gpu_allocs.clear();
+        total_alloc_bytes = 0;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (ev_mqa_ready) { cudaEventDestroy(ev_mqa_ready); ev_mqa_ready = nullptr; }
         if (ev_mqa_copied) { cudaEventDestroy(ev_mqa_copied); ev_mqa_copied = nullptr; }
@@ -209,6 +212,12 @@ struct Tp2Runner {
     int pos = 0;
     int mtp_pos = 0;
     bool initialized = false;
+    // Per-GPU memory accounting exposed to Mistral5Stats / verbose Memory plan (#177)
+    size_t mem_expert_bytes_per_gpu = 0;
+    size_t mem_kv_state_bytes_per_gpu = 0;
+    size_t mem_dense_workspace_bytes_per_gpu = 0;
+    size_t mem_total_bytes_per_gpu = 0;
+    int total_experts_loaded = 0;
 
     ~Tp2Runner() { destroy(); }
 
@@ -405,6 +414,13 @@ struct Tp2Runner {
         if (opts.mxfp4_split_half) {
             err = "--split-half is not supported with --tp 2 (TP2 requires OCP interleaved MXFP4 experts)";
             return false;
+        }
+        if (opts.vram_cache_gb > 0.0) {
+            err = "--vram-cache-gb is not supported with --tp 2 (all MXFP4 experts are sharded and stay 100% VRAM-resident)";
+            return false;
+        }
+        if (std::fabs(opts.vram_headroom_gb - 1.5) > 1e-9) {
+            std::fprintf(stderr, "[mistral5-tp2] note: --vram-headroom-gb=%.3g is ignored with --tp 2 (all experts stay VRAM-resident; allocation checks free VRAM)\n", opts.vram_headroom_gb);
         }
         if (!validate_config(err)) return false;
         if (opts.verbose) {
@@ -861,9 +877,30 @@ struct Tp2Runner {
             }
         }
         staging.release();
+        const size_t expert_cache_bytes = (size_t)total_experts * expert_bytes_loc;
+        const size_t kv_state_bytes =
+            (size_t)n_kv_layers * (size_t)max_ctx_loc *
+                ((size_t)(2 * KV_DIM + ID) + (size_t)(2 * (KV_DIM / 32) + (ID / 32)) * sizeof(__half)) +
+            (size_t)cfg.n_gdp_layers * per_gdp * 5 * sizeof(float);
+        const size_t total_bytes = std::max(r[0].total_alloc_bytes, r[1].total_alloc_bytes);
+        const size_t non_expert = expert_cache_bytes + kv_state_bytes;
+        mem_expert_bytes_per_gpu = expert_cache_bytes;
+        mem_kv_state_bytes_per_gpu = kv_state_bytes;
+        mem_dense_workspace_bytes_per_gpu = (total_bytes > non_expert) ? (total_bytes - non_expert) : 0;
+        mem_total_bytes_per_gpu = total_bytes;
+        total_experts_loaded = total_experts;
         reset();
         initialized = true;
         if (opts.verbose) {
+            const double gib = 1024.0 * 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                "[mistral5-tp2] Memory plan (per GPU): Dense+LMHead+Workspace=%.2f GiB | Q8 KV+DSA+GDP=%.2f GiB | "
+                "MXFP4 Expert Cache=%.2f GiB (%d/%d = 100.0%%) | Total=%.2f GiB\n",
+                (double)mem_dense_workspace_bytes_per_gpu / gib,
+                (double)mem_kv_state_bytes_per_gpu / gib,
+                (double)mem_expert_bytes_per_gpu / gib,
+                total_experts, total_experts,
+                (double)mem_total_bytes_per_gpu / gib);
             std::fprintf(stderr, "[mistral5-tp2] Ready on 2-GPU Exact TP=2 + Split-KV (GPU %d+%d, P2P=ON, 100.0%% VRAM experts).\n",
                          r[0].gpu_id, r[1].gpu_id);
         }

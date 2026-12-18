@@ -2227,6 +2227,12 @@ struct Mistral5Engine::Impl {
                 return false;
             }
             mtp.loaded = tp2->r[0].mtp.loaded;
+            stats.vram_expert_cache_bytes = tp2->mem_expert_bytes_per_gpu;
+            stats.vram_kv_state_bytes = tp2->mem_kv_state_bytes_per_gpu;
+            stats.vram_dense_bytes = tp2->mem_dense_workspace_bytes_per_gpu;
+            stats.vram_expert_slots = tp2->total_experts_loaded;
+            stats.total_experts = tp2->total_experts_loaded;
+            stats.ram_expert_bytes = 0;
             max_batch_T = 2 * Tp2Runner::kTpBatchT;
             n_stages = 1;
             p2p_ok = true;
