@@ -26,6 +26,8 @@ struct NvtxScope {
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -185,8 +187,32 @@ struct Mistral5Engine::Impl {
     Mistral5Options opts;
     TekkenTokenizer tokenizer;
     Mistral5Stats stats;
+    mutable std::mutex stats_mu;
     int pos = 0;
+    std::atomic<int> pos_pub{0};
     std::atomic<bool> stop_requested{false};
+
+    void add_hits(uint64_t hits, uint64_t misses) {
+        if (hits == 0 && misses == 0) return;
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.expert_hits += hits;
+        stats.expert_misses += misses;
+    }
+    void add_prefill_stats(double ms, int toks) {
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.prefill_ms += ms;
+        stats.prefill_tokens += toks;
+    }
+    void add_decode_stats(double ms, int toks) {
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.decode_ms += ms;
+        stats.decode_tokens += toks;
+    }
+    void add_mtp_stats(uint64_t proposed, uint64_t accepted) {
+        std::lock_guard<std::mutex> lk(stats_mu);
+        stats.mtp_proposed += proposed;
+        stats.mtp_accepted += accepted;
+    }
 
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -757,6 +783,74 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
+    bool validate_config(std::string& err) const {
+        auto fail = [&](const std::string& msg) {
+            err = "unsupported Mistral5 config: " + msg;
+            return false;
+        };
+        if (opts.max_ctx <= 0) return fail("max_ctx must be > 0");
+        if (cfg.max_position_embeddings <= 0 || opts.max_ctx > cfg.max_position_embeddings)
+            return fail("max_ctx exceeds max_position_embeddings");
+        if (cfg.dim <= 0 || cfg.dim > 4096 || (cfg.dim % 4) != 0)
+            return fail("dim out of supported range (must be >0, <=4096, multiple of 4)");
+        if (cfg.hidden_dim <= 0 || (cfg.hidden_dim % 32) != 0)
+            return fail("hidden_dim must be >0 and multiple of 32");
+        if (cfg.vocab_size <= 0) return fail("vocab_size must be > 0");
+        if (cfg.wr_count <= 0 || cfg.wr_count > 8)
+            return fail("wr_count must be in 1..8");
+        if (!(cfg.wr_max_forget >= 0.0f && cfg.wr_max_forget <= 1.0f))
+            return fail("wr_max_forget must be in [0,1]");
+        if (cfg.n_experts <= 0 || cfg.n_experts > 512)
+            return fail("n_experts must be in 1..512");
+        if (cfg.top_k <= 0 || cfg.top_k > 16 || cfg.top_k > cfg.n_experts)
+            return fail("top_k must be in 1..16 and <= n_experts");
+        if (cfg.n_shared_experts != 1)
+            return fail("only n_shared_experts=1 is supported");
+        if (cfg.expert_hidden_dim <= 0 || (cfg.expert_hidden_dim % 32) != 0)
+            return fail("expert_hidden_dim must be >0 and multiple of 32");
+        if (cfg.expert_latent_dim <= 0 || cfg.expert_latent_dim > 1024 ||
+            (cfg.expert_latent_dim % 32) != 0)
+            return fail("expert_latent_dim must be in 1..1024 and multiple of 32");
+        if (cfg.gdp_qk_heads <= 0 || cfg.gdp_v_heads <= 0 ||
+            cfg.gdp_qk_heads > cfg.gdp_v_heads ||
+            (cfg.gdp_v_heads % cfg.gdp_qk_heads) != 0)
+            return fail("gdp_qk_heads/gdp_v_heads invalid (v_heads must be a multiple of qk_heads)");
+        if (cfg.gdp_qk_head_dim <= 0 || cfg.gdp_qk_head_dim > 128)
+            return fail("gdp_qk_head_dim must be in 1..128");
+        if (cfg.gdp_v_head_dim <= 0 || cfg.gdp_v_head_dim > 256)
+            return fail("gdp_v_head_dim must be in 1..256");
+        if (cfg.gdp_conv_kernel <= 0 || cfg.gdp_conv_kernel - 1 > 8)
+            return fail("gdp_conv_kernel must be in 1..9");
+        if (cfg.gdp_num_householder <= 0 || cfg.gdp_num_householder > 32)
+            return fail("gdp_num_householder must be in 1..32");
+        if (cfg.dsa_n_heads <= 0 || cfg.dsa_n_heads > 64)
+            return fail("dsa_n_heads must be in 1..64");
+        if (cfg.dsa_head_dim <= 0 || cfg.dsa_head_dim > 256)
+            return fail("dsa_head_dim must be in 1..256");
+        if (cfg.dsa_top_k <= 0 || cfg.dsa_top_k > 1048576)
+            return fail("dsa_top_k out of range");
+        if (cfg.n_heads <= 0 || cfg.n_kv_heads <= 0 || cfg.n_kv_heads > cfg.n_heads ||
+            (cfg.n_heads % cfg.n_kv_heads) != 0)
+            return fail("n_heads/n_kv_heads invalid (n_heads must be a multiple of n_kv_heads)");
+        if (cfg.head_dim <= 0 || cfg.head_dim > 256 || (cfg.head_dim % 32) != 0)
+            return fail("head_dim must be in 1..256 and multiple of 32");
+        if (cfg.has_mtp && (cfg.mtp_depth < 0 || cfg.mtp_depth > 8))
+            return fail("mtp_depth must be in 0..8");
+        if (opts.enable_vision && cfg.has_vision) {
+            if (cfg.vis_dim <= 0 || cfg.vis_dim > 8192) return fail("vis_dim out of range");
+            if (cfg.vis_ff <= 0) return fail("vis_ff must be > 0");
+            if (cfg.vis_layers <= 0 || cfg.vis_layers > 128) return fail("vis_layers out of range");
+            if (cfg.vis_heads <= 0 || (cfg.vis_dim % cfg.vis_heads) != 0)
+                return fail("vis_heads invalid (vis_dim must be divisible by vis_heads)");
+            if (cfg.vis_patch <= 0 || cfg.vis_spatial_merge <= 0)
+                return fail("vis_patch/vis_spatial_merge must be > 0");
+            const int mult = cfg.vis_patch * cfg.vis_spatial_merge;
+            if (cfg.vis_max_image_size < mult)
+                return fail("vis_max_image_size too small");
+        }
+        return true;
+    }
+
     bool load(const std::string& model_dir, const Mistral5Options& opt, std::string& err) {
         opts = opt;
         auto t0 = std::chrono::steady_clock::now();
@@ -820,6 +914,7 @@ struct Mistral5Engine::Impl {
             if (!tokenizer.load(model_dir + "/tekken.json", err)) return false;
             if (!st.open_dir(model_dir, err)) return false;
         }
+        if (!validate_config(err)) return false;
 
         // Create streams & cuBLAS handle on each stage
         for (int s = 0; s < n_stages; ++s) {
@@ -1468,15 +1563,15 @@ struct Mistral5Engine::Impl {
         // Warmup cuBLAS Tensor Core GEMM on each stage so first prefill doesn't pay lazy JIT latency.
         if (!blocks.empty() && blocks[0].gdp.wq) {
             if (!switch_stage(0, err)) return false;
-            cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream);
-            linear_fp16(d_q, blocks[0].gdp.wq, d_x, 4, QK_DIM, E, err);
-            cudaStreamSynchronize(stream);
+            M5_CUDA_CHECK(cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream));
+            if (!linear_fp16(d_q, blocks[0].gdp.wq, d_x, 4, QK_DIM, E, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         if (n_stages > 1 && d_lm_head) {
             if (!switch_stage(1, err)) return false;
-            cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream);
-            linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err);
-            cudaStreamSynchronize(stream);
+            M5_CUDA_CHECK(cudaMemsetAsync(d_x, 0, (size_t)4 * E * sizeof(float), stream));
+            if (!linear_fp16(d_logits, d_lm_head, d_x, 1, cfg.vocab_size, E, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             if (!switch_stage(0, err)) return false;
         }
 
@@ -1503,6 +1598,7 @@ struct Mistral5Engine::Impl {
 
     void reset() {
         pos = 0;
+        pos_pub.store(0, std::memory_order_relaxed);
         mtp_pos = 0;
         prefix_valid = false;
         std::string dummy_err;
@@ -1846,6 +1942,7 @@ struct Mistral5Engine::Impl {
             M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_h, prefix_mtp_h.data(), (size_t)cfg.dim * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
         pos = prefix_pos;
+        pos_pub.store(pos, std::memory_order_relaxed);
         mtp_pos = prefix_mtp_pos;
         return true;
     }
@@ -1871,13 +1968,15 @@ struct Mistral5Engine::Impl {
         {
             NvtxScope _nv_grp("MoE_Host_GroupSort");
             std::fill(h_moe_counts.begin(), h_moe_counts.end(), 0);
+            uint64_t hit_inc = 0, miss_inc = 0;
             for (int tk = 0; tk < n_pairs; ++tk) {
                 int e = h_top_idx_pin[tk];
                 if (e < 0 || e >= NE) e = 0;
                 ++h_moe_counts[(size_t)e];
-                if (h_slot_of[(size_t)mi][(size_t)e] >= 0) ++stats.expert_hits;
-                else ++stats.expert_misses;
+                if (h_slot_of[(size_t)mi][(size_t)e] >= 0) ++hit_inc;
+                else ++miss_inc;
             }
+            add_hits(hit_inc, miss_inc);
             h_vram_grps.clear();
             h_ram_grps.clear();
             int cursor = 0;
@@ -2326,8 +2425,9 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
                 M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[1], stream));
             }
-            stats.expert_hits += (uint64_t)T * (uint64_t)K * (uint64_t)cfg.n_moe_layers;
+            add_hits((uint64_t)T * (uint64_t)K * (uint64_t)cfg.n_moe_layers, 0);
             pos += T;
+            pos_pub.store(pos, std::memory_order_relaxed);
             if (all_logits_out) {
                 all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
                 M5_CUDA_CHECK(cudaMemcpyAsync(all_logits_out->data(), d_logits,
@@ -2475,12 +2575,14 @@ struct Mistral5Engine::Impl {
             // Dispatch CPU miss experts asynchronously while V100 executes Phase B!
             if (need_cpu_moe) {
                 cpu_jobs.clear();
+                uint64_t hit_inc = 0, miss_inc = 0;
                 for (int tk = 0; tk < T * K; ++tk) {
                     if (h_top_slot_pin[tk] >= 0) {
-                        ++stats.expert_hits;
+                        ++hit_inc;
                     } else {
-                        ++stats.expert_misses;
+                        ++miss_inc;
                         int e = h_top_idx_pin[tk];
+                        if (e < 0 || e >= NE) { err = "router returned invalid expert index"; return false; }
                         int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
                         int t = tk / K;
                         Mxfp4CpuPool::Job job;
@@ -2491,13 +2593,14 @@ struct Mistral5Engine::Impl {
                         cpu_jobs.push_back(job);
                     }
                 }
+                add_hits(hit_inc, miss_inc);
                 if (!cpu_jobs.empty()) {
                     cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
                                            cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
                     cpu_dispatched = true;
                 }
             } else {
-                stats.expert_hits += (uint64_t)T * (uint64_t)K;
+                add_hits((uint64_t)T * (uint64_t)K, 0);
             }
 
             // Phase B: Mixer (GDP/MQA, fused WR write + shared_experts read) + GPU VRAM MXFP4 experts + Shared Expert
@@ -2580,6 +2683,7 @@ struct Mistral5Engine::Impl {
         }
 
         pos += T;
+        pos_pub.store(pos, std::memory_order_relaxed);
 
         // Official MistralLarge5Model.forward() feeds post-wide_residual_readout, post-out_norm hidden states into MTP!
         if (save_mtp_h && mtp.loaded) {
@@ -2797,12 +2901,14 @@ struct Mistral5Engine::Impl {
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
 
                 cpu_jobs.clear();
+                uint64_t hit_inc = 0, miss_inc = 0;
                 for (int tk = 0; tk < T * K; ++tk) {
                     if (h_top_slot_pin[tk] >= 0) {
-                        ++stats.expert_hits;
+                        ++hit_inc;
                     } else {
-                        ++stats.expert_misses;
+                        ++miss_inc;
                         int e = h_top_idx_pin[tk];
+                        if (e < 0 || e >= NE) { err = "MTP router returned invalid expert index"; return false; }
                         int rslot = h_ram_slot_of[(size_t)mi][(size_t)e];
                         int t = tk / K;
                         Mxfp4CpuPool::Job job;
@@ -2813,13 +2919,14 @@ struct Mistral5Engine::Impl {
                         cpu_jobs.push_back(job);
                     }
                 }
+                add_hits(hit_inc, miss_inc);
                 if (!cpu_jobs.empty()) {
                     cpu_pool->submit_async(cpu_jobs.data(), (int)cpu_jobs.size(), LD, FE,
                                            cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
                     cpu_dispatched = true;
                 }
             } else {
-                stats.expert_hits += (uint64_t)T * (uint64_t)K;
+                add_hits((uint64_t)T * (uint64_t)K, 0);
             }
 
             if (!run_mtp_mqa()) return false;
@@ -3054,8 +3161,8 @@ struct Mistral5Engine::Impl {
             uint8_t* vptr = d_expert_cache + (size_t)vslot * expert_bytes;
             uint8_t* rptr = h_ram_experts.data() + (size_t)rslot * expert_bytes;
 
-            cudaMemcpy(tmp.data(), vptr, expert_bytes, cudaMemcpyDeviceToHost);
-            cudaMemcpy(vptr, rptr, expert_bytes, cudaMemcpyHostToDevice);
+            if (cudaMemcpy(tmp.data(), vptr, expert_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+            if (cudaMemcpy(vptr, rptr, expert_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
             std::memcpy(rptr, tmp.data(), expert_bytes);
 
             h_slot_of[(size_t)pm][(size_t)pe] = vslot;
@@ -3068,7 +3175,9 @@ struct Mistral5Engine::Impl {
         for (int m = 0; m < n_moe_total; ++m) {
             std::memcpy(flat.data() + (size_t)m * NE, h_slot_of[(size_t)m].data(), (size_t)NE * sizeof(int32_t));
         }
-        cudaMemcpy(d_slot_of, flat.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (cudaMemcpy(d_slot_of, flat.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return 0;
+        }
         return swaps;
     }
 };
@@ -3090,6 +3199,34 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
     if (tokens.empty()) { if (nsys_prof) cudaProfilerStop(); err = "empty token list"; return false; }
     auto t0 = std::chrono::steady_clock::now();
 
+    bool do_mtp = sync_mtp && impl_->mtp.loaded;
+    if (impl_->mtp.loaded) {
+        if (do_mtp) {
+            if (impl_->pos == 0) {
+                impl_->mtp_pos = 0;
+            } else if (impl_->mtp_pos == impl_->pos - 1) {
+                // Continuation prefill: feed this call's first token with the previous context's
+                // last hidden state before forward_chunk overwrites d_mtp_h.
+                if (!impl_->mtp_forward(tokens.data(), impl_->d_mtp_h, 1, impl_->mtp_pos,
+                                        false, nullptr, nullptr, err)) {
+                    if (nsys_prof) cudaProfilerStop();
+                    return false;
+                }
+                impl_->mtp_pos += 1;
+            } else if (impl_->mtp_pos == impl_->pos) {
+                // Caller already fed the first suffix token pair (prefix-cache reuse path).
+            } else {
+                if (impl_->opts.verbose) {
+                    std::fprintf(stderr, "[mistral5] MTP state not synchronized with context; drafting disabled for this prefill\n");
+                }
+                do_mtp = false;
+                impl_->mtp_pos = -1;
+            }
+        } else {
+            impl_->mtp_pos = -1;
+        }
+    }
+
     // Prompt-adaptive large prefill slab (Issue #18): {1024, 4096, 8192} via Phase-Split VRAM elasticity
     if (tokens.size() > (size_t)Impl::kBaseBatchT) {
         int want_T = (tokens.size() <= 4096) ? (int)tokens.size() : std::min<int>(Impl::kMaxSlabT, (int)tokens.size());
@@ -3101,7 +3238,6 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
 
     size_t off = 0;
     const int E = impl_->cfg.dim;
-    const bool do_mtp = sync_mtp && impl_->mtp.loaded;
     bool ok = true;
     while (off < tokens.size()) {
         if (impl_->stop_requested.load(std::memory_order_relaxed)) {
@@ -3127,8 +3263,13 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
                 impl_->mtp_pos += mtp_n;
             }
             if (last && chunk > 1) {
-                cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
-                                (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                                       (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                if (copy_err != cudaSuccess) {
+                    err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
+                    ok = false;
+                    break;
+                }
             }
         }
         off += (size_t)chunk;
@@ -3142,10 +3283,12 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
         cudaStreamSynchronize(impl_->stream);
         cudaProfilerStop();
     }
-    if (!ok) return false;
+    if (!ok) {
+        if (impl_->mtp.loaded) impl_->mtp_pos = -1;
+        return false;
+    }
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-    impl_->stats.prefill_tokens += (int)tokens.size();
+    impl_->add_prefill_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), (int)tokens.size());
     return true;
 }
 
@@ -3155,8 +3298,9 @@ bool Mistral5Engine::decode_one(int32_t token_id, std::vector<float>& logits_out
     bool ok = impl_->forward_chunk(&token_id, 1, true, &logits_out, err);
     auto t1 = std::chrono::steady_clock::now();
     if (ok) {
-        impl_->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        impl_->stats.decode_tokens += 1;
+        impl_->add_decode_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1);
+        // A plain decode step advances the main context without updating MTP KV.
+        if (impl_->mtp.loaded) impl_->mtp_pos = -1;
     }
     return ok;
 }
@@ -3281,10 +3425,12 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
     Mistral5Engine& engine = *this;
     std::mt19937_64 rng(params.seed);
     const int32_t eos = impl->tokenizer.eos_id();
-    const bool use_mtp = (params.use_mtp && impl->mtp.loaded && params.max_tokens > 1);
+    const bool use_mtp = (params.use_mtp && impl->mtp.loaded && params.max_tokens > 1 &&
+                          impl->mtp_pos == impl->pos - 1);
     const bool mtp_stochastic = (params.temperature > 0.0f);
 
     if (!use_mtp) {
+        if (impl->mtp.loaded) impl->mtp_pos = -1;
         if (params.temperature <= 0.0f) {
             // Fast greedy T=1 path: GPU argmax + 4-byte D2H inside CUDA Graph (avoids 1.05 MB logits copy!)
             int32_t next_tok = sample_logits(logits, params, rng);
@@ -3302,8 +3448,7 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                         return false;
                     }
                     auto t1 = std::chrono::steady_clock::now();
-                    impl->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    impl->stats.decode_tokens += 1;
+                    impl->add_decode_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1);
                     next_tok = out_tok;
                 }
             }
@@ -3341,6 +3486,7 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
 
     while (emitted < params.max_tokens) {
         if (impl->stop_requested.load(std::memory_order_relaxed)) break;
+        if (impl->pos + 1 > impl->opts.max_ctx) break;
         int rem = params.max_tokens - emitted;
         int D = std::min(max_D, rem - 1);
         if (D <= 0 || impl->pos + 1 + D > impl->opts.max_ctx) {
@@ -3429,23 +3575,22 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
             }
             bonus = verify_out[(size_t)n_accept];
         }
-        impl->stats.mtp_proposed += (uint64_t)D;
-        impl->stats.mtp_accepted += (uint64_t)n_accept;
+        impl->add_mtp_stats((uint64_t)D, (uint64_t)n_accept);
 
         // 4. Rollback pos + GDP state if partial rejection, and set d_mtp_h to h_main[n_accept]
         impl->pos = pos_before + n_accept + 1;
+        impl->pos_pub.store(impl->pos, std::memory_order_relaxed);
         impl->mtp_pos = impl->pos - 1;
         if (n_accept < D) {
             if (!impl->restore_gdp_snapshot(n_accept, err)) return false;
         }
         if (n_accept > 0) {
-            cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h + (size_t)n_accept * E,
-                            (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl->stream);
+            M5_CUDA_CHECK(cudaMemcpyAsync(impl->d_mtp_h, impl->d_mtp_h + (size_t)n_accept * E,
+                                          (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl->stream));
         }
 
         auto t1 = std::chrono::steady_clock::now();
-        impl->stats.decode_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        impl->stats.decode_tokens += (n_accept + 1);
+        impl->add_decode_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), n_accept + 1);
 
         // 5. Emit accepted draft tokens + bonus token
         bool hit_eos = false;
@@ -3476,7 +3621,8 @@ bool Mistral5Engine::generate(const std::string& prompt,
     // Prefix Cache Reuse: if cached prompt is a strict prefix of `ids` (e.g. multi-turn chat),
     // restore the 30.19 MiB GDP snapshot + KV pos and prefill ONLY the new suffix tokens!
     size_t reuse = 0;
-    if (impl_->prefix_valid && impl_->prefix_tokens.size() >= 16 && ids.size() > impl_->prefix_tokens.size()) {
+    if (impl_->prefix_valid && impl_->prefix_tokens.size() >= 16 && ids.size() > impl_->prefix_tokens.size() &&
+        (!sync_mtp || impl_->prefix_mtp_pos == impl_->prefix_pos - 1)) {
         if (std::equal(impl_->prefix_tokens.begin(), impl_->prefix_tokens.end(), ids.begin())) {
             if (impl_->restore_prefix_snapshot(err)) {
                 reuse = impl_->prefix_tokens.size();
@@ -3543,13 +3689,42 @@ bool Mistral5Engine::generate_with_image(const std::string& prompt,
     int img_cursor = 0;
     const int E = impl_->cfg.dim;
     size_t off = 0;
-    const bool do_mtp = (params.use_mtp && impl_->mtp.loaded && params.max_tokens > 1);
+    bool do_mtp = (params.use_mtp && impl_->mtp.loaded && params.max_tokens > 1);
+    if (impl_->mtp.loaded) {
+        if (do_mtp) {
+            if (impl_->pos == 0) {
+                impl_->mtp_pos = 0;
+            } else if (impl_->mtp_pos == impl_->pos - 1) {
+                if (!impl_->mtp_forward(ids.data(), impl_->d_mtp_h, 1, impl_->mtp_pos,
+                                        false, nullptr, nullptr, err)) {
+                    return false;
+                }
+                impl_->mtp_pos += 1;
+            } else if (impl_->mtp_pos == impl_->pos) {
+                // Caller already fed the first token pair.
+            } else {
+                if (impl_->opts.verbose) {
+                    std::fprintf(stderr, "[mistral5] MTP state not synchronized with context; drafting disabled for this image prefill\n");
+                }
+                do_mtp = false;
+                impl_->mtp_pos = -1;
+            }
+        } else {
+            impl_->mtp_pos = -1;
+        }
+    }
     while (off < ids.size()) {
+        if (impl_->stop_requested.load(std::memory_order_relaxed)) {
+            err = "stopped";
+            if (impl_->mtp.loaded) impl_->mtp_pos = -1;
+            return false;
+        }
         int chunk = (int)std::min<size_t>((size_t)impl_->max_batch_T, ids.size() - off);
         bool last = (off + (size_t)chunk == ids.size());
         if (!impl_->forward_chunk(ids.data() + off, chunk, last, last ? &logits : nullptr, err,
                                   img_embeds.data(), hm * wm, &img_cursor,
                                   false, false, nullptr, do_mtp)) {
+            if (impl_->mtp.loaded) impl_->mtp_pos = -1;
             return false;
         }
         if (do_mtp) {
@@ -3557,20 +3732,20 @@ bool Mistral5Engine::generate_with_image(const std::string& prompt,
             if (mtp_n > 0) {
                 if (!impl_->mtp_forward(ids.data() + off + 1, impl_->d_mtp_h, mtp_n, impl_->mtp_pos,
                                         false, nullptr, nullptr, err)) {
+                    impl_->mtp_pos = -1;
                     return false;
                 }
                 impl_->mtp_pos += mtp_n;
             }
             if (last && chunk > 1) {
-                cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
-                                (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                M5_CUDA_CHECK(cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                              (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream));
             }
         }
         off += (size_t)chunk;
     }
     auto t1 = std::chrono::steady_clock::now();
-    impl_->stats.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-    impl_->stats.prefill_tokens += (int)ids.size();
+    impl_->add_prefill_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), (int)ids.size());
 
     return run_decode_loop(logits, params, on_token, err);
 }
@@ -3584,7 +3759,10 @@ std::vector<int32_t> Mistral5Engine::encode(const std::string& text, bool add_bo
 std::string Mistral5Engine::decode(const std::vector<int32_t>& ids) const { return impl_->tokenizer.decode(ids); }
 std::string Mistral5Engine::decode_token(int32_t id) const { return impl_->tokenizer.decode_token(id); }
 const Mistral5Config& Mistral5Engine::config() const { return impl_->cfg; }
-Mistral5Stats Mistral5Engine::stats() const { return impl_->stats; }
-int Mistral5Engine::current_pos() const { return impl_->pos; }
+Mistral5Stats Mistral5Engine::stats() const {
+    std::lock_guard<std::mutex> lk(impl_->stats_mu);
+    return impl_->stats;
+}
+int Mistral5Engine::current_pos() const { return impl_->pos_pub.load(std::memory_order_relaxed); }
 
 } // namespace strata::mistral5
