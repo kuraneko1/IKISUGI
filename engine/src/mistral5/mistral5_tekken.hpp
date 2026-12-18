@@ -1,9 +1,12 @@
 #pragma once
 
 #include "mistral5_safetensors.hpp"
+#include "mistral5_unicode.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -17,7 +20,174 @@ class TekkenTokenizer {
     std::vector<std::string> id_to_bytes_;
     std::unordered_map<std::string, int32_t> bytes_to_rank_;
     std::unordered_map<std::string, int32_t> special_to_id_;
+    std::vector<std::pair<std::string, int32_t>> specials_sorted_;
     int32_t byte_to_id_[256] = {};
+
+    struct CpInfo {
+        uint32_t cp;
+        uint16_t flags;
+        size_t off;
+    };
+
+    static uint16_t unicode_flags(uint32_t cp) {
+        size_t lo = 0, hi = kUnicodeRangesCount;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            const auto& r = kUnicodeRanges[mid];
+            if (cp < r.start) hi = mid;
+            else if (cp > r.end) lo = mid + 1;
+            else return r.flags;
+        }
+        return 0;
+    }
+
+    static void decode_codepoints(const std::string& s, std::vector<CpInfo>& out) {
+        out.clear();
+        out.reserve(s.size());
+        const size_t len = s.size();
+        size_t i = 0;
+        while (i < len) {
+            const unsigned char c = (unsigned char)s[i];
+            uint32_t cp = c;
+            size_t n = 1;
+            if (c < 0x80) {
+                n = 1;
+            } else if (c >= 0xC2 && c <= 0xDF && i + 1 < len &&
+                       ((unsigned char)s[i + 1] & 0xC0) == 0x80) {
+                cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+                n = 2;
+            } else if (c >= 0xE0 && c <= 0xEF && i + 2 < len &&
+                       ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                       ((unsigned char)s[i + 2] & 0xC0) == 0x80) {
+                uint32_t v = ((uint32_t)(c & 0x0F) << 12) |
+                             ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 6) |
+                             ((unsigned char)s[i + 2] & 0x3F);
+                if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) { cp = v; n = 3; }
+            } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < len &&
+                       ((unsigned char)s[i + 1] & 0xC0) == 0x80 &&
+                       ((unsigned char)s[i + 2] & 0xC0) == 0x80 &&
+                       ((unsigned char)s[i + 3] & 0xC0) == 0x80) {
+                uint32_t v = ((uint32_t)(c & 0x07) << 18) |
+                             ((uint32_t)((unsigned char)s[i + 1] & 0x3F) << 12) |
+                             ((uint32_t)((unsigned char)s[i + 2] & 0x3F) << 6) |
+                             ((unsigned char)s[i + 3] & 0x3F);
+                if (v >= 0x10000 && v <= 0x10FFFF) { cp = v; n = 4; }
+            }
+            out.push_back({cp, n > 1 ? unicode_flags(cp) : (c < 0x80 ? unicode_flags(cp) : (uint16_t)0), i});
+            i += n;
+        }
+    }
+
+    // Exact Tekken v15 / tiktoken-style pre-tokenization pattern:
+    // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    // |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    // |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+    // | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    std::vector<std::string> pretokenize_chunks(const std::string& buf) const {
+        std::vector<std::string> chunks;
+        std::vector<CpInfo> cps;
+        decode_codepoints(buf, cps);
+        const size_t n = cps.size();
+        if (n == 0) return chunks;
+        auto fl = [&](size_t i) -> uint16_t { return cps[i].flags; };
+        auto is_space = [&](size_t i) { return (fl(i) & 0x100u) != 0; };
+        auto not_lno_opt = [&](size_t i) {
+            uint32_t c = cps[i].cp;
+            return c != '\r' && c != '\n' && (fl(i) & 0x81u) == 0;
+        };
+        auto try_alt1 = [&](size_t q) -> size_t {
+            if (q >= n) return 0;
+            size_t r = q;
+            while (r < n && (fl(r) & 0x5Eu)) ++r; // Lu Lt Lm Lo M
+            for (size_t k = r + 1; k-- > q;) {
+                if (k < n && (fl(k) & 0x78u)) { // Ll Lm Lo M
+                    size_t e = k;
+                    while (e < n && (fl(e) & 0x78u)) ++e;
+                    return e;
+                }
+            }
+            return 0;
+        };
+        auto try_alt2 = [&](size_t q) -> size_t {
+            if (q >= n) return 0;
+            size_t r = q;
+            while (r < n && (fl(r) & 0x5Eu)) ++r;
+            if (r == q) return 0;
+            size_t e = r;
+            while (e < n && (fl(e) & 0x78u)) ++e;
+            return e;
+        };
+        auto try_alt5 = [&](size_t q) -> size_t {
+            if (q >= n) return 0;
+            size_t r = q;
+            while (r < n && !(fl(r) & 0x100u) && !(fl(r) & 0x81u)) ++r;
+            if (r == q) return 0;
+            while (r < n && (cps[r].cp == '\r' || cps[r].cp == '\n' || cps[r].cp == '/')) ++r;
+            return r;
+        };
+
+        size_t p = 0;
+        while (p < n) {
+            size_t end = 0;
+            // 1. ...upper* lower+
+            if (not_lno_opt(p)) { end = try_alt1(p + 1); if (end) goto matched; }
+            end = try_alt1(p); if (end) goto matched;
+            // 2. ...upper+ lower*
+            if (not_lno_opt(p)) { end = try_alt2(p + 1); if (end) goto matched; }
+            end = try_alt2(p); if (end) goto matched;
+            // 3/4. numbers grouped from the right in 1-3 digits
+            if (fl(p) & 0x80u) {
+                size_t r = p;
+                while (r < n && (fl(r) & 0x80u)) ++r;
+                size_t take = (r - p) % 3;
+                if (take == 0) take = 3;
+                end = p + take;
+                goto matched;
+            }
+            // 5. optional leading ASCII space + punctuation/symbol run + CR/LF/slash tail
+            if (cps[p].cp == ' ') { end = try_alt5(p + 1); if (end) goto matched; }
+            end = try_alt5(p); if (end) goto matched;
+            // 6. whitespace prefix through the last newline
+            if (is_space(p)) {
+                size_t r = p;
+                while (r < n && is_space(r)) ++r;
+                for (size_t k = r; k > p; --k) {
+                    if (cps[k - 1].cp == '\r' || cps[k - 1].cp == '\n') {
+                        end = k;
+                        goto matched;
+                    }
+                }
+            }
+            // 7. whitespace run leaving the final whitespace char when followed by non-space
+            if (is_space(p)) {
+                size_t r = p;
+                while (r < n && is_space(r)) ++r;
+                if (r == n || r - p >= 2) {
+                    end = (r == n) ? r : (r - 1);
+                    goto matched;
+                }
+            }
+            // 8. remaining whitespace
+            if (is_space(p)) {
+                size_t r = p;
+                while (r < n && is_space(r)) ++r;
+                end = r;
+                goto matched;
+            }
+            end = p + 1; // safety fallback (should be unreachable)
+        matched:
+            if (end <= p) end = p + 1;
+            const size_t b0 = cps[p].off;
+            const size_t b1 = (end < n) ? cps[end].off : buf.size();
+            chunks.emplace_back(buf.data() + b0, b1 - b0);
+            p = end;
+        }
+        return chunks;
+    }
+
+    void pretokenize_encode(const std::string& buf, std::vector<int32_t>& ids) const {
+        for (const auto& chunk : pretokenize_chunks(buf)) bpe_encode_chunk(chunk, ids);
+    }
 
     static std::string b64_decode(const std::string& in) {
         static const int8_t T[256] = {
@@ -95,7 +265,9 @@ class TekkenTokenizer {
             if (f != bytes_to_rank_.end()) {
                 out.push_back(f->second + num_special_);
             } else {
-                for (unsigned char b : s) out.push_back(byte_to_id_[b]);
+                for (unsigned char b : s) {
+                    if (byte_to_id_[b] >= 0) out.push_back(byte_to_id_[b]);
+                }
             }
         }
     }
@@ -110,6 +282,8 @@ public:
         bytes_to_rank_.clear();
         bytes_to_rank_.reserve((size_t)vocab_size_);
         special_to_id_.clear();
+        specials_sorted_.clear();
+        for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
 
         if (root.has("special_tokens")) {
             for (const auto& sp : root["special_tokens"].arr) {
@@ -136,6 +310,12 @@ public:
                 }
             }
         }
+        for (const auto& kv : special_to_id_) specials_sorted_.emplace_back(kv.first, kv.second);
+        std::sort(specials_sorted_.begin(), specials_sorted_.end(),
+                  [](const auto& a, const auto& b) {
+                      if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
+                      return a.first < b.first;
+                  });
         return true;
     }
 
@@ -154,6 +334,7 @@ public:
     int32_t bos_id() const { return 1; }
     int32_t eos_id() const { return 2; }
     int vocab_size() const { return vocab_size_; }
+    std::vector<std::string> pretokenize(const std::string& text) const { return pretokenize_chunks(text); }
 
     // Pre-tokenize text into word/punctuation/whitespace chunks and apply BPE.
     // Handles special tokens like [INST], [/INST], <s>, </s> verbatim.
@@ -166,44 +347,15 @@ public:
         std::string buf;
         auto flush_buf = [&]() {
             if (buf.empty()) return;
-            // Simple whitespace/word splitter close to Tekken's regex for ASCII/UTF-8 text
-            size_t i = 0;
-            while (i < buf.size()) {
-                size_t start = i;
-                unsigned char c = (unsigned char)buf[i];
-                if (c == '\r' || c == '\n') {
-                    while (i < buf.size() && (buf[i] == '\r' || buf[i] == '\n')) ++i;
-                } else if (c == ' ' || c == '\t') {
-                    ++i;
-                    // Attach following word (standard GPT2/Tekken leading-space word merge)
-                    if (i < buf.size() && (unsigned char)buf[i] > 0x20) {
-                        bool is_alnum = std::isalnum((unsigned char)buf[i]) || (unsigned char)buf[i] >= 0x80;
-                        if (is_alnum) {
-                            while (i < buf.size() && (std::isalnum((unsigned char)buf[i]) || (unsigned char)buf[i] >= 0x80)) ++i;
-                        } else {
-                            while (i < buf.size() && (unsigned char)buf[i] > 0x20 && !std::isalnum((unsigned char)buf[i]) && (unsigned char)buf[i] < 0x80) ++i;
-                        }
-                    } else {
-                        while (i < buf.size() && (buf[i] == ' ' || buf[i] == '\t')) ++i;
-                    }
-                } else if (std::isdigit(c)) {
-                    // Tekken pre-tokenization regex (\p{N}) splits numbers into single digits.
-                    ++i;
-                } else if (std::isalpha(c) || c >= 0x80) {
-                    while (i < buf.size() && (std::isalpha((unsigned char)buf[i]) || (unsigned char)buf[i] >= 0x80)) ++i;
-                } else {
-                    while (i < buf.size() && (unsigned char)buf[i] > 0x20 && !std::isalnum((unsigned char)buf[i]) && (unsigned char)buf[i] < 0x80) ++i;
-                }
-                bpe_encode_chunk(buf.substr(start, i - start), ids);
-            }
+            pretokenize_encode(buf, ids);
             buf.clear();
         };
 
         while (pos < text.size()) {
             bool matched_sp = false;
             if (text[pos] == '[' || text[pos] == '<') {
-                // Check common control tokens
-                for (const auto& kv : special_to_id_) {
+                // Longest-match control tokens.
+                for (const auto& kv : specials_sorted_) {
                     const std::string& sp = kv.first;
                     if (sp.size() >= 3 && pos + sp.size() <= text.size() &&
                         std::memcmp(text.data() + pos, sp.data(), sp.size()) == 0) {
