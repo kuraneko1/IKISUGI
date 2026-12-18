@@ -6076,8 +6076,9 @@ struct Mistral5Engine::Impl {
                 kernels::vis_rope_2d_kernel<<<rg, 256, 0, stream>>>(
                     d_vq, d_vk, (uint32_t)N, (uint32_t)gh, (uint32_t)gw, (uint32_t)VH, (uint32_t)VHD, cfg.vis_rope_theta);
 
-                dim3 ag((uint32_t)VH, (uint32_t)N);
-                kernels::vis_attn_fp32_kernel<<<ag, (uint32_t)VHD, 0, stream>>>(
+                constexpr uint32_t kVisQ = kernels::kVisAttnQueriesPerBlock;
+                dim3 ag((uint32_t)(((uint64_t)N + kVisQ - 1u) / kVisQ), (uint32_t)VH);
+                kernels::vis_attn_fp32_kernel<kVisQ><<<ag, (uint32_t)VHD, 0, stream>>>(
                     d_vo, d_vq, d_vk, d_vv, (uint32_t)N, (uint32_t)VH, (uint32_t)VHD);
 
                 if (!vis_gemm(d_vh, lw.wo, d_vo, N, VD, VD)) return false;
