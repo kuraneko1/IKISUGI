@@ -169,6 +169,12 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-verify") opts.enable_gpu_verify = true;
         else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
         else if (a == "--logits-chunk") opts.logits_chunk_vocab = std::atoi(need("--logits-chunk"));
+        else if (a == "--kv-q8") opts.kv_q8 = true;
+        else if (a == "--vram-headroom-gb") {
+            double v = 1.5;
+            if (!parse_double_arg("--vram-headroom-gb", need("--vram-headroom-gb"), 0.25, 16.0, v)) return 2;
+            opts.vram_headroom_gb = v;
+        }
         else if (a == "--rebalance") do_rebalance = true;
         else if (a == "--serve") {
             if (!parse_int_arg("--serve", need("--serve"), 1, 65535, serve_port)) return 2;
