@@ -736,8 +736,11 @@ struct Tp2Runner {
             cudaMemcpy(r[rk].d_slot_of, flat.data(), (size_t)total_experts * sizeof(int32_t), cudaMemcpyHostToDevice);
         }
 
-        // Parallel GGUF expert sharding + SOA repack
-        constexpr int kWave = 64;
+        // Parallel GGUF expert sharding + host-side AOS->SOA repack (#135).
+        // Host threads read each full expert into one per-thread slot and emit the final SOA
+        // half-expert layout directly, so each GPU receives exactly one H2D copy per wave.
+        constexpr int kWave = 8;
+        const int load_th = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
         struct PinnedStaging {
             uint8_t* full = nullptr;
             uint8_t* half[2] = {nullptr, nullptr};
@@ -756,16 +759,16 @@ struct Tp2Runner {
             if (ce == cudaSuccess) p = static_cast<uint8_t*>(raw);
             return ce;
         };
-        if (alloc_staging(staging.full, (size_t)kWave * expert_bytes_full) != cudaSuccess ||
+        if (alloc_staging(staging.full, (size_t)load_th * expert_bytes_full) != cudaSuccess ||
             alloc_staging(staging.half[0], (size_t)kWave * expert_bytes_loc) != cudaSuccess ||
             alloc_staging(staging.half[1], (size_t)kWave * expert_bytes_loc) != cudaSuccess) {
             err = "TP2 pinned expert staging alloc failed"; return false;
         }
         uint8_t* const h_full = staging.full;
         uint8_t* const h_half[2] = {staging.half[0], staging.half[1]};
-        const int load_th = std::max(1, std::min(8, (int)std::thread::hardware_concurrency()));
         const uint64_t w1_blks_loc = (uint64_t)FE_loc * (uint64_t)(LD / 32);
         const uint64_t w2_blks_loc = (uint64_t)LD * (uint64_t)(FE_loc / 32);
+        const uint64_t w2_blks_row_loc = (uint64_t)(FE_loc / 32);
         const size_t w2_row_half = w2_row_bytes_full / 2;
 
         if (opts.verbose) {
@@ -794,21 +797,34 @@ struct Tp2Runner {
                 std::vector<std::thread> ths;
                 for (int t = 0; t < load_th; ++t) {
                     ths.emplace_back([&, t]() {
+                        uint8_t* src = h_full + (size_t)t * expert_bytes_full;
                         for (int i = t; i < cnt; i += load_th) {
-                            uint8_t* src = h_full + (size_t)i * expert_bytes_full;
                             if (!gguf.read_tensor(*entries[e0 + i], src)) { ok.store(false); continue; }
-                            uint8_t* d0 = h_half[0] + (size_t)i * expert_bytes_loc;
-                            uint8_t* d1 = h_half[1] + (size_t)i * expert_bytes_loc;
-                            // W1: split rows [0..2047] and [2048..4095]
-                            std::memcpy(d0, src, w1_bytes_loc);
-                            std::memcpy(d1, src + w1_bytes_loc, w1_bytes_loc);
-                            // W2: split each row's K-blocks [0..63] and [64..127]
-                            const uint8_t* w2_src = src + w1_bytes_full;
-                            uint8_t* w2_d0 = d0 + w1_bytes_loc;
-                            uint8_t* w2_d1 = d1 + w1_bytes_loc;
-                            for (int row = 0; row < LD; ++row) {
-                                std::memcpy(w2_d0 + (size_t)row * w2_row_half, w2_src + (size_t)row * w2_row_bytes_full, w2_row_half);
-                                std::memcpy(w2_d1 + (size_t)row * w2_row_half, w2_src + (size_t)row * w2_row_bytes_full + w2_row_half, w2_row_half);
+                            for (int rk = 0; rk < 2; ++rk) {
+                                uint8_t* dst = h_half[rk] + (size_t)i * expert_bytes_loc;
+                                // W1: contiguous half of the full rows; emit SOA quants+scales directly.
+                                const uint8_t* w1_src = src + (size_t)rk * w1_bytes_loc;
+                                uint8_t* w1_q = dst;
+                                uint8_t* w1_s = dst + (size_t)w1_blks_loc * 16u;
+                                for (uint64_t bi = 0; bi < w1_blks_loc; ++bi) {
+                                    const uint8_t* blk = w1_src + bi * 17ull;
+                                    std::memcpy(w1_q + bi * 16ull, blk + 1, 16);
+                                    w1_s[bi] = blk[0];
+                                }
+                                // W2: each row keeps K-blocks [0..63] or [64..127], emitted as SOA.
+                                const uint8_t* w2_src = src + w1_bytes_full;
+                                uint8_t* w2_dst = dst + w1_bytes_loc;
+                                uint8_t* w2_q = w2_dst;
+                                uint8_t* w2_s = w2_dst + (size_t)w2_blks_loc * 16u;
+                                for (int row = 0; row < LD; ++row) {
+                                    const uint8_t* row_src = w2_src + (size_t)row * w2_row_bytes_full + (size_t)rk * w2_row_half;
+                                    const uint64_t bi0 = (uint64_t)row * w2_blks_row_loc;
+                                    for (uint64_t b = 0; b < w2_blks_row_loc; ++b) {
+                                        const uint8_t* blk = row_src + b * 17ull;
+                                        std::memcpy(w2_q + (bi0 + b) * 16ull, blk + 1, 16);
+                                        w2_s[bi0 + b] = blk[0];
+                                    }
+                                }
                             }
                         }
                     });
@@ -819,20 +835,12 @@ struct Tp2Runner {
                 const int slot0 = m * NE + e0;
                 for (int rk = 0; rk < 2; ++rk) {
                     cudaSetDevice(r[rk].gpu_id);
-                    uint8_t* tmp_soa = reinterpret_cast<uint8_t*>(r[rk].d_moe_h_f16); // [512*6*2048*2B = 12 MiB] -> fits 7 experts
-                    cudaMemcpyAsync(r[rk].d_expert_cache + (size_t)slot0 * expert_bytes_loc,
-                                    h_half[rk], (size_t)cnt * expert_bytes_loc, cudaMemcpyHostToDevice, r[rk].stream);
-                    const int rb = std::max(1, (int)(((size_t)kTpBatchT * K * FE_loc * sizeof(__half)) / expert_bytes_loc));
-                    for (int s = 0; s < cnt; s += rb) {
-                        const int rc = std::min(rb, cnt - s);
-                        for (int j = 0; j < rc; ++j) {
-                            const uint8_t* src_e = r[rk].d_expert_cache + (size_t)(slot0 + s + j) * expert_bytes_loc;
-                            uint8_t* dst_e = tmp_soa + (size_t)j * expert_bytes_loc;
-                            kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w1_blks_loc + 255ull) / 256ull), 256u, 0, r[rk].stream>>>(dst_e, src_e, w1_blks_loc);
-                            kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w2_blks_loc + 255ull) / 256ull), 256u, 0, r[rk].stream>>>(dst_e + w1_bytes_loc, src_e + w1_bytes_loc, w2_blks_loc);
-                        }
-                        cudaMemcpyAsync(r[rk].d_expert_cache + (size_t)(slot0 + s) * expert_bytes_loc,
-                                        tmp_soa, (size_t)rc * expert_bytes_loc, cudaMemcpyDeviceToDevice, r[rk].stream);
+                    cudaError_t ce = cudaMemcpyAsync(r[rk].d_expert_cache + (size_t)slot0 * expert_bytes_loc,
+                                                     h_half[rk], (size_t)cnt * expert_bytes_loc,
+                                                     cudaMemcpyHostToDevice, r[rk].stream);
+                    if (ce != cudaSuccess) {
+                        err = std::string("TP2 expert H2D failed: ") + cudaGetErrorString(ce);
+                        return false;
                     }
                 }
                 for (int rk = 0; rk < 2; ++rk) { cudaSetDevice(r[rk].gpu_id); cudaStreamSynchronize(r[rk].stream); }
