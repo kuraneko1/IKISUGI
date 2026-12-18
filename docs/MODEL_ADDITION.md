@@ -11,6 +11,11 @@ this file is the detailed procedure. Read both before writing code.
 - The converter stamps `general.architecture = "<model>"` in GGUF metadata; the loader
   verifies it and rejects mismatches with a clear error. Never infer the model from the
   file name or directory name.
+- **No model discrimination inside kernels.** Kernels never branch on model identity;
+  they receive shape constants from checkpoint metadata. Discrimination lives only in
+  the loader (architecture verification) and the launcher (family selection). Shared
+  code under `engine/src/kernels/` etc. must be used by at least two families, or it
+  moves into the owning family's directory.
 - Architecture constants come from checkpoint metadata embedded in the file
   (e.g. `mistral5.params_json`), so Nano/Flash-style variants are distinguished by data,
   not by separate code paths or name checks.

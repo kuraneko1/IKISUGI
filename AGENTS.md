@@ -18,6 +18,10 @@ The short version, which every change must satisfy:
 
 - One model family = one directory `engine/src/<model>/`, one dedicated binary, no shared
   mutable state with other families. Do not bolt a new architecture onto an existing engine path.
+- **No model discrimination inside kernels.** A kernel never branches on model identity;
+  shape constants come from checkpoint metadata. Model selection happens only at the loader
+  (architecture verification) and at launch (family choice). If a kernel needs to know which
+  model it is running, the code is in the wrong directory.
 - The GGUF/converter must stamp `general.architecture`, and the loader must verify it and fail
   loudly on mismatch. Model identity comes from the checkpoint metadata (e.g. `params.json`),
   never from the file name.
