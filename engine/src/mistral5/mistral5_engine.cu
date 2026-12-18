@@ -1760,7 +1760,7 @@ struct Mistral5Engine::Impl {
         const size_t off_va = align256(off_vm + Nm * VD * sizeof(float));
         const size_t off_vout = align256(off_va + Nm * E * sizeof(float));
         const size_t post_bytes = align256(off_vout + Nm * E * sizeof(float));
-        const size_t A_bytes = std::max({3ull * u_bytes, vf_bytes, post_bytes});
+        const size_t A_bytes = std::max({(size_t)3 * u_bytes, vf_bytes, post_bytes});
         const size_t B_bytes = std::max(u_bytes, vf_bytes);
         const size_t conv_small_elems = std::max({N * PD, N * VD, Nm * 4u * VD, Nm * VD, Nm * E});
         const size_t conv_small_bytes = align256(conv_small_elems * sizeof(__half));
@@ -4529,24 +4529,24 @@ struct Mistral5Engine::Impl {
         if (tp2) {
             int prev_dev = 0;
             M5_CUDA_CHECK(cudaGetDevice(&prev_dev));
-            for (auto& cp : pending_ckpts) {
-                for (int rk = 0; rk < 2; ++rk) {
-                    if (cp.ev_done[rk]) {
-                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
-                        M5_CUDA_CHECK(cudaEventSynchronize(cp.ev_done[rk]));
-                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_done[rk]));
-                        cp.ev_done[rk] = nullptr;
-                    }
-                    if (cp.ev_ready[rk]) {
-                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
-                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_ready[rk]));
-                        cp.ev_ready[rk] = nullptr;
-                    }
+            PrefixCheckpoint& front = pending_ckpts.front();
+            for (int rk = 0; rk < 2; ++rk) {
+                if (front.ev_done[rk]) {
+                    M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                    M5_CUDA_CHECK(cudaEventSynchronize(front.ev_done[rk]));
+                    M5_CUDA_CHECK(cudaEventDestroy(front.ev_done[rk]));
+                    front.ev_done[rk] = nullptr;
                 }
-                if (materialize) store_prefix_checkpoint(std::move(cp));
+                if (front.ev_ready[rk]) {
+                    M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                    M5_CUDA_CHECK(cudaEventDestroy(front.ev_ready[rk]));
+                    front.ev_ready[rk] = nullptr;
+                }
             }
-            pending_ckpts.clear();
+            PrefixCheckpoint cp = std::move(front);
+            pending_ckpts.erase(pending_ckpts.begin());
             M5_CUDA_CHECK(cudaSetDevice(prev_dev));
+            store_prefix_checkpoint(std::move(cp));
             return true;
         }
         const int prev_stage = active_stage;
@@ -4574,6 +4574,30 @@ struct Mistral5Engine::Impl {
 
     bool flush_pending_checkpoint(bool materialize, std::string& err) {
         if (pending_ckpts.empty() && gdp_pinned_pool.empty()) return true;
+        if (tp2) {
+            int prev_dev = 0;
+            M5_CUDA_CHECK(cudaGetDevice(&prev_dev));
+            for (auto& cp : pending_ckpts) {
+                for (int rk = 0; rk < 2; ++rk) {
+                    if (cp.ev_done[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventSynchronize(cp.ev_done[rk]));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_done[rk]));
+                        cp.ev_done[rk] = nullptr;
+                    }
+                    if (cp.ev_ready[rk]) {
+                        M5_CUDA_CHECK(cudaSetDevice(tp2->r[rk].gpu_id));
+                        M5_CUDA_CHECK(cudaEventDestroy(cp.ev_ready[rk]));
+                        cp.ev_ready[rk] = nullptr;
+                    }
+                }
+                if (materialize) store_prefix_checkpoint(std::move(cp));
+            }
+            pending_ckpts.clear();
+            gdp_pinned_pool.clear();
+            M5_CUDA_CHECK(cudaSetDevice(prev_dev));
+            return true;
+        }
         const int prev_stage = active_stage;
         for (auto& cp : pending_ckpts) {
             for (int s = 0; s < n_stages; ++s) {
@@ -7016,7 +7040,6 @@ struct Mistral5Engine::Impl {
             return vis_gemm_f16(dst, W, d_vf16, rows, out_d, in_d);
         };
 
-        auto run_vis = [&]() -> bool {
         auto run_vis = [&]() -> bool {
             M5_CUDA_CHECK(cudaMemcpyAsync(d_vf16, patches.data.get(), (size_t)N * PD * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
             if (!vis_gemm_f16(d_vx, vision.patch_conv, d_vf16, N, VD, PD)) return false;
