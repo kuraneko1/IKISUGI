@@ -1411,6 +1411,7 @@ struct Tp2Runner {
 
     // Gather TP-sharded GDP states (12 heads/GPU) into standard 24-head layout for Prefix Cache
     bool save_prefix_checkpoint(float* gdp_dst, float* mtp_h_dst, std::string& err) {
+        if (!gdp_dst) { err = "TP2 prefix checkpoint save: null destination"; return false; }
         const int QK_FULL = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_FULL = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
@@ -1425,43 +1426,57 @@ struct Tp2Runner {
         const size_t kh_row_loc = (size_t)NH * QK_DIM_loc;
         const size_t vh_row_loc = (size_t)NH * V_DIM_loc;
 
+        cudaError_t first_err = cudaSuccess;
+        auto record = [&](cudaError_t ce) {
+            if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
+        };
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
-            cudaSetDevice(x.gpu_id);
+            cudaError_t dev_ce = cudaSetDevice(x.gpu_id);
+            record(dev_ce);
+            if (dev_ce != cudaSuccess) continue;
+            auto d2h = [&](void* dst, const void* src, size_t bytes) {
+                record(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, x.stream));
+            };
             for (int i = 0; i < cfg.n_gdp_layers; ++i) {
                 float* base = gdp_dst + (size_t)i * per_layer_full;
                 // S: [VH, QKD, VD] -> contiguous 50:50 split along VH!
-                cudaMemcpyAsync(base + rk * s_el_loc, x.gdp_S[i], s_el_loc * 4, cudaMemcpyDeviceToHost, x.stream);
+                d2h(base + rk * s_el_loc, x.gdp_S[i], s_el_loc * 4);
                 float* qh_base = base + s_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(qh_base + (size_t)t * QK_FULL + rk * qh_row_loc,
-                                    x.gdp_q_hist[i] + (size_t)t * qh_row_loc, qh_row_loc * 4, cudaMemcpyDeviceToHost, x.stream);
+                    d2h(qh_base + (size_t)t * QK_FULL + rk * qh_row_loc,
+                        x.gdp_q_hist[i] + (size_t)t * qh_row_loc, qh_row_loc * 4);
                 }
                 float* kh_base = qh_base + qh_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc,
-                                    x.gdp_k_hist[i] + (size_t)t * kh_row_loc, kh_row_loc * 4, cudaMemcpyDeviceToHost, x.stream);
+                    d2h(kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc,
+                        x.gdp_k_hist[i] + (size_t)t * kh_row_loc, kh_row_loc * 4);
                 }
                 float* vh_base = kh_base + kh_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc,
-                                    x.gdp_v_hist[i] + (size_t)t * vh_row_loc, vh_row_loc * 4, cudaMemcpyDeviceToHost, x.stream);
+                    d2h(vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc,
+                        x.gdp_v_hist[i] + (size_t)t * vh_row_loc, vh_row_loc * 4);
                 }
             }
             if (rk == 0 && mtp_h_dst && x.mtp.loaded) {
-                cudaMemcpyAsync(mtp_h_dst, x.d_mtp_h, (size_t)E * 4, cudaMemcpyDeviceToHost, x.stream);
+                d2h(mtp_h_dst, x.d_mtp_h, (size_t)E * 4);
             }
         }
         for (int rk = 0; rk < 2; ++rk) {
-            cudaSetDevice(r[rk].gpu_id);
-            cudaStreamSynchronize(r[rk].stream);
+            cudaError_t dev_ce = cudaSetDevice(r[rk].gpu_id);
+            record(dev_ce);
+            if (dev_ce == cudaSuccess) record(cudaStreamSynchronize(r[rk].stream));
         }
-        (void)err;
+        if (first_err != cudaSuccess) {
+            err = std::string("TP2 prefix checkpoint save failed: ") + cudaGetErrorString(first_err);
+            return false;
+        }
         return true;
     }
 
     // Scatter standard 24-head layout back to TP-sharded GDP states (12 heads/GPU)
     bool restore_prefix_checkpoint(const float* gdp_src, const float* mtp_h_src, std::string& err) {
+        if (!gdp_src) { err = "TP2 prefix checkpoint restore: null source"; return false; }
         const int QK_FULL = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_FULL = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int ht = std::max(1, cfg.gdp_conv_kernel - 1);
@@ -1476,37 +1491,50 @@ struct Tp2Runner {
         const size_t kh_row_loc = (size_t)NH * QK_DIM_loc;
         const size_t vh_row_loc = (size_t)NH * V_DIM_loc;
 
+        cudaError_t first_err = cudaSuccess;
+        auto record = [&](cudaError_t ce) {
+            if (ce != cudaSuccess && first_err == cudaSuccess) first_err = ce;
+        };
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
-            cudaSetDevice(x.gpu_id);
+            cudaError_t dev_ce = cudaSetDevice(x.gpu_id);
+            record(dev_ce);
+            if (dev_ce != cudaSuccess) continue;
+            auto h2d = [&](void* dst, const void* src, size_t bytes) {
+                record(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, x.stream));
+            };
             for (int i = 0; i < cfg.n_gdp_layers; ++i) {
                 const float* base = gdp_src + (size_t)i * per_layer_full;
-                cudaMemcpyAsync(x.gdp_S[i], base + rk * s_el_loc, s_el_loc * 4, cudaMemcpyHostToDevice, x.stream);
+                h2d(x.gdp_S[i], base + rk * s_el_loc, s_el_loc * 4);
                 const float* qh_base = base + s_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(x.gdp_q_hist[i] + (size_t)t * qh_row_loc,
-                                    qh_base + (size_t)t * QK_FULL + rk * qh_row_loc, qh_row_loc * 4, cudaMemcpyHostToDevice, x.stream);
+                    h2d(x.gdp_q_hist[i] + (size_t)t * qh_row_loc,
+                        qh_base + (size_t)t * QK_FULL + rk * qh_row_loc, qh_row_loc * 4);
                 }
                 const float* kh_base = qh_base + qh_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(x.gdp_k_hist[i] + (size_t)t * kh_row_loc,
-                                    kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc, kh_row_loc * 4, cudaMemcpyHostToDevice, x.stream);
+                    h2d(x.gdp_k_hist[i] + (size_t)t * kh_row_loc,
+                        kh_base + (size_t)t * (NH * QK_FULL) + rk * kh_row_loc, kh_row_loc * 4);
                 }
                 const float* vh_base = kh_base + kh_el_full;
                 for (int t = 0; t < ht; ++t) {
-                    cudaMemcpyAsync(x.gdp_v_hist[i] + (size_t)t * vh_row_loc,
-                                    vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc, vh_row_loc * 4, cudaMemcpyHostToDevice, x.stream);
+                    h2d(x.gdp_v_hist[i] + (size_t)t * vh_row_loc,
+                        vh_base + (size_t)t * (NH * V_FULL) + rk * vh_row_loc, vh_row_loc * 4);
                 }
             }
             if (mtp_h_src && x.mtp.loaded) {
-                cudaMemcpyAsync(x.d_mtp_h, mtp_h_src, (size_t)E * 4, cudaMemcpyHostToDevice, x.stream);
+                h2d(x.d_mtp_h, mtp_h_src, (size_t)E * 4);
             }
         }
         for (int rk = 0; rk < 2; ++rk) {
-            cudaSetDevice(r[rk].gpu_id);
-            cudaStreamSynchronize(r[rk].stream);
+            cudaError_t dev_ce = cudaSetDevice(r[rk].gpu_id);
+            record(dev_ce);
+            if (dev_ce == cudaSuccess) record(cudaStreamSynchronize(r[rk].stream));
         }
-        (void)err;
+        if (first_err != cudaSuccess) {
+            err = std::string("TP2 prefix checkpoint restore failed: ") + cudaGetErrorString(first_err);
+            return false;
+        }
         return true;
     }
 
