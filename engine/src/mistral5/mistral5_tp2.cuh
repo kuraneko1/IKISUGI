@@ -1396,11 +1396,11 @@ struct Tp2Runner {
             }
             if (use_spin) {
                 cudaSetDevice(x.gpu_id);
-                if (!p2p.launch_spin_wait(rk, x.d_routed_lat, T * LD, x.stream, 0, err)) return false;
+                if (!p2p.launch_spin_publish(rk, x.d_routed_lat, T * LD, x.stream, 0, err)) return false;
             }
         }
 
-        // 2. Exact FP32 AllReduce in Latent space LD=768 — overlap P2P copy with independent Shared Expert (#70)!
+        // 2. Exact FP32 AllReduce in Latent space LD=768 — overlap P2P with independent Shared Expert (#70/#94)!
         if (!use_spin) {
             if (!p2p.start_peer_copy(r[0].d_routed_lat, r[1].d_routed_lat, T * LD, 0,
                                      r[0].stream, r[1].stream, r[0].copy_stream, r[1].copy_stream, err)) return false;
@@ -1411,18 +1411,27 @@ struct Tp2Runner {
             }
             if (!p2p.finish_peer_add(r[0].d_routed_lat, r[1].d_routed_lat, T * LD, 0,
                                      r[0].stream, r[1].stream, err)) return false;
+        } else {
+            // Spin path (#94): publish returned without waiting, so run the independent Shared Expert
+            // on the same stream before waiting for/adding the peer's routed-latent partial.
+            for (int rk = rk_begin; rk < rk_end; ++rk) {
+                auto& x = r[rk];
+                if (!linear_rank(rk, x.d_ffn_h, sh_w1[rk], x.d_sx, T, FE_loc, E, err)) return false;
+                if (!sqrelu_linear_rank(rk, x.d_u2, sh_w2[rk], x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
+            }
+            for (int rk = rk_begin; rk < rk_end; ++rk) {
+                auto& x = r[rk];
+                cudaSetDevice(x.gpu_id);
+                if (!p2p.launch_spin_wait_add(rk, x.d_routed_lat, T * LD, x.stream, 0, err)) return false;
+            }
         }
 
-        // 3. up_norm + sharded up_proj[3072, 384] (+ Shared Expert for spin path) -> 1 fused FP32 AllReduce [T, 3072]
+        // 3. up_norm + sharded up_proj[3072, 384] -> 1 fused FP32 AllReduce [T, 3072]
         for (int rk = rk_begin; rk < rk_end; ++rk) {
             auto& x = r[rk];
             cudaSetDevice(x.gpu_id);
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256u, 0, x.stream>>>(
                 x.d_routed_lat_n, x.d_routed_lat, up_n[rk], (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
-            if (use_spin) {
-                if (!linear_rank(rk, x.d_ffn_h, sh_w1[rk], x.d_sx, T, FE_loc, E, err)) return false;
-                if (!sqrelu_linear_rank(rk, x.d_u2, sh_w2[rk], x.d_ffn_h, T, E, FE_loc, err, 0.0f)) return false;
-            }
             cudaSetDevice(x.gpu_id);
             const size_t n_lat = (size_t)T * (size_t)LD;
             kernels::f32_to_f16_kernel<<<(uint32_t)((n_lat + 255) / 256), 256u, 0, x.stream>>>(x.d_x_f16, x.d_routed_lat_n, n_lat);

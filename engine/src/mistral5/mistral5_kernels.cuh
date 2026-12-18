@@ -7869,6 +7869,69 @@ __global__ void p2p_allreduce_fp32_kernel(
     }
 }
 
+// Issue #94: split publish / wait-add pair for the spin-wait allreduce so independent work
+// (Shared Expert) can run on the same stream between sending our partial and waiting for the peer.
+// Sequence/handshake is identical to p2p_allreduce_fp32_kernel (one seq increment per allreduce).
+__global__ void p2p_allreduce_publish_fp32_kernel(
+    const float* __restrict__ local_buf,
+    float* __restrict__ peer_recv,
+    uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ local_seq,
+    uint32_t* __restrict__ local_done,
+    int n_floats)
+{
+    const int tid = threadIdx.x;
+    const int n4 = n_floats >> 2;
+    uint32_t seq = 0u;
+    if (tid == 0) {
+        seq = (*local_seq) + 1u;
+        const uint32_t need = (seq > 1u) ? (seq - 1u) : 0u;
+        while (p2p_ld_acq_sys_u32(local_done) < need) {
+            // wait until peer finished reading the previous data from its recv buffer
+        }
+        *local_seq = seq;
+    }
+    __syncthreads();
+    const float4* src4 = reinterpret_cast<const float4*>(local_buf);
+    float4* dst4 = reinterpret_cast<float4*>(peer_recv);
+    for (int i = tid; i < n4; i += blockDim.x) dst4[i] = src4[i];
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_flag, seq);
+    }
+}
+
+__global__ void p2p_allreduce_wait_add_fp32_kernel(
+    float* __restrict__ local_buf,
+    const float* __restrict__ local_recv,
+    uint32_t* __restrict__ local_flag,
+    const uint32_t* __restrict__ local_seq,
+    uint32_t* __restrict__ peer_done,
+    int n_floats)
+{
+    const int tid = threadIdx.x;
+    const int n4 = n_floats >> 2;
+    uint32_t seq = 0u;
+    if (tid == 0) {
+        seq = *local_seq;
+        while (p2p_ld_acq_sys_u32(local_flag) < seq) {}
+    }
+    __syncthreads();
+    const float4* recv4 = reinterpret_cast<const float4*>(local_recv);
+    float4* out4 = reinterpret_cast<float4*>(local_buf);
+    for (int i = tid; i < n4; i += blockDim.x) {
+        const float4 a = out4[i];
+        const float4 b = recv4[i];
+        out4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_done, seq);
+    }
+}
+
 // Vectorized float4 exact FP32 in-place add for Prefill bidirectional cudaMemcpyPeerAsync AllReduce.
 __global__ void p2p_add_fp32_kernel(float* __restrict__ a, const float* __restrict__ b, int n_floats) {
     const int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);

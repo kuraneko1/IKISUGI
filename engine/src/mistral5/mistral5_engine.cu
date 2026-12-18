@@ -374,6 +374,24 @@ struct P2PAllReduceCtx {
         return true;
     }
 
+    // Issue #94: split spin-wait allreduce into publish + wait-add so independent compute can
+    // be scheduled between the two kernels on the same (CUDA-Graph-safe) compute stream.
+    bool launch_spin_publish(int rank, const float* local_buf, int n_floats, cudaStream_t stream,
+                             int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce publish", err)) return false;
+        kernels::p2p_allreduce_publish_fp32_kernel<<<1u, 256u, 0, stream>>>(
+            local_buf, d_recv[rank ^ 1][slot], d_flag[rank ^ 1], d_seq[rank], d_done[rank], n_floats);
+        return true;
+    }
+
+    bool launch_spin_wait_add(int rank, float* local_buf, int n_floats, cudaStream_t stream,
+                              int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce wait_add", err)) return false;
+        kernels::p2p_allreduce_wait_add_fp32_kernel<<<1u, 256u, 0, stream>>>(
+            local_buf, d_recv[rank][slot], d_flag[rank], d_seq[rank], d_done[rank ^ 1], n_floats);
+        return true;
+    }
+
     // Signals the peer (on its GPU) that this rank finished consuming its previous P2P exchange.
     void launch_signal_done(int rank, cudaStream_t stream) const {
         kernels::p2p_signal_done_kernel<<<1u, 1u, 0, stream>>>(d_done[rank ^ 1], d_seq[rank]);
