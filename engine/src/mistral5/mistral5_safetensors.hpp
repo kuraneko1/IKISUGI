@@ -260,6 +260,11 @@ inline bool parse_json_string_limited(const std::string& text, JsonVal& out, siz
     return p.parse(out);
 }
 
+inline bool parse_json_bytes_limited(const char* data, size_t len, JsonVal& out, size_t max_nodes) {
+    JsonParser p(data, len, max_nodes);
+    return p.parse(out);
+}
+
 inline bool parse_json_file(const std::string& path, JsonVal& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "cannot open " + path; return false; }

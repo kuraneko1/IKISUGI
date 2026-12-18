@@ -33,9 +33,7 @@
 
 namespace strata::mistral5 {
 
-inline std::string json_escape(const std::string& s) {
-    std::string o;
-    o.reserve(s.size() + 8);
+inline void json_escape_into(std::string_view s, std::string& o) {
     for (unsigned char c : s) {
         switch (c) {
             case '"':  o += "\\\""; break;
@@ -55,6 +53,12 @@ inline std::string json_escape(const std::string& s) {
                 }
         }
     }
+}
+
+inline std::string json_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    json_escape_into(s, o);
     return o;
 }
 
@@ -340,28 +344,6 @@ inline std::string strip_think_blocks(const std::string& s) {
     return out;
 }
 
-inline void json_escape_into(const std::string& s, std::string& o) {
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\b': o += "\\b"; break;
-            case '\f': o += "\\f"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    o += buf;
-                } else {
-                    o.push_back((char)c);
-                }
-        }
-    }
-}
-
 inline void json_stringify_into(const JsonVal& v, std::string& out) {
     switch (v.type) {
         case JsonVal::J_NULL: out += "null"; return;
@@ -515,15 +497,25 @@ inline std::vector<ParsedToolCall> parse_tekken_tool_calls(const std::string& ra
     return calls;
 }
 
-inline std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls) {
-    std::string out = "[";
+inline void format_tool_calls_json_into(const std::vector<ParsedToolCall>& calls, std::string& out) {
+    out += "[";
     for (size_t i = 0; i < calls.size(); ++i) {
         if (i > 0) out += ",";
-        out += "{\"id\":\"" + json_escape(calls[i].id) +
-               "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(calls[i].name) +
-               "\",\"arguments\":\"" + json_escape(calls[i].arguments) + "\"}}";
+        out += "{\"id\":\"";
+        json_escape_into(calls[i].id, out);
+        out += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+        json_escape_into(calls[i].name, out);
+        out += "\",\"arguments\":\"";
+        json_escape_into(calls[i].arguments, out);
+        out += "\"}}";
     }
     out += "]";
+}
+
+inline std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls) {
+    std::string out;
+    out.reserve(32 + calls.size() * 64);
+    format_tool_calls_json_into(calls, out);
     return out;
 }
 
@@ -547,14 +539,15 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
         if (c.type == JsonVal::J_ARR) {
             std::string txt;
             for (const auto& part : c.arr) {
-                std::string ptype = part["type"].as_str();
+                const std::string& ptype = part["type"].str;
                 if (ptype == "text") {
                     if (!txt.empty()) txt += "\n";
-                    txt += part["text"].as_str();
+                    const JsonVal& tv = part["text"];
+                    if (tv.type == JsonVal::J_STR) txt += tv.str;
                 } else if (capture_image && ptype == "image_url") {
-                    std::string url = part["image_url"]["url"].as_str();
-                    if (!url.empty()) {
-                        out_image_data_uri = url;
+                    const JsonVal& urlv = part["image_url"]["url"];
+                    if (urlv.type == JsonVal::J_STR && !urlv.str.empty()) {
+                        out_image_data_uri = urlv.str;
                         if (out_image_count) ++(*out_image_count);
                     }
                 }
@@ -998,8 +991,11 @@ inline int run_http_server(Mistral5Engine& engine,
         std::string path = raw_path;
         auto qpos = path.find('?');
         if (qpos != std::string::npos) path = path.substr(0, qpos);
-        std::string body = req.substr(header_end + 4, content_len);
-        std::string().swap(req); // release the raw request buffer before parsing/generation
+        // JSON-body routes parse directly from the received buffer; every other
+        // route can release it before any response/file I/O.
+        const bool json_body_route = (method == "POST" &&
+            (path == "/v1/chat/completions" || path == "/settings"));
+        if (!json_body_route) std::string().swap(req);
         const long long created = (long long)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
         if (method == "OPTIONS") {
@@ -1039,18 +1035,22 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "POST" && path == "/settings") {
+            const char* bd = req.data() + header_end + 4;
+            const size_t bl = content_len;
             JsonVal sj;
-            if (!parse_json_string_limited(body, sj, kMaxJsonNodes) || sj.type != JsonVal::J_OBJ) {
+            const bool valid = parse_json_bytes_limited(bd, bl, sj, kMaxJsonNodes) && sj.type == JsonVal::J_OBJ;
+            std::string out;
+            if (valid) {
+                std::lock_guard<std::mutex> lk(settings_mu);
+                saved_settings.assign(bd, bl);
+                out = saved_settings;
+            }
+            std::string().swap(req);
+            if (!valid) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":\"settings body must be a JSON object\"}}");
                 close_fd();
                 return;
-            }
-            std::string out;
-            {
-                std::lock_guard<std::mutex> lk(settings_mu);
-                saved_settings = body;
-                out = saved_settings;
             }
             send_http_response(fd, 200, "OK", "application/json", out);
             close_fd();
@@ -1109,7 +1109,10 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             JsonVal j;
-            if (!parse_json_string_limited(body, j, kMaxJsonNodes) || j.type != JsonVal::J_OBJ) {
+            const bool parsed = parse_json_bytes_limited(req.data() + header_end + 4, content_len,
+                                                         j, kMaxJsonNodes);
+            std::string().swap(req); // release raw request bytes before prompt formatting/generation
+            if (!parsed || j.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"invalid JSON\"}}");
                 close_fd();
@@ -1163,7 +1166,6 @@ inline int run_http_server(Mistral5Engine& engine,
             std::string prompt = format_mistral_chat_prompt(
                 j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count, tools_ptr, tool_choice_ptr);
             j = JsonVal{};
-            std::string().swap(body);
             if (img_count > 1) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"only one image per request is supported\"}}");
@@ -1206,6 +1208,7 @@ inline int run_http_server(Mistral5Engine& engine,
             if (has_img) engine.reset();
             engine.clear_stop();
             is_generating.store(true);
+            const std::string created_str = std::to_string(created);
 
             if (stream) {
                 std::string hdr =
@@ -1217,37 +1220,43 @@ inline int run_http_server(Mistral5Engine& engine,
                 bool ok = true;
                 int comp_toks = 0;
                 std::string err;
+                const std::string sse_prefix =
+                    "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                    created_str + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                    "\"choices\":[{\"index\":0,\"delta\":{";
                 if (!send_failed) {
-                    std::string first =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                    std::string first = sse_prefix +
+                        "\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
                     if (!send_str(fd, first)) send_failed = true;
                 }
                 ThinkStreamSplitter splitter;
                 int emitted_tool_calls = 0;
+                std::string sse_chunk;
                 auto emit_delta = [&](bool is_think, const std::string& text) {
                     if (text.empty() || send_failed) return;
-                    std::string field = is_think ? "reasoning_content" : "content";
-                    std::string chunk =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"" +
-                        field + "\":\"" + json_escape(text) + "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
+                    const char* field = is_think ? "reasoning_content" : "content";
+                    sse_chunk.assign(sse_prefix);
+                    sse_chunk += "\"";
+                    sse_chunk += field;
+                    sse_chunk += "\":\"";
+                    json_escape_into(text, sse_chunk);
+                    sse_chunk += "\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, sse_chunk)) { send_failed = true; engine.request_stop(); }
                 };
                 auto emit_tool = [&](int idx, const ParsedToolCall& tc) {
                     if (send_failed) return;
                     ++emitted_tool_calls;
-                    std::string chunk =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
-                        std::to_string(idx) + ",\"id\":\"" + json_escape(tc.id) +
-                        "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name) +
-                        "\",\"arguments\":\"" + json_escape(tc.arguments) +
-                        "\"}}]},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
+                    sse_chunk.assign(sse_prefix);
+                    sse_chunk += "\"tool_calls\":[{\"index\":";
+                    sse_chunk += std::to_string(idx);
+                    sse_chunk += ",\"id\":\"";
+                    json_escape_into(tc.id, sse_chunk);
+                    sse_chunk += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    json_escape_into(tc.name, sse_chunk);
+                    sse_chunk += "\",\"arguments\":\"";
+                    json_escape_into(tc.arguments, sse_chunk);
+                    sse_chunk += "\"}}]},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, sse_chunk)) { send_failed = true; engine.request_stop(); }
                 };
                 auto cb = [&](int32_t, const std::string& piece) {
                     ++comp_toks;
@@ -1264,72 +1273,99 @@ inline int run_http_server(Mistral5Engine& engine,
                     std::fprintf(stderr, "[mistral5] STREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
                                  prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
                     if (!send_failed) {
-                        std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err) + "\"}}\n\n";
+                        std::string ev = "data: {\"error\":{\"message\":\"";
+                        json_escape_into(err, ev);
+                        ev += "\"}}\n\n";
                         send_str(fd, ev);
                     }
                 } else if (!send_failed) {
                     const char* finish = (emitted_tool_calls > 0) ? "tool_calls"
                                        : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
-                    std::string fin =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + std::string(finish) +
-                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
-                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}\n\ndata: [DONE]\n\n";
+                    std::string fin;
+                    fin.reserve(320);
+                    fin += "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    fin += created_str;
+                    fin += ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"";
+                    fin += finish;
+                    fin += "\"}],\"usage\":{\"prompt_tokens\":";
+                    fin += std::to_string(prompt_tokens);
+                    fin += ",\"completion_tokens\":";
+                    fin += std::to_string(comp_toks);
+                    fin += ",\"total_tokens\":";
+                    fin += std::to_string(total_toks);
+                    fin += "}}\n\ndata: [DONE]\n\n";
                     send_str(fd, fin);
                 }
             } else {
-                std::string acc, err;
+                std::string err;
                 int comp_toks = 0;
+                std::string content_out, reasoning_out;
+                std::vector<ParsedToolCall> tool_calls;
+                ThinkStreamSplitter parser;
+                auto on_text = [&](bool is_think, const std::string& t) {
+                    if (is_think) reasoning_out += t;
+                    else content_out += t;
+                };
+                auto on_tool = [&](int, const ParsedToolCall& tc) { tool_calls.push_back(tc); };
+                // Feed the think/tool parser incrementally instead of buffering the
+                // whole completion in an intermediate string and parsing it twice.
+                auto on_piece = [&](int32_t, const std::string& p) {
+                    ++comp_toks;
+                    parser.feed(p, on_text, on_tool);
+                };
                 bool ok = has_img
-                    ? engine.generate_with_image_ids(prompt_ids, img_bytes, gp,
-                                                     [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
-                    : engine.generate_ids(prompt_ids, gp,
-                                          [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
+                    ? engine.generate_with_image_ids(prompt_ids, img_bytes, gp, on_piece, err)
+                    : engine.generate_ids(prompt_ids, gp, on_piece, err);
                 cleanup_img();
                 if (!ok) {
                     std::fprintf(stderr, "[mistral5] NONSTREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
                                  prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
-                    send_http_response(fd, 500, "Internal Server Error", "application/json",
-                        "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    std::string err_body = "{\"error\":{\"message\":\"";
+                    json_escape_into(err, err_body);
+                    err_body += "\"}}";
+                    send_http_response(fd, 500, "Internal Server Error", "application/json", err_body);
                 } else {
-                    std::string content_out, reasoning_out;
-                    std::vector<ParsedToolCall> tool_calls;
-                    ThinkStreamSplitter parser;
-                    auto on_text = [&](bool is_think, const std::string& t) {
-                        if (is_think) reasoning_out += t;
-                        else content_out += t;
-                    };
-                    auto on_tool = [&](int, const ParsedToolCall& tc) { tool_calls.push_back(tc); };
-                    parser.feed(acc, on_text, on_tool);
                     parser.flush(on_text, on_tool);
 
                     const char* finish = (!tool_calls.empty()) ? "tool_calls"
                                        : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
-                    std::string msg = "{\"role\":\"assistant\",\"content\":";
+                    std::string msg;
+                    msg.reserve(64 + content_out.size() + reasoning_out.size());
+                    msg += "{\"role\":\"assistant\",\"content\":";
                     if (content_out.empty() && !tool_calls.empty()) {
                         msg += "null";
                     } else {
-                        msg += "\"" + json_escape(content_out) + "\"";
+                        msg += "\"";
+                        json_escape_into(content_out, msg);
+                        msg += "\"";
                     }
                     if (!reasoning_out.empty()) {
-                        msg += ",\"reasoning_content\":\"" + json_escape(reasoning_out) + "\"";
+                        msg += ",\"reasoning_content\":\"";
+                        json_escape_into(reasoning_out, msg);
+                        msg += "\"";
                     }
                     if (!tool_calls.empty()) {
-                        msg += ",\"tool_calls\":" + format_tool_calls_json(tool_calls);
+                        msg += ",\"tool_calls\":";
+                        format_tool_calls_json_into(tool_calls, msg);
                     }
                     msg += "}";
-                    std::string resp =
-                        "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"message\":" + msg +
-                        ",\"finish_reason\":\"" + std::string(finish) +
-                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
-                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}";
+                    std::string resp;
+                    resp.reserve(256 + msg.size());
+                    resp += "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":";
+                    resp += created_str;
+                    resp += ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"message\":";
+                    resp += msg;
+                    resp += ",\"finish_reason\":\"";
+                    resp += finish;
+                    resp += "\"}],\"usage\":{\"prompt_tokens\":";
+                    resp += std::to_string(prompt_tokens);
+                    resp += ",\"completion_tokens\":";
+                    resp += std::to_string(comp_toks);
+                    resp += ",\"total_tokens\":";
+                    resp += std::to_string(total_toks);
+                    resp += "}}";
                     send_http_response(fd, 200, "OK", "application/json", resp);
                 }
             }
