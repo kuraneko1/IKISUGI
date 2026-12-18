@@ -961,11 +961,13 @@ struct Tp2Runner {
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, r[rk].stream>>>(
                         reinterpret_cast<const uint32_t*>(r[rk].d_dsa_my_scores),
                         reinterpret_cast<uint32_t*>(r[rk ^ 1].d_dsa_peer_scores),
-                        p2p.d_flag[rk], p2p.d_flag[rk ^ 1], p2p.d_seq[rk], n_u32);
+                        p2p.d_flag[rk], p2p.d_flag[rk ^ 1], p2p.d_seq[rk],
+                        p2p.d_done[rk], n_u32, 1);
                     kernels::dsa_splitkv_merge_global_topk_kernel<<<(uint32_t)T, 256u, 0, r[rk].stream>>>(
                         r[rk].d_dsa_sel, r[rk].d_dsa_cnt,
                         r[rk].d_dsa_my_slots, r[rk].d_dsa_my_scores, r[rk].d_dsa_peer_scores,
                         (uint32_t)T, (uint32_t)cfg.dsa_top_k, (uint32_t)rk);
+                    p2p.launch_signal_done(rk, r[rk].stream);
                 }
             } else {
                 cudaSetDevice(r[0].gpu_id);
@@ -1038,20 +1040,24 @@ struct Tp2Runner {
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(x.d_attn_o_loc + (size_t)h_off * 256),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_o_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)(o_h_bytes >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)(o_h_bytes >> 2), 1);
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(x.d_attn_m_loc + h_off),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_m_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)(ml_h_bytes >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)(ml_h_bytes >> 2), 2);
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(x.d_attn_l_loc + h_off),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_l_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)(ml_h_bytes >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)(ml_h_bytes >> 2), 3);
                     const int h_loc0 = rk * 8;
                     kernels::p2p_lse_merge_kernel<<<8u, 256u, 0, x.stream>>>(
                         x.d_attn_o_merged,
                         x.d_attn_o_loc + (size_t)h_loc0 * 256, x.d_attn_m_loc + h_loc0, x.d_attn_l_loc + h_loc0,
                         x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, 1, 8, 256);
+                    p2p.launch_signal_done(rk, x.stream);
                 } else {
                     // Pack remote 8 heads contiguously into d_ffn_h (free during MQA) & local 8 heads into d_q/d_k/d_v
                     float* send_o = x.d_ffn_h;
@@ -1063,15 +1069,18 @@ struct Tp2Runner {
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(send_o),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_o_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)((T * o_h_bytes) >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)((T * o_h_bytes) >> 2), 1);
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(send_m),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_m_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)((T * ml_h_bytes) >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)((T * ml_h_bytes) >> 2), 2);
                     kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
                         reinterpret_cast<const uint32_t*>(send_l),
                         reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_l_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk], (int)((T * ml_h_bytes) >> 2));
+                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                        p2p.d_done[rk], (int)((T * ml_h_bytes) >> 2), 3);
                     const int h_loc0 = rk * 8;
                     float* loc_o = x.d_q;
                     float* loc_m = x.d_k;
@@ -1082,6 +1091,7 @@ struct Tp2Runner {
                     kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
                         x.d_attn_o_merged, loc_o, loc_m, loc_l,
                         x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, T, 8, 256);
+                    p2p.launch_signal_done(rk, x.stream);
                 }
                 if (!linear_rank(rk, x.d_u, aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
                 cudaSetDevice(x.gpu_id);

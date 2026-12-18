@@ -311,6 +311,7 @@ struct P2PAllReduceCtx {
     float* d_recv[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [gpu][slot 0..1 for Ping-Pong]
     uint32_t* d_flag[2] = {nullptr, nullptr};
     uint32_t* d_seq[2] = {nullptr, nullptr};
+    uint32_t* d_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_ready[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_copied[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
     cudaEvent_t ev_done[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
@@ -337,9 +338,13 @@ struct P2PAllReduceCtx {
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMalloc(&d_seq[r], sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMalloc(&d_done[r], sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMemset(d_flag[r], 0, sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
             ce = cudaMemset(d_seq[r], 0, sizeof(uint32_t));
+            if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
+            ce = cudaMemset(d_done[r], 0, sizeof(uint32_t));
             if (ce != cudaSuccess) { err = cudaGetErrorString(ce); destroy(); return false; }
         }
         initialized = true;
@@ -350,7 +355,13 @@ struct P2PAllReduceCtx {
     void launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream, int slot = 0) const {
         kernels::p2p_allreduce_fp32_kernel<<<1u, 256u, 0, stream>>>(
             local_buf, d_recv[rank][slot], d_recv[rank ^ 1][slot],
-            d_flag[rank], d_flag[rank ^ 1], d_seq[rank], n_floats);
+            d_flag[rank], d_flag[rank ^ 1], d_seq[rank],
+            d_done[rank], d_done[rank ^ 1], n_floats);
+    }
+
+    // Signals the peer (on its GPU) that this rank finished consuming its previous P2P exchange.
+    void launch_signal_done(int rank, cudaStream_t stream) const {
+        kernels::p2p_signal_done_kernel<<<1u, 1u, 0, stream>>>(d_done[rank ^ 1], d_seq[rank]);
     }
 
     // Prefill (large T): split async P2P copy & FP32 add so Dual-Microbatch Ping-Pong overlaps copy_stream with compute (#70)
@@ -402,7 +413,7 @@ struct P2PAllReduceCtx {
 
     void destroy() {
         for (int r = 0; r < 2; ++r) {
-            if (!initialized && !d_flag[r] && !d_recv[r][0]) continue;
+            if (!initialized && !d_flag[r] && !d_seq[r] && !d_done[r] && !d_recv[r][0]) continue;
             cudaSetDevice(gpu[r]);
             for (int sl = 0; sl < 2; ++sl) {
                 if (d_recv[r][sl]) { cudaFree(d_recv[r][sl]); d_recv[r][sl] = nullptr; }
@@ -412,6 +423,7 @@ struct P2PAllReduceCtx {
             }
             if (d_flag[r]) { cudaFree(d_flag[r]); d_flag[r] = nullptr; }
             if (d_seq[r]) { cudaFree(d_seq[r]); d_seq[r] = nullptr; }
+            if (d_done[r]) { cudaFree(d_done[r]); d_done[r] = nullptr; }
         }
         initialized = false;
     }
