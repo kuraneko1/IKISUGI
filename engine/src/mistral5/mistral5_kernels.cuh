@@ -5605,6 +5605,7 @@ __global__ void argmax_conf_part_f32_kernel(ArgmaxConfPart* __restrict__ parts,
     const uint32_t per = (V4 + nb - 1u) / nb;
     const uint32_t i0 = b * per;
     const uint32_t i1 = (i0 + per < V4) ? (i0 + per) : V4;
+    const bool has_tail = ((V & 3u) != 0u) && (b == nb - 1u);
 
     float best_v = -3.402823466e+38f;
     uint32_t best_i = 0u;
@@ -5616,6 +5617,12 @@ __global__ void argmax_conf_part_f32_kernel(ArgmaxConfPart* __restrict__ parts,
         if (v.y > best_v || (v.y == best_v && base + 1u < best_i)) { best_v = v.y; best_i = base + 1u; }
         if (v.z > best_v || (v.z == best_v && base + 2u < best_i)) { best_v = v.z; best_i = base + 2u; }
         if (v.w > best_v || (v.w == best_v && base + 3u < best_i)) { best_v = v.w; best_i = base + 3u; }
+    }
+    if (has_tail) {
+        for (uint32_t i = (V4 << 2) + tid; i < V; i += blockDim.x) {
+            const float v = __ldg(logits + i);
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
     }
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xffffffffu, best_v, off);
@@ -5641,6 +5648,11 @@ __global__ void argmax_conf_part_f32_kernel(ArgmaxConfPart* __restrict__ parts,
     for (uint32_t i4 = i0 + tid; i4 < i1; i4 += blockDim.x) {
         const float4 v = __ldg(lt4 + i4);
         s += __expf(v.x - max_v) + __expf(v.y - max_v) + __expf(v.z - max_v) + __expf(v.w - max_v);
+    }
+    if (has_tail) {
+        for (uint32_t i = (V4 << 2) + tid; i < V; i += blockDim.x) {
+            s += __expf(__ldg(logits + i) - max_v);
+        }
     }
     for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
     if (lane == 0u) sh_v[warp] = s;
