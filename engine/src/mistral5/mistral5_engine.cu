@@ -1506,7 +1506,7 @@ struct Mistral5Engine::Impl {
     }
 
     // Target (verified/final) LM head logits -> d_logits [T, V]. Exact FP16 by default; optional approximate MXFP4.
-    bool emit_target_lm_head_logits(const float* d_x, int T, std::string& err) {
+    bool emit_target_lm_head_logits(const float* d_x, int T, std::string& err, bool reuse_f16_in = false) {
         const int E = cfg.dim;
         const int V = cfg.vocab_size;
         if (opts.target_lmhead_mx && d_lm_head_mx != nullptr && (E & 31) == 0 && T >= 1 && T <= 4) {
@@ -1526,11 +1526,11 @@ struct Mistral5Engine::Impl {
             }
             return true;
         }
-        return linear_fp16(d_logits, d_lm_head, d_x, T, V, E, err);
+        return linear_fp16(d_logits, d_lm_head, d_x, T, V, E, err, reuse_f16_in);
     }
 
     // Issue #32: Full or chunked greedy LM Head + GPU argmax -> d_argmax[0..T-1] (CUDA Graph safe).
-    bool emit_lm_head_argmax_gpu(const float* d_in_x, int T, std::string& err) {
+    bool emit_lm_head_argmax_gpu(const float* d_in_x, int T, std::string& err, bool reuse_f16_in = false) {
         const int E = cfg.dim;
         const int V = cfg.vocab_size;
         if (logits_alloc_V <= 0 || logits_alloc_V >= V) {
@@ -1550,7 +1550,7 @@ struct Mistral5Engine::Impl {
                     d_argmax, d_logits, (uint32_t)T, (uint32_t)V);
                 return true;
             }
-            if (!emit_target_lm_head_logits(d_in_x, T, err)) return false;
+            if (!emit_target_lm_head_logits(d_in_x, T, err, reuse_f16_in)) return false;
             kernels::argmax_f32_kernel<<<(uint32_t)T, 1024, 0, stream>>>(
                 d_argmax, d_logits, (uint32_t)T, (uint32_t)V);
             return true;
@@ -1558,7 +1558,7 @@ struct Mistral5Engine::Impl {
         for (int v0 = 0; v0 < V; v0 += logits_alloc_V) {
             const int vc = std::min(logits_alloc_V, V - v0);
             const __half* w_chunk = d_lm_head + (size_t)v0 * (size_t)E;
-            if (!linear_fp16(d_logits, w_chunk, d_in_x, T, vc, E, err, /*reuse_f16_in=*/(v0 > 0))) return false;
+            if (!linear_fp16(d_logits, w_chunk, d_in_x, T, vc, E, err, /*reuse_f16_in=*/(reuse_f16_in || v0 > 0))) return false;
             kernels::argmax_f32_chunk_kernel<<<(uint32_t)T, 1024, 0, stream>>>(
                 d_argmax, d_argmax_best_v, d_logits, (uint32_t)T, (uint32_t)vc, (uint32_t)v0);
         }
@@ -1652,13 +1652,13 @@ struct Mistral5Engine::Impl {
 
     // Issue #32: Full or chunked LM Head -> host std::vector<float> [T, V] (used by prefill last-token & stochastic sampling).
     bool compute_lm_head_host(const float* d_in_x, int T, std::vector<float>& host_out,
-                              bool can_use_t1_graph, std::string& err) {
+                              bool can_use_t1_graph, std::string& err, bool reuse_f16_in = false) {
         const int E = cfg.dim;
         const int V = cfg.vocab_size;
         host_out.resize((size_t)T * (size_t)V);
         if (logits_alloc_V <= 0 || logits_alloc_V >= V) {
             auto run_lm = [&]() -> bool {
-                return emit_target_lm_head_logits(d_in_x, T, err);
+                return emit_target_lm_head_logits(d_in_x, T, err, reuse_f16_in);
             };
             if (can_use_t1_graph && T == 1) {
                 if (decode_graphs.lm_head_exec) {
@@ -1678,7 +1678,7 @@ struct Mistral5Engine::Impl {
         for (int v0 = 0; v0 < V; v0 += logits_alloc_V) {
             const int vc = std::min(logits_alloc_V, V - v0);
             const __half* w_chunk = d_lm_head + (size_t)v0 * (size_t)E;
-            if (!linear_fp16(d_logits, w_chunk, d_in_x, T, vc, E, err, /*reuse_f16_in=*/(v0 > 0))) return false;
+            if (!linear_fp16(d_logits, w_chunk, d_in_x, T, vc, E, err, /*reuse_f16_in=*/(reuse_f16_in || v0 > 0))) return false;
             for (int t = 0; t < T; ++t) {
                 M5_CUDA_CHECK(cudaMemcpyAsync(host_out.data() + (size_t)t * (size_t)V + (size_t)v0,
                                               d_logits + (size_t)t * (size_t)vc,
@@ -4237,6 +4237,27 @@ struct Mistral5Engine::Impl {
         // One float4 per thread covers E <= 4096; round to a full warp so block_sum keeps the
         // same warp reduction tree (extra lanes contribute +0) and avoid idle warps at E=3072.
         const uint32_t wr_tpb = std::min<uint32_t>(1024u, std::max<uint32_t>(32u, (((uint32_t)(E >> 2) + 31u) & ~31u)));
+        // Issue #126: norm kernels can write the FP16 staging consumed by the next linear_fp16
+        // directly, skipping the f32_to_f16 re-read. Disabled for opt-in scaled-FP16 packing paths.
+        const bool norm_f16_ready = (T >= 5) && !(opts.use_scaled_f16 && d_row_exp != nullptr);
+        auto norm_f16_out = [&](__half* dst) -> __half* {
+            return (norm_f16_ready && dst != nullptr) ? dst : nullptr;
+        };
+        auto norm_f16_next = [&](__half* dst, const float* next_out) -> __half* {
+            __half* h = norm_f16_out(dst);
+            if (!h || next_out == nullptr) return nullptr;
+            if (reinterpret_cast<const void*>(h) == reinterpret_cast<const void*>(next_out)) return nullptr;
+            return h;
+        };
+        auto norm_f16_pad = [&](__half* dst, uint32_t dim, bool logits_rows) -> bool {
+            if (dst == nullptr) return true;
+            const uint32_t tg = (T <= max_batch_T && !logits_rows) ? (uint32_t)((T + 7) & ~7) : (uint32_t)T;
+            if (tg > (uint32_t)T) {
+                M5_CUDA_CHECK(cudaMemsetAsync(dst + (size_t)T * (size_t)dim, 0,
+                    (size_t)(tg - (uint32_t)T) * (size_t)dim * sizeof(__half), stream));
+            }
+            return true;
+        };
 
         const bool use_graph = (T == 1 && opts.use_cuda_graph && phase_borrowed == 0 && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
@@ -4342,12 +4363,15 @@ struct Mistral5Engine::Impl {
         auto emit_mixer = [&](const Mistral5BlockSpec& spec, const BlockWeights& bw,
                               float* next_read_out = nullptr,
                               const float* next_read_logit = nullptr,
-                              const float* next_norm_w = nullptr) -> bool {
+                              const float* next_norm_w = nullptr,
+                              __half* next_read_f16 = nullptr) -> bool {
             if (spec.mixer == 'M') {
                 const auto& g = bw.gdp;
                 const int gi = spec.gdp_idx;
+                __half* const norm_f16 = norm_f16_out(d_x_f16);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, norm_f16);
+                if (!norm_f16_pad(norm_f16, (uint32_t)E, false)) return false;
                 const int qgdb_dim = QK_DIM + V_DIM + cfg.gdp_v_heads + NH * cfg.gdp_v_heads;
                 const bool use_fused_qkvg = (!save_gdp_snap && T >= 16 && g.w_qkvg != nullptr &&
                                              n_stages == 2 && qgdb_dim <= (NH * QK_DIM - QK_DIM));
@@ -4366,7 +4390,7 @@ struct Mistral5Engine::Impl {
                     // 3-GEMM aux-stream-safe fused GDP in private d_k (72 MiB): wk (9216) + wv (4608) + fused qgdb (4704).
                     // Never touches d_moe_h_f16 / d_moe_y_f32 / d_q, so aux_stream overlaps routed MoE with zero races!
                     const uint32_t ty = (uint32_t)((T + 63) / 64);
-                    if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err)) return false;
+                    if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/norm_f16 != nullptr)) return false;
                     kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
                         d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel);
                     if (!linear_fp16(d_k, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
@@ -4380,7 +4404,7 @@ struct Mistral5Engine::Impl {
                         d_gate, d_dec, d_beta, d_k, (uint32_t)T, (uint32_t)qgdb_dim, (uint32_t)QK_DIM,
                         (uint32_t)V_DIM, (uint32_t)cfg.gdp_v_heads, (uint32_t)(NH * cfg.gdp_v_heads));
                 } else {
-                    if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err)) return false;
+                    if (!linear_fp16(d_q, g.wq, d_x, T, QK_DIM, E, err, /*reuse_f16_in=*/norm_f16 != nullptr)) return false;
                     if (!linear_fp16(d_k, g.wk, d_x, T, NH * QK_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                     if (!linear_fp16(d_v, g.wv, d_x, T, NH * V_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                     if (!linear_fp16(d_dec, g.w_decay, d_x, T, cfg.gdp_v_heads, E, err, /*reuse_f16_in=*/true)) return false;
@@ -4443,10 +4467,12 @@ struct Mistral5Engine::Impl {
 
                 if (!linear_fp16(d_u, g.wo, d_gdp_on, T, E, V_DIM, err)) return false;
                 if (next_read_out) {
+                    __half* const next_f16 = norm_f16_next(next_read_f16, next_read_out);
                     kernels::wr_write_and_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                         next_read_out, d_R, d_u, nullptr, bw.attn_write, bw.attn_retain,
                         next_read_logit, next_norm_w, (uint32_t)T, (uint32_t)E, (uint32_t)WR,
-                        cfg.wr_max_forget, cfg.norm_eps);
+                        cfg.wr_max_forget, cfg.norm_eps, next_f16);
+                    if (!norm_f16_pad(next_f16, (uint32_t)E, false)) return false;
                 } else {
                     dim3 wgrid((uint32_t)((E + 255) / 256), (uint32_t)T);
                     kernels::wr_write_kernel<<<wgrid, 256, 0, stream>>>(
@@ -4455,8 +4481,10 @@ struct Mistral5Engine::Impl {
             } else if (spec.mixer == '*') {
                 const auto& a = bw.mqa;
                 const int ai = spec.attn_idx;
+                __half* const norm_f16 = norm_f16_out(d_x_f16);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    d_x, d_R, bw.attn_read, bw.attn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, norm_f16);
+                if (!norm_f16_pad(norm_f16, (uint32_t)E, false)) return false;
                 if (T <= 4 && (E & 7) == 0) {
                     kernels::FusedGemvSpec<4> sp{};
                     sp.W[0] = a.wq; sp.out[0] = d_q; sp.out_dim[0] = (uint32_t)Q_DIM; sp.blk_end[0] = ((uint32_t)Q_DIM + 7u) / 8u;
@@ -4465,7 +4493,7 @@ struct Mistral5Engine::Impl {
                     sp.W[3] = a.idx_wk; sp.out[3] = d_idx_k_tmp; sp.out_dim[3] = (uint32_t)ID; sp.blk_end[3] = sp.blk_end[2] + ((uint32_t)ID + 7u) / 8u;
                     linear_fp16_fused(sp, d_x, T, E);
                 } else {
-                    if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
+                    if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err, /*reuse_f16_in=*/norm_f16 != nullptr)) return false;
                     if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                     if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                     if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
@@ -4641,10 +4669,12 @@ struct Mistral5Engine::Impl {
                 }
                 if (!linear_fp16(d_u, a.wo, d_k, T, E, Q_DIM, err)) return false;
                 if (next_read_out) {
+                    __half* const next_f16 = norm_f16_next(next_read_f16, next_read_out);
                     kernels::wr_write_and_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                         next_read_out, d_R, d_u, nullptr, bw.attn_write, bw.attn_retain,
                         next_read_logit, next_norm_w, (uint32_t)T, (uint32_t)E, (uint32_t)WR,
-                        cfg.wr_max_forget, cfg.norm_eps);
+                        cfg.wr_max_forget, cfg.norm_eps, next_f16);
+                    if (!norm_f16_pad(next_f16, (uint32_t)E, false)) return false;
                 } else {
                     dim3 wgrid((uint32_t)((E + 255) / 256), (uint32_t)T);
                     kernels::wr_write_kernel<<<wgrid, 256, 0, stream>>>(
@@ -4652,18 +4682,25 @@ struct Mistral5Engine::Impl {
                 }
             } else if (next_read_out) {
                 // FFN-only block (spec.mixer == 0): no mixer write, so read next_read_out directly from d_R!
+                __half* const next_f16 = norm_f16_next(next_read_f16, next_read_out);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    next_read_out, d_R, next_read_logit, next_norm_w, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    next_read_out, d_R, next_read_logit, next_norm_w, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, next_f16);
+                if (!norm_f16_pad(next_f16, (uint32_t)E, false)) return false;
             }
             return true;
         };
 
-        auto emit_dense_ffn = [&](const DenseFfnWeights& f, bool already_read = false) -> bool {
+        auto emit_dense_ffn = [&](const DenseFfnWeights& f, bool already_read = false, __half* pre_f16 = nullptr) -> bool {
+            __half* norm_f16 = nullptr;
             if (!already_read) {
+                norm_f16 = norm_f16_out(d_x_f16);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    d_sx, d_R, f.ffn_read, f.ffn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    d_sx, d_R, f.ffn_read, f.ffn_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, norm_f16);
+                if (!norm_f16_pad(norm_f16, (uint32_t)E, false)) return false;
+            } else {
+                norm_f16 = norm_f16_out(pre_f16);
             }
-            if (!linear_fp16(d_ffn_h, f.w1, d_sx, T, FD, E, err)) return false;
+            if (!linear_fp16(d_ffn_h, f.w1, d_sx, T, FD, E, err, /*reuse_f16_in=*/norm_f16 != nullptr)) return false;
             if (!sqrelu_and_linear_fp16(d_u, f.w2, d_ffn_h, T, E, FD, err)) return false;
             dim3 wgrid((uint32_t)((E + 255) / 256), (uint32_t)T);
             kernels::wr_write_kernel<<<wgrid, 256, 0, stream>>>(
@@ -4761,8 +4798,9 @@ struct Mistral5Engine::Impl {
                 // Non-MoE block: capture entire block in 1 CUDA Graph for T=1 decode!
                 auto run_non_moe = [&]() -> bool {
                     if (spec.ffn == '-') {
-                        if (!emit_mixer(spec, bw, d_sx, bw.dense_ffn.ffn_read, bw.dense_ffn.ffn_norm)) return false;
-                        if (!emit_dense_ffn(bw.dense_ffn, /*already_read=*/true)) return false;
+                        __half* const next_f16 = norm_f16_next(d_x_f16, d_sx);
+                        if (!emit_mixer(spec, bw, d_sx, bw.dense_ffn.ffn_read, bw.dense_ffn.ffn_norm, next_f16)) return false;
+                        if (!emit_dense_ffn(bw.dense_ffn, /*already_read=*/true, next_f16)) return false;
                     } else {
                         if (!emit_mixer(spec, bw)) return false;
                     }
@@ -4787,15 +4825,17 @@ struct Mistral5Engine::Impl {
             // --- Prefill fast path (T >= 16): Inkling-2-Mini Double-Buffered PCIe Streaming + V100 FP16 TC Batched MoE ---
             if (T >= 16) {
                 NvtxScope _nv_pp_moe("MoE_Prefill_TC_PCIe");
+                __half* const rx_f16 = norm_f16_out(d_x_f16);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                    d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, rx_f16);
+                if (!norm_f16_pad(rx_f16, (uint32_t)E, false)) return false;
                 // MQA mixers use d_dsa_scores, which aliases d_moe_h_f16 at >256K ctx (dsa_batch=8), so
                 // only GDP / FFN-only mixers (whose buffers are disjoint from the routed MoE branch) overlap.
                 const bool mixer_overlap_ok = (moe_overlap_enabled && spec.mixer != '*' &&
                                               aux_stream != nullptr && ev_aux_dep != nullptr &&
                                               ev_aux_done != nullptr && d_sx != nullptr && d_R != nullptr &&
                                               d_k != nullptr && (alias_2gpu_active || d_q != nullptr));
-                if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err)) return false;
+                if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/rx_f16 != nullptr)) return false;
                 kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                     d_top_idx, d_top_slot, d_top_w,
                     d_hits + (size_t)mi * NE,
@@ -4833,17 +4873,19 @@ struct Mistral5Engine::Impl {
                         }
                         stream = aux_stream;
                         d_x_f16 = reinterpret_cast<__half*>(d_sx);
-                        bool ok_mix = emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm);
+                        __half* const mix_next_h = alias_2gpu_active
+                            ? reinterpret_cast<__half*>(d_k + (size_t)T * FE)
+                            : reinterpret_cast<__half*>(d_q);
+                        __half* const mix_next_f16 = norm_f16_next(mix_next_h, d_sx);
+                        bool ok_mix = emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm, mix_next_f16);
                         if (ok_mix) {
                             // Shared expert also runs on the aux stream right after the mixer. d_k / d_q are
                             // dead once the mixer is enqueued (stream-ordered), so reuse them for the shared
                             // expert hidden buffer / FP16 input scratch instead of the aliased d_ffn_h/d_x_f16.
                             NvtxScope _nv_sh("MoE_Shared_Expert");
-                            d_x_f16 = alias_2gpu_active
-                                ? reinterpret_cast<__half*>(d_k + (size_t)T * FE)
-                                : reinterpret_cast<__half*>(d_q);
+                            d_x_f16 = mix_next_h;
                             float* sh_h = reinterpret_cast<float*>(d_k);
-                            ok_mix = linear_fp16(sh_h, m.sh_w1, d_sx, T, FE, E, err);
+                            ok_mix = linear_fp16(sh_h, m.sh_w1, d_sx, T, FE, E, err, /*reuse_f16_in=*/mix_next_f16 != nullptr);
                             if (ok_mix) ok_mix = sqrelu_and_linear_fp16(d_u2, m.sh_w2, sh_h, T, E, FE, err);
                         }
                         stream = saved_stream;
@@ -4861,9 +4903,10 @@ struct Mistral5Engine::Impl {
                         mixer_overlap_launched = ok_mix;
                         return ok_mix;
                     }
-                    if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm)) return false;
+                    __half* const next_f16 = norm_f16_next(d_x_f16, d_sx);
+                    if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm, next_f16)) return false;
                     NvtxScope _nv_sh("MoE_Shared_Expert");
-                    if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err)) return false;
+                    if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err, /*reuse_f16_in=*/next_f16 != nullptr)) return false;
                     if (!sqrelu_and_linear_fp16(d_u2, m.sh_w2, d_ffn_h, T, E, FE, err)) return false;
                     return true;
                 };
@@ -4873,9 +4916,11 @@ struct Mistral5Engine::Impl {
                 }
 
                 NvtxScope _nv_up("MoE_UpProj_WR");
+                __half* const up_f16 = norm_f16_out(d_x_f16);
                 kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                    d_routed_lat_n, d_routed_lat, m.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
-                if (!linear_fp16(d_u, m.up_proj, d_routed_lat_n, T, E, LD, err)) return false;
+                    d_routed_lat_n, d_routed_lat, m.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps, up_f16);
+                if (!norm_f16_pad(up_f16, (uint32_t)LD, false)) return false;
+                if (!linear_fp16(d_u, m.up_proj, d_routed_lat_n, T, E, LD, err, /*reuse_f16_in=*/up_f16 != nullptr)) return false;
                 dim3 wgrid((uint32_t)((E + 255) / 256), (uint32_t)T);
                 kernels::wr_write_kernel<<<wgrid, 256, 0, stream>>>(
                     d_R, d_u, d_u2, m.ffn_write, m.ffn_retain, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget);
@@ -4889,8 +4934,10 @@ struct Mistral5Engine::Impl {
             {
                 NvtxScope _nv_rt("MoE_Route_Sync");
                 auto run_moe_route = [&]() -> bool {
+                    __half* const rx_f16 = norm_f16_out(d_x_f16);
                     kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                        d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                        d_rx, d_R, m.sc_read, m.sc_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, rx_f16);
+                    if (!norm_f16_pad(rx_f16, (uint32_t)E, false)) return false;
                     if (T <= 4 && (E & 7) == 0) {
                         kernels::FusedGemvSpec<2> sp{};
                         sp.W[0] = m.gate; sp.out[0] = d_router_logits; sp.out_dim[0] = (uint32_t)NE; sp.blk_end[0] = ((uint32_t)NE + 7u) / 8u;
@@ -4908,7 +4955,7 @@ struct Mistral5Engine::Impl {
                                 d_verify_state, d_rx, (uint32_t)(T * E), nullptr, 0u, d_top_slot, (uint32_t)(T * K));
                         }
                     } else {
-                        if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err)) return false;
+                        if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/rx_f16 != nullptr)) return false;
                         kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
                             d_top_idx, d_top_slot, d_top_w,
                             d_hits + (size_t)mi * NE,
@@ -4979,13 +5026,14 @@ struct Mistral5Engine::Impl {
             {
                 NvtxScope _nv_body("MoE_Body_Launch");
                 auto run_moe_body = [&]() -> bool {
-                    if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm)) return false;
+                    __half* const next_f16 = norm_f16_next(d_x_f16, d_sx);
+                    if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm, next_f16)) return false;
                     {
                         launch_moe_up(reinterpret_cast<__half*>(d_moe_h), d_latent, d_top_slot, T, K, FE, LD);
                         launch_moe_down(d_routed_lat, reinterpret_cast<const __half*>(d_moe_h),
                                         d_top_slot, d_top_w, T, K, FE, LD);
                     }
-                    if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err)) return false;
+                    if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err, /*reuse_f16_in=*/next_f16 != nullptr)) return false;
                     if (!sqrelu_and_linear_fp16(d_u2, m.sh_w2, d_ffn_h, T, E, FE, err)) return false;
                     return true;
                 };
@@ -5024,9 +5072,11 @@ struct Mistral5Engine::Impl {
                         kernels::add_vec_kernel<<<(uint32_t)(((size_t)T * LD + 255) / 256), 256, 0, stream>>>(
                             d_routed_lat, d_cpu_lat_sum, (size_t)T * LD);
                     }
+                    __half* const up_f16 = norm_f16_out(d_x_f16);
                     kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                        d_routed_lat_n, d_routed_lat, m.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
-                    if (!linear_fp16(d_u, m.up_proj, d_routed_lat_n, T, E, LD, err)) return false;
+                        d_routed_lat_n, d_routed_lat, m.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps, up_f16);
+                    if (!norm_f16_pad(up_f16, (uint32_t)LD, false)) return false;
+                    if (!linear_fp16(d_u, m.up_proj, d_routed_lat_n, T, E, LD, err, /*reuse_f16_in=*/up_f16 != nullptr)) return false;
                     dim3 wgrid((uint32_t)((E + 255) / 256), (uint32_t)T);
                     kernels::wr_write_kernel<<<wgrid, 256, 0, stream>>>(
                         d_R, d_u, d_u2, m.ffn_write, m.ffn_retain, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.wr_max_forget);
@@ -5057,8 +5107,9 @@ struct Mistral5Engine::Impl {
         if (out_gpu_verify) {
             NvtxScope _nv_lm("LM_Head_GPU_Verify");
             if (!capturing_verify && !upload_gpu_verify_inputs()) return false;
+            __half* const lm_f16 = norm_f16_out(d_x_f16);
             kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, lm_f16);
             const bool split_greedy = (lm_split_V > 0 && n_stages == 2 && d_lm_head_hi != nullptr &&
                                        !gpu_verify_stochastic && !opts.target_lmhead_mx);
             if (split_greedy) {
@@ -5079,14 +5130,14 @@ struct Mistral5Engine::Impl {
                 *out_gpu_verify = *h_mtp_verify_res_pin;
             } else {
                 if (gpu_verify_stochastic) {
-                    if (!emit_target_lm_head_logits(d_x, T, err)) return false;
+                    if (!emit_target_lm_head_logits(d_x, T, err, lm_f16 != nullptr)) return false;
                     kernels::mtp_verify_stochastic_minp_gpu_kernel<<<1u, 1024u, 0, stream>>>(
                         d_mtp_verify_res, d_mtp_h, d_logits, d_draft_logits_save,
                         d_verify_draft_toks, d_draft_q_probs, d_rng_seed,
                         gpu_verify_temp, gpu_verify_min_p,
                         (uint32_t)(T - 1), (uint32_t)cfg.vocab_size, (uint32_t)E);
                 } else {
-                    if (!emit_lm_head_argmax_gpu(d_x, T, err)) return false;
+                    if (!emit_lm_head_argmax_gpu(d_x, T, err, lm_f16 != nullptr)) return false;
                     if (opts.enable_gpu_verify && d_verify_state != nullptr) {
                         kernels::verify_inspect_and_hash_kernel<<<1, 256, 0, stream>>>(
                             d_verify_state, d_x, (uint32_t)(T * E), nullptr, 0u, nullptr, 0u);
@@ -5115,12 +5166,13 @@ struct Mistral5Engine::Impl {
             }
         } else if (all_logits_out) {
             NvtxScope _nv_lm("LM_Head_AllLogits");
+            __half* const lm_f16 = norm_f16_out(d_x_f16);
             kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+                d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, lm_f16);
             if (chunked_vocab) {
-                if (!compute_lm_head_host(d_x, T, *all_logits_out, false, err)) return false;
+                if (!compute_lm_head_host(d_x, T, *all_logits_out, false, err, lm_f16 != nullptr)) return false;
             } else {
-                if (!emit_target_lm_head_logits(d_x, T, err)) return false;
+                if (!emit_target_lm_head_logits(d_x, T, err, lm_f16 != nullptr)) return false;
                 if (capturing_verify) {
                     cudaGraph_t gf = nullptr;
                     M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
@@ -5140,9 +5192,10 @@ struct Mistral5Engine::Impl {
         } else if (all_logits_argmax && out_argmax_toks) {
             NvtxScope _nv_lm("LM_Head_Argmax");
             auto run_lm_greedy = [&]() -> bool {
+                __half* const lm_f16 = norm_f16_out(d_x_f16);
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
-                    d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
-                if (!emit_lm_head_argmax_gpu(d_x, T, err)) return false;
+                    d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps, lm_f16);
+                if (!emit_lm_head_argmax_gpu(d_x, T, err, lm_f16 != nullptr)) return false;
                 if (opts.enable_gpu_verify && d_verify_state != nullptr) {
                     // For T == 1 greedy decode graph, hash d_argmax[0] directly inside the graph!
                     // For T >= 2 MTP verify, inspect d_x inside graph and hash accepted prefix after acceptance check.
@@ -5246,6 +5299,19 @@ struct Mistral5Engine::Impl {
         const int IH = cfg.dsa_n_heads;
         const int ID = cfg.dsa_head_dim;
         const int mi = mtp.moe_idx;
+        const bool norm_f16_ready = (T >= 5) && !(opts.use_scaled_f16 && d_row_exp != nullptr);
+        auto norm_f16_out = [&](__half* dst) -> __half* {
+            return (norm_f16_ready && dst != nullptr) ? dst : nullptr;
+        };
+        auto norm_f16_pad = [&](__half* dst, uint32_t dim, bool logits_rows) -> bool {
+            if (dst == nullptr) return true;
+            const uint32_t tg = (T <= max_batch_T && !logits_rows) ? (uint32_t)((T + 7) & ~7) : (uint32_t)T;
+            if (tg > (uint32_t)T) {
+                M5_CUDA_CHECK(cudaMemsetAsync(dst + (size_t)T * (size_t)dim, 0,
+                    (size_t)(tg - (uint32_t)T) * (size_t)dim * sizeof(__half), stream));
+            }
+            return true;
+        };
 
         // 1. Upload token embeddings [T, E] -> concat(RMSNorm(e), RMSNorm(h)) -> mtp_linear -> d_mtp_res [T, E]
         const bool use_mtp_buf = (T <= kBaseBatchT && h_mtp_emb_ring[0] != nullptr && ev_mtp_emb_done[0] != nullptr);
@@ -5314,9 +5380,11 @@ struct Mistral5Engine::Impl {
                 if (!linear_fp16(d_mtp_res, mtp.linear, d_x, T, E, 2 * E, err)) return false;
             }
             const auto& a = mtp.mqa;
+            __half* const nc_f16 = norm_f16_out(d_x_f16);
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
-            if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err)) return false;
+                d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps, nc_f16);
+            if (!norm_f16_pad(nc_f16, (uint32_t)E, false)) return false;
+            if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/nc_f16 != nullptr)) return false;
             if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
             if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
             if (opts.kv_q8) {
@@ -5420,39 +5488,45 @@ struct Mistral5Engine::Impl {
         }
 
         // 2. Shortcut MoE early routing (reads d_mtp_res BEFORE attention!)
-        kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-            d_rx, d_mtp_res, mtp.sc_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
-        if (T <= 4 && (E & 7) == 0) {
-            kernels::FusedGemvSpec<2> sp{};
-            sp.W[0] = mtp.gate; sp.out[0] = d_router_logits; sp.out_dim[0] = (uint32_t)NE;
-            sp.blk_end[0] = ((uint32_t)NE + 7u) / 8u;
-            sp.W[1] = mtp.down_proj; sp.out[1] = d_latent; sp.out_dim[1] = (uint32_t)LD;
-            sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)LD + 7u) / 8u;
-            linear_fp16_fused(sp, d_rx, T, E);
-            kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                d_top_idx, d_top_slot, d_top_w,
-                d_hits + (size_t)mi * NE,
-                d_slot_of + (size_t)mi * NE,
-                d_router_logits, mtp.router_bias,
-                (uint32_t)T, (uint32_t)NE, (uint32_t)K,
-                cfg.router_bias_logit, cfg.routed_scale);
-        } else {
-            if (!linear_fp16(d_router_logits, mtp.gate, d_rx, T, NE, E, err)) return false;
-            kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                d_top_idx, d_top_slot, d_top_w,
-                d_hits + (size_t)mi * NE,
-                d_slot_of + (size_t)mi * NE,
-                d_router_logits, mtp.router_bias,
-                (uint32_t)T, (uint32_t)NE, (uint32_t)K,
-                cfg.router_bias_logit, cfg.routed_scale);
-            if (!linear_fp16(d_latent, mtp.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
+        {
+            __half* const sc_f16 = norm_f16_out(d_x_f16);
+            kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                d_rx, d_mtp_res, mtp.sc_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps, sc_f16);
+            if (!norm_f16_pad(sc_f16, (uint32_t)E, false)) return false;
+            if (T <= 4 && (E & 7) == 0) {
+                kernels::FusedGemvSpec<2> sp{};
+                sp.W[0] = mtp.gate; sp.out[0] = d_router_logits; sp.out_dim[0] = (uint32_t)NE;
+                sp.blk_end[0] = ((uint32_t)NE + 7u) / 8u;
+                sp.W[1] = mtp.down_proj; sp.out[1] = d_latent; sp.out_dim[1] = (uint32_t)LD;
+                sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)LD + 7u) / 8u;
+                linear_fp16_fused(sp, d_rx, T, E);
+                kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                    d_top_idx, d_top_slot, d_top_w,
+                    d_hits + (size_t)mi * NE,
+                    d_slot_of + (size_t)mi * NE,
+                    d_router_logits, mtp.router_bias,
+                    (uint32_t)T, (uint32_t)NE, (uint32_t)K,
+                    cfg.router_bias_logit, cfg.routed_scale);
+            } else {
+                if (!linear_fp16(d_router_logits, mtp.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/sc_f16 != nullptr)) return false;
+                kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                    d_top_idx, d_top_slot, d_top_w,
+                    d_hits + (size_t)mi * NE,
+                    d_slot_of + (size_t)mi * NE,
+                    d_router_logits, mtp.router_bias,
+                    (uint32_t)T, (uint32_t)NE, (uint32_t)K,
+                    cfg.router_bias_logit, cfg.routed_scale);
+                if (!linear_fp16(d_latent, mtp.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
+            }
         }
 
         auto run_mtp_mqa = [&]() -> bool {
             NvtxScope _nv_mmqa("MTP_MQA_DSA");
             const auto& a = mtp.mqa;
+            __half* const amq_f16 = norm_f16_out(d_x_f16);
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
+                d_x, d_mtp_res, mtp.attn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps, amq_f16);
+            if (!norm_f16_pad(amq_f16, (uint32_t)E, false)) return false;
             if (T <= 4 && (E & 7) == 0) {
                 kernels::FusedGemvSpec<4> sp{};
                 sp.W[0] = a.wq; sp.out[0] = d_q; sp.out_dim[0] = (uint32_t)Q_DIM;
@@ -5465,7 +5539,7 @@ struct Mistral5Engine::Impl {
                 sp.blk_end[3] = sp.blk_end[2] + ((uint32_t)ID + 7u) / 8u;
                 linear_fp16_fused(sp, d_x, T, E);
             } else {
-                if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err)) return false;
+                if (!linear_fp16(d_q, a.wq, d_x, T, Q_DIM, E, err, /*reuse_f16_in=*/amq_f16 != nullptr)) return false;
                 if (!linear_fp16(d_k, a.wk, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                 if (!linear_fp16(d_v, a.wv, d_x, T, KV_DIM, E, err, /*reuse_f16_in=*/true)) return false;
                 if (!linear_fp16(d_idx_k_tmp, a.idx_wk, d_x, T, ID, E, err, /*reuse_f16_in=*/true)) return false;
@@ -5633,9 +5707,11 @@ struct Mistral5Engine::Impl {
             NvtxScope _nv_mmoe("MTP_MoE_Prefill_TC_PCIe");
             auto overlap_fn = [&]() -> bool {
                 if (!run_mtp_mqa()) return false;
+                __half* const ff_f16 = norm_f16_out(d_x_f16);
                 kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                    d_sx, d_mtp_res, mtp.ffn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
-                if (!linear_fp16(d_ffn_h, mtp.sh_w1, d_sx, T, FE, E, err)) return false;
+                    d_sx, d_mtp_res, mtp.ffn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps, ff_f16);
+                if (!norm_f16_pad(ff_f16, (uint32_t)E, false)) return false;
+                if (!linear_fp16(d_ffn_h, mtp.sh_w1, d_sx, T, FE, E, err, /*reuse_f16_in=*/ff_f16 != nullptr)) return false;
                 if (!sqrelu_and_linear_fp16(d_u2, mtp.sh_w2, d_ffn_h, T, E, FE, err)) return false;
                 return true;
             };
@@ -5685,9 +5761,11 @@ struct Mistral5Engine::Impl {
                 launch_moe_down(d_routed_lat, reinterpret_cast<const __half*>(d_moe_h),
                                 d_top_slot, d_top_w, T, K, FE, LD);
             }
+            __half* const fin_f16 = norm_f16_out(d_x_f16);
             kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-                d_sx, d_mtp_res, mtp.ffn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps);
-            if (!linear_fp16(d_ffn_h, mtp.sh_w1, d_sx, T, FE, E, err)) return false;
+                d_sx, d_mtp_res, mtp.ffn_norm, (uint32_t)T, (uint32_t)E, cfg.norm_eps, fin_f16);
+            if (!norm_f16_pad(fin_f16, (uint32_t)E, false)) return false;
+            if (!linear_fp16(d_ffn_h, mtp.sh_w1, d_sx, T, FE, E, err, /*reuse_f16_in=*/fin_f16 != nullptr)) return false;
             kernels::sqrelu_kernel<<<(uint32_t)(((size_t)T * FE + 255) / 256), 256, 0, stream>>>(
                 d_ffn_h, (uint32_t)(T * FE), cfg.sqrelu_clamp_scale);
             if (!linear_fp16(d_u2, mtp.sh_w2, d_ffn_h, T, E, FE, err)) return false;
@@ -5709,9 +5787,13 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
-            d_routed_lat_n, d_routed_lat, mtp.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps);
-        if (!linear_fp16(d_u, mtp.up_proj, d_routed_lat_n, T, E, LD, err)) return false;
+        {
+            __half* const up_f16 = norm_f16_out(d_x_f16);
+            kernels::rmsnorm_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                d_routed_lat_n, d_routed_lat, mtp.up_norm, (uint32_t)T, (uint32_t)LD, cfg.norm_eps, up_f16);
+            if (!norm_f16_pad(up_f16, (uint32_t)LD, false)) return false;
+            if (!linear_fp16(d_u, mtp.up_proj, d_routed_lat_n, T, E, LD, err, /*reuse_f16_in=*/up_f16 != nullptr)) return false;
+        }
         kernels::add_vec2_kernel<<<(uint32_t)(((size_t)T * E + 255) / 256), 256, 0, stream>>>(
             d_mtp_res, d_u, d_u2, (size_t)T * E);
 

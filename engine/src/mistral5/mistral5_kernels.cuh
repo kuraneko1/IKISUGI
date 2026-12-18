@@ -48,6 +48,16 @@ __device__ __forceinline__ float clamp_f16_range(float v) {
     return fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 
+// Store 4 floats as clamped round-to-nearest FP16 (matches f32_to_f16_kernel rounding).
+__device__ __forceinline__ void store_f16x4(__half* dst, float4 v) {
+    const __half2 h01 = __floats2half2_rn(clamp_f16_range(v.x), clamp_f16_range(v.y));
+    const __half2 h23 = __floats2half2_rn(clamp_f16_range(v.z), clamp_f16_range(v.w));
+    uint2 pk;
+    pk.x = *reinterpret_cast<const unsigned int*>(&h01);
+    pk.y = *reinterpret_cast<const unsigned int*>(&h23);
+    *reinterpret_cast<uint2*>(dst) = pk;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_down_sync(0xffffffffu, v, off);
@@ -136,7 +146,8 @@ __global__ void wr_read_rms_kernel(float* __restrict__ out,
                                    const float* __restrict__ R,
                                    const float* __restrict__ read_logit,
                                    const float* __restrict__ norm_w,
-                                   uint32_t T, uint32_t E, uint32_t WR, float eps) {
+                                   uint32_t T, uint32_t E, uint32_t WR, float eps,
+                                   __half* __restrict__ out_f16 = nullptr) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
     __shared__ float sw[8];
@@ -166,8 +177,10 @@ __global__ void wr_read_rms_kernel(float* __restrict__ out,
     const float inv = rsqrtf(block_sum(ss, sh_sum) / (float)E + eps);
     if (d4 < E4) {
         const float4 nw = nw4[d4];
-        yt4[d4] = make_float4(acc.x * inv * nw.x, acc.y * inv * nw.y,
-                              acc.z * inv * nw.z, acc.w * inv * nw.w);
+        const float4 y = make_float4(acc.x * inv * nw.x, acc.y * inv * nw.y,
+                                     acc.z * inv * nw.z, acc.w * inv * nw.w);
+        yt4[d4] = y;
+        if (out_f16) store_f16x4(out_f16 + (uint64_t)t * E + (uint64_t)d4 * 4u, y);
     }
 }
 
@@ -208,7 +221,8 @@ __global__ void wr_write_and_read_rms_kernel(float* __restrict__ out,
                                              const float* __restrict__ read_logit,
                                              const float* __restrict__ norm_w,
                                              uint32_t T, uint32_t E, uint32_t WR,
-                                             float max_forget, float eps) {
+                                             float max_forget, float eps,
+                                             __half* __restrict__ out_f16 = nullptr) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
     __shared__ float ww[8];
@@ -261,8 +275,10 @@ __global__ void wr_write_and_read_rms_kernel(float* __restrict__ out,
     const float inv = rsqrtf(block_sum(ss, sh_sum) / (float)E + eps);
     if (d4 < E4) {
         const float4 nw = nw4[d4];
-        yt4[d4] = make_float4(acc.x * inv * nw.x, acc.y * inv * nw.y,
-                              acc.z * inv * nw.z, acc.w * inv * nw.w);
+        const float4 y = make_float4(acc.x * inv * nw.x, acc.y * inv * nw.y,
+                                     acc.z * inv * nw.z, acc.w * inv * nw.w);
+        yt4[d4] = y;
+        if (out_f16) store_f16x4(out_f16 + (uint64_t)t * E + (uint64_t)d4 * 4u, y);
     }
 }
 
@@ -270,7 +286,8 @@ __global__ void wr_write_and_read_rms_kernel(float* __restrict__ out,
 __global__ void rmsnorm_kernel(float* __restrict__ out,
                                const float* __restrict__ x,
                                const float* __restrict__ w,
-                               uint32_t T, uint32_t D, float eps) {
+                               uint32_t T, uint32_t D, float eps,
+                               __half* __restrict__ out_f16 = nullptr) {
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
     __shared__ float sh[32];
@@ -299,15 +316,21 @@ __global__ void rmsnorm_kernel(float* __restrict__ out,
         const float inv = rsqrtf(block_sum(ss, sh) / (float)D + eps);
         if (threadIdx.x < D4) {
             const float4 gw = w4[threadIdx.x];
-            yt4[threadIdx.x] = make_float4(r0.x * inv * gw.x, r0.y * inv * gw.y, r0.z * inv * gw.z, r0.w * inv * gw.w);
+            const float4 y = make_float4(r0.x * inv * gw.x, r0.y * inv * gw.y, r0.z * inv * gw.z, r0.w * inv * gw.w);
+            yt4[threadIdx.x] = y;
+            if (out_f16) store_f16x4(out_f16 + (uint64_t)t * D + (uint64_t)threadIdx.x * 4u, y);
         }
         if (threadIdx.x + 256u < D4) {
             const float4 gw = w4[threadIdx.x + 256u];
-            yt4[threadIdx.x + 256u] = make_float4(r1.x * inv * gw.x, r1.y * inv * gw.y, r1.z * inv * gw.z, r1.w * inv * gw.w);
+            const float4 y = make_float4(r1.x * inv * gw.x, r1.y * inv * gw.y, r1.z * inv * gw.z, r1.w * inv * gw.w);
+            yt4[threadIdx.x + 256u] = y;
+            if (out_f16) store_f16x4(out_f16 + (uint64_t)t * D + (uint64_t)(threadIdx.x + 256u) * 4u, y);
         }
         if (threadIdx.x + 512u < D4) {
             const float4 gw = w4[threadIdx.x + 512u];
-            yt4[threadIdx.x + 512u] = make_float4(r2.x * inv * gw.x, r2.y * inv * gw.y, r2.z * inv * gw.z, r2.w * inv * gw.w);
+            const float4 y = make_float4(r2.x * inv * gw.x, r2.y * inv * gw.y, r2.z * inv * gw.z, r2.w * inv * gw.w);
+            yt4[threadIdx.x + 512u] = y;
+            if (out_f16) store_f16x4(out_f16 + (uint64_t)t * D + (uint64_t)(threadIdx.x + 512u) * 4u, y);
         }
         return;
     }
@@ -318,7 +341,9 @@ __global__ void rmsnorm_kernel(float* __restrict__ out,
     }
     const float inv = rsqrtf(block_sum(ss, sh) / (float)D + eps);
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
-        yt[d] = xt[d] * inv * w[d];
+        const float yv = xt[d] * inv * w[d];
+        yt[d] = yv;
+        if (out_f16) out_f16[(uint64_t)t * D + d] = __float2half_rn(clamp_f16_range(yv));
     }
 }
 
