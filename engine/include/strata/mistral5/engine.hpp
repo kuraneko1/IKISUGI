@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::mistral5 {
@@ -193,6 +194,15 @@ public:
                              const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
                              std::string& err);
 
+    // Multimodal generation from pre-tokenized prompt IDs (as returned by encode(text, true),
+    // with BOS at index 0) and an in-memory encoded image (PNG/JPG/BMP/PPM bytes). Avoids the
+    // temporary file and re-tokenizing the prompt in the HTTP server.
+    bool generate_with_image_ids(const std::vector<int32_t>& ids,
+                                 std::string_view image_bytes,
+                                 const GenerateParams& params,
+                                 const std::function<void(int32_t tok_id, const std::string& piece)>& on_token,
+                                 std::string& err);
+
     // Encode an image through Pixtral Vision (FP16) -> [hm * wm, dim] FP32 embeddings.
     bool encode_image(const std::string& image_path,
                       std::vector<float>& out_embeds,
@@ -222,6 +232,12 @@ private:
                          const GenerateParams& params,
                          const std::function<void(int32_t, const std::string&)>& on_token,
                          std::string& err);
+    bool generate_with_prepared_image(const std::vector<int32_t>& ids,
+                                      const std::vector<float>& img_embeds,
+                                      int hm, int wm,
+                                      const GenerateParams& params,
+                                      const std::function<void(int32_t, const std::string&)>& on_token,
+                                      std::string& err);
 };
 
 } // namespace strata::mistral5

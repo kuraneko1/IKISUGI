@@ -21,18 +21,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::mistral5 {
 
-inline std::string json_escape(const std::string& s) {
-    std::string o;
-    o.reserve(s.size() + 8);
+inline void json_escape_into(std::string_view s, std::string& o) {
     for (unsigned char c : s) {
         switch (c) {
             case '"':  o += "\\\""; break;
@@ -52,10 +53,16 @@ inline std::string json_escape(const std::string& s) {
                 }
         }
     }
+}
+
+inline std::string json_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    json_escape_into(s, o);
     return o;
 }
 
-inline std::string base64_decode_bytes(const std::string& in) {
+inline void base64_decode_span(std::string_view in, std::string& out) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -74,7 +81,7 @@ inline std::string base64_decode_bytes(const std::string& in) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
     };
-    std::string out;
+    out.clear();
     out.reserve((in.size() * 3) / 4);
     uint32_t val = 0;
     int valb = -8;
@@ -91,6 +98,11 @@ inline std::string base64_decode_bytes(const std::string& in) {
             valb -= 8;
         }
     }
+}
+
+inline std::string base64_decode_bytes(const std::string& in) {
+    std::string out;
+    base64_decode_span(in, out);
     return out;
 }
 
@@ -109,15 +121,37 @@ inline bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-inline void send_http_response(int fd, int code, const char* status, const char* ctype, const std::string& body) {
-    std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << " " << status << "\r\n"
-        << "Content-Type: " << ctype << "\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
-        << "X-Content-Type-Options: nosniff\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    send_str(fd, oss.str());
+inline void send_http_response(int fd, int code, const char* status, const char* ctype,
+                               const char* body, size_t body_len) {
+    char hdr[512];
+    int n = std::snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Connection: close\r\n\r\n",
+        code, status, ctype, body_len);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof(hdr)) {
+        std::string hbuf((size_t)n + 1, '\0');
+        std::snprintf(hbuf.data(), hbuf.size(),
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %zu\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Connection: close\r\n\r\n",
+            code, status, ctype, body_len);
+        hbuf.resize((size_t)n);
+        if (!send_str(fd, hbuf)) return;
+    } else {
+        if (!send_all(fd, hdr, (size_t)n)) return;
+    }
+    if (body_len > 0 && !send_all(fd, body, body_len)) return;
+}
+
+inline void send_http_response(int fd, int code, const char* status, const char* ctype,
+                               std::string_view body) {
+    send_http_response(fd, code, status, ctype, body.data(), body.size());
 }
 
 inline const char* guess_mime_type(const std::string& path) {
@@ -139,7 +173,109 @@ inline const char* guess_mime_type(const std::string& path) {
     return "application/octet-stream";
 }
 
-inline bool serve_static_file(int fd, const std::string& webui_dir, const std::string& req_path) {
+// Bounded content cache for static WebUI files. Entries are keyed by the
+// canonical path and revalidated against stat() metadata on every request, so
+// an updated file is re-read. Extra path containment checks still run per
+// request in serve_static_file().
+struct StaticFileCache {
+    static constexpr size_t kMaxEntryBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxTotalBytes = 32u * 1024u * 1024u;
+    static constexpr size_t kMaxEntries = 256;
+
+    struct Entry {
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+        int64_t ctime_sec = 0;
+        int64_t ctime_nsec = 0;
+        int64_t size = 0;
+        std::shared_ptr<const std::string> body;
+    };
+
+    std::mutex mu;
+    std::string cached_root_dir;
+    std::string cached_root_real;
+    bool root_ok = false;
+    std::unordered_map<std::string, Entry> entries;
+    size_t total_bytes = 0;
+
+    // Returns false if the directory cannot be resolved. Only successful
+    // resolutions are cached.
+    bool canonical_root(const std::string& webui_dir, std::string& out) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (root_ok && cached_root_dir == webui_dir) {
+                out = cached_root_real;
+                return true;
+            }
+        }
+        char real_web[4096];
+        if (!::realpath(webui_dir.c_str(), real_web)) return false;
+        std::string root(real_web);
+        if (!root.empty() && root.back() == '/') root.pop_back();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cached_root_dir = webui_dir;
+            cached_root_real = root;
+            root_ok = true;
+        }
+        out = std::move(root);
+        return true;
+    }
+
+    static bool matches(const Entry& e, const struct stat& st) {
+        return e.dev == (uint64_t)st.st_dev &&
+               e.ino == (uint64_t)st.st_ino &&
+               e.mtime_sec == (int64_t)st.st_mtim.tv_sec &&
+               e.mtime_nsec == (int64_t)st.st_mtim.tv_nsec &&
+               e.ctime_sec == (int64_t)st.st_ctim.tv_sec &&
+               e.ctime_nsec == (int64_t)st.st_ctim.tv_nsec &&
+               e.size == (int64_t)st.st_size;
+    }
+
+    std::shared_ptr<const std::string> lookup(const std::string& key, const struct stat& st) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(key);
+        if (it == entries.end() || !matches(it->second, st)) return nullptr;
+        return it->second.body;
+    }
+
+    void store(const std::string& key, const struct stat& st,
+               std::shared_ptr<const std::string> body) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = entries.find(key);
+        if (it != entries.end()) {
+            total_bytes -= it->second.body ? it->second.body->size() : 0;
+            entries.erase(it);
+        }
+        Entry e;
+        e.dev = (uint64_t)st.st_dev;
+        e.ino = (uint64_t)st.st_ino;
+        e.mtime_sec = (int64_t)st.st_mtim.tv_sec;
+        e.mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        e.ctime_sec = (int64_t)st.st_ctim.tv_sec;
+        e.ctime_nsec = (int64_t)st.st_ctim.tv_nsec;
+        e.size = (int64_t)st.st_size;
+        e.body = std::move(body);
+        total_bytes += e.body->size();
+        entries.emplace(key, std::move(e));
+        if (entries.size() > kMaxEntries || total_bytes > kMaxTotalBytes) {
+            for (auto it2 = entries.begin(); it2 != entries.end();) {
+                if (it2->first != key &&
+                    (entries.size() > kMaxEntries || total_bytes > kMaxTotalBytes)) {
+                    total_bytes -= it2->second.body ? it2->second.body->size() : 0;
+                    it2 = entries.erase(it2);
+                } else {
+                    ++it2;
+                }
+            }
+        }
+    }
+};
+
+inline bool serve_static_file(int fd, const std::string& webui_dir, const std::string& req_path,
+                              StaticFileCache* cache = nullptr) {
     if (webui_dir.empty()) return false;
     std::string rel = req_path;
     auto qpos = rel.find('?');
@@ -149,22 +285,45 @@ inline bool serve_static_file(int fd, const std::string& webui_dir, const std::s
     if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
         rel.find('\0') != std::string::npos) return false;
     std::string full = webui_dir + rel;
-    char real_web[4096], real_full[4096];
-    if (!::realpath(webui_dir.c_str(), real_web) || !::realpath(full.c_str(), real_full)) return false;
-    std::string web_root(real_web);
-    if (!web_root.empty() && web_root.back() == '/') web_root.pop_back();
+    char real_full[4096];
+    if (!::realpath(full.c_str(), real_full)) return false;
+    std::string web_root;
+    if (cache) {
+        if (!cache->canonical_root(webui_dir, web_root)) return false;
+    } else {
+        char real_web[4096];
+        if (!::realpath(webui_dir.c_str(), real_web)) return false;
+        web_root.assign(real_web);
+        if (!web_root.empty() && web_root.back() == '/') web_root.pop_back();
+    }
     std::string full_real(real_full);
     if (full_real.compare(0, web_root.size(), web_root) != 0 ||
         (full_real.size() > web_root.size() && full_real[web_root.size()] != '/')) {
         return false;
     }
     struct stat st{};
-    if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    std::ifstream ifs(full, std::ios::binary);
+    if (::stat(full_real.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    const char* mime = guess_mime_type(full);
+    std::shared_ptr<const std::string> cached;
+    if (cache) cached = cache->lookup(full_real, st);
+    if (cached) {
+        send_http_response(fd, 200, "OK", mime, *cached);
+        return true;
+    }
+    std::ifstream ifs(full_real, std::ios::binary);
     if (!ifs) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    send_http_response(fd, 200, "OK", guess_mime_type(full), ss.str());
+    std::string content;
+    if (st.st_size > 0) {
+        content.resize((size_t)st.st_size);
+        if (!ifs.read(content.data(), (std::streamsize)content.size())) return false;
+    }
+    if (cache && content.size() <= StaticFileCache::kMaxEntryBytes) {
+        auto sp = std::make_shared<const std::string>(std::move(content));
+        cache->store(full_real, st, sp);
+        send_http_response(fd, 200, "OK", mime, *sp);
+    } else {
+        send_http_response(fd, 200, "OK", mime, content);
+    }
     return true;
 }
 
@@ -183,28 +342,6 @@ inline std::string strip_think_blocks(const std::string& s) {
         out.erase(a, end - a);
     }
     return out;
-}
-
-inline void json_escape_into(const std::string& s, std::string& o) {
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"':  o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\b': o += "\\b"; break;
-            case '\f': o += "\\f"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    o += buf;
-                } else {
-                    o.push_back((char)c);
-                }
-        }
-    }
 }
 
 inline void json_stringify_into(const JsonVal& v, std::string& out) {
@@ -360,15 +497,25 @@ inline std::vector<ParsedToolCall> parse_tekken_tool_calls(const std::string& ra
     return calls;
 }
 
-inline std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls) {
-    std::string out = "[";
+inline void format_tool_calls_json_into(const std::vector<ParsedToolCall>& calls, std::string& out) {
+    out += "[";
     for (size_t i = 0; i < calls.size(); ++i) {
         if (i > 0) out += ",";
-        out += "{\"id\":\"" + json_escape(calls[i].id) +
-               "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(calls[i].name) +
-               "\",\"arguments\":\"" + json_escape(calls[i].arguments) + "\"}}";
+        out += "{\"id\":\"";
+        json_escape_into(calls[i].id, out);
+        out += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+        json_escape_into(calls[i].name, out);
+        out += "\",\"arguments\":\"";
+        json_escape_into(calls[i].arguments, out);
+        out += "\"}}";
     }
     out += "]";
+}
+
+inline std::string format_tool_calls_json(const std::vector<ParsedToolCall>& calls) {
+    std::string out;
+    out.reserve(32 + calls.size() * 64);
+    format_tool_calls_json_into(calls, out);
     return out;
 }
 
@@ -392,14 +539,15 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
         if (c.type == JsonVal::J_ARR) {
             std::string txt;
             for (const auto& part : c.arr) {
-                std::string ptype = part["type"].as_str();
+                const std::string& ptype = part["type"].str;
                 if (ptype == "text") {
                     if (!txt.empty()) txt += "\n";
-                    txt += part["text"].as_str();
+                    const JsonVal& tv = part["text"];
+                    if (tv.type == JsonVal::J_STR) txt += tv.str;
                 } else if (capture_image && ptype == "image_url") {
-                    std::string url = part["image_url"]["url"].as_str();
-                    if (!url.empty()) {
-                        out_image_data_uri = url;
+                    const JsonVal& urlv = part["image_url"]["url"];
+                    if (urlv.type == JsonVal::J_STR && !urlv.str.empty()) {
+                        out_image_data_uri = urlv.str;
                         if (out_image_count) ++(*out_image_count);
                     }
                 }
@@ -481,34 +629,16 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
     return prompt;
 }
 
-inline bool save_data_uri_to_tmp(const std::string& uri, std::string& out_path) {
-    auto comma = uri.find(',');
-    if (uri.rfind("data:", 0) != 0 || comma == std::string::npos || comma < 12) return false;
-    std::string meta = uri.substr(5, comma - 5);
+// Decode a data:image/...;base64,... URI directly into raw encoded-image bytes.
+inline bool decode_data_uri_image(std::string_view uri, std::string& out_bytes) {
+    out_bytes.clear();
+    const size_t comma = uri.find(',');
+    if (uri.rfind("data:", 0) != 0 || comma == std::string_view::npos || comma < 12) return false;
+    const std::string_view meta = uri.substr(5, comma - 5);
     if (meta.rfind("image/", 0) != 0 || meta.size() < 7 ||
         meta.compare(meta.size() - 7, 7, ";base64") != 0) return false;
-    std::string raw = base64_decode_bytes(uri.substr(comma + 1));
-    if (raw.empty()) return false;
-    char path_tmpl[] = "/tmp/m5_webui_img_XXXXXX";
-    int fd = ::mkstemp(path_tmpl);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < raw.size()) {
-        ssize_t n = ::write(fd, raw.data() + off, raw.size() - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            ::close(fd);
-            ::unlink(path_tmpl);
-            return false;
-        }
-        off += (size_t)n;
-    }
-    if (::close(fd) != 0) {
-        ::unlink(path_tmpl);
-        return false;
-    }
-    out_path = path_tmpl;
-    return true;
+    base64_decode_span(uri.substr(comma + 1), out_bytes);
+    return !out_bytes.empty();
 }
 
 // Streaming [THINK] ... [/THINK] and [TOOL_CALLS]<name>[ARGS]{json} parser for OpenAI SSE & non-streaming.
@@ -749,6 +879,7 @@ inline int run_http_server(Mistral5Engine& engine,
     std::mutex eng_mu;
     std::mutex settings_mu;
     std::mutex image_decode_mu;
+    StaticFileCache static_file_cache;
     std::string saved_settings = "{}";
     std::atomic<bool> is_generating{false};
     std::atomic<int> active_conns{0};
@@ -860,8 +991,11 @@ inline int run_http_server(Mistral5Engine& engine,
         std::string path = raw_path;
         auto qpos = path.find('?');
         if (qpos != std::string::npos) path = path.substr(0, qpos);
-        std::string body = req.substr(header_end + 4, content_len);
-        std::string().swap(req); // release the raw request buffer before parsing/generation
+        // JSON-body routes parse directly from the received buffer; every other
+        // route can release it before any response/file I/O.
+        const bool json_body_route = (method == "POST" &&
+            (path == "/v1/chat/completions" || path == "/settings"));
+        if (!json_body_route) std::string().swap(req);
         const long long created = (long long)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
         if (method == "OPTIONS") {
@@ -901,18 +1035,22 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
         if (method == "POST" && path == "/settings") {
+            const char* bd = req.data() + header_end + 4;
+            const size_t bl = content_len;
             JsonVal sj;
-            if (!parse_json_string_limited(body, sj, kMaxJsonNodes) || sj.type != JsonVal::J_OBJ) {
+            const bool valid = parse_json_bytes_limited(bd, bl, sj, kMaxJsonNodes) && sj.type == JsonVal::J_OBJ;
+            std::string out;
+            if (valid) {
+                std::lock_guard<std::mutex> lk(settings_mu);
+                saved_settings.assign(bd, bl);
+                out = saved_settings;
+            }
+            std::string().swap(req);
+            if (!valid) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                                    "{\"error\":{\"message\":\"settings body must be a JSON object\"}}");
                 close_fd();
                 return;
-            }
-            std::string out;
-            {
-                std::lock_guard<std::mutex> lk(settings_mu);
-                saved_settings = body;
-                out = saved_settings;
             }
             send_http_response(fd, 200, "OK", "application/json", out);
             close_fd();
@@ -971,7 +1109,10 @@ inline int run_http_server(Mistral5Engine& engine,
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             JsonVal j;
-            if (!parse_json_string_limited(body, j, kMaxJsonNodes) || j.type != JsonVal::J_OBJ) {
+            const bool parsed = parse_json_bytes_limited(req.data() + header_end + 4, content_len,
+                                                         j, kMaxJsonNodes);
+            std::string().swap(req); // release raw request bytes before prompt formatting/generation
+            if (!parsed || j.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"invalid JSON\"}}");
                 close_fd();
@@ -1025,7 +1166,6 @@ inline int run_http_server(Mistral5Engine& engine,
             std::string prompt = format_mistral_chat_prompt(
                 j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count, tools_ptr, tool_choice_ptr);
             j = JsonVal{};
-            std::string().swap(body);
             if (img_count > 1) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"only one image per request is supported\"}}");
@@ -1038,17 +1178,17 @@ inline int run_http_server(Mistral5Engine& engine,
                 close_fd();
                 return;
             }
-            std::string img_tmp_path;
+            std::string img_bytes;
             bool has_img = false;
             if (!img_uri.empty()) {
-                bool saved = false;
+                bool decoded = false;
                 {
-                    // Serialize base64 decode + temp file write to cap peak host RAM.
+                    // Serialize base64 decode to cap transient peak host RAM.
                     std::lock_guard<std::mutex> ilk(image_decode_mu);
-                    saved = save_data_uri_to_tmp(img_uri, img_tmp_path);
+                    decoded = decode_data_uri_image(img_uri, img_bytes);
                 }
                 std::string().swap(img_uri);
-                if (!saved) {
+                if (!decoded) {
                     send_http_response(fd, 400, "Bad Request", "application/json",
                         "{\"error\":{\"message\":\"invalid or unsupported image data URI\"}}");
                     close_fd();
@@ -1056,17 +1196,10 @@ inline int run_http_server(Mistral5Engine& engine,
                 }
                 has_img = true;
             }
-            auto cleanup_img = [&]() {
-                if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
-            };
+            auto cleanup_img = [&]() { std::string().swap(img_bytes); };
             std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
+            std::string().swap(prompt);
             const int prompt_tokens = (int)prompt_ids.size();
-            if (has_img) {
-                // generate_with_image tokenizes the prompt internally; drop the duplicate id list.
-                std::vector<int32_t>().swap(prompt_ids);
-            } else {
-                std::string().swap(prompt);
-            }
             std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
                          stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
                          tools_count, has_img ? 1 : 0, engine.current_pos());
@@ -1075,6 +1208,7 @@ inline int run_http_server(Mistral5Engine& engine,
             if (has_img) engine.reset();
             engine.clear_stop();
             is_generating.store(true);
+            const std::string created_str = std::to_string(created);
 
             if (stream) {
                 std::string hdr =
@@ -1086,44 +1220,50 @@ inline int run_http_server(Mistral5Engine& engine,
                 bool ok = true;
                 int comp_toks = 0;
                 std::string err;
+                const std::string sse_prefix =
+                    "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                    created_str + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                    "\"choices\":[{\"index\":0,\"delta\":{";
                 if (!send_failed) {
-                    std::string first =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                    std::string first = sse_prefix +
+                        "\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
                     if (!send_str(fd, first)) send_failed = true;
                 }
                 ThinkStreamSplitter splitter;
                 int emitted_tool_calls = 0;
+                std::string sse_chunk;
                 auto emit_delta = [&](bool is_think, const std::string& text) {
                     if (text.empty() || send_failed) return;
-                    std::string field = is_think ? "reasoning_content" : "content";
-                    std::string chunk =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"" +
-                        field + "\":\"" + json_escape(text) + "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
+                    const char* field = is_think ? "reasoning_content" : "content";
+                    sse_chunk.assign(sse_prefix);
+                    sse_chunk += "\"";
+                    sse_chunk += field;
+                    sse_chunk += "\":\"";
+                    json_escape_into(text, sse_chunk);
+                    sse_chunk += "\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, sse_chunk)) { send_failed = true; engine.request_stop(); }
                 };
                 auto emit_tool = [&](int idx, const ParsedToolCall& tc) {
                     if (send_failed) return;
                     ++emitted_tool_calls;
-                    std::string chunk =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
-                        std::to_string(idx) + ",\"id\":\"" + json_escape(tc.id) +
-                        "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name) +
-                        "\",\"arguments\":\"" + json_escape(tc.arguments) +
-                        "\"}}]},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
+                    sse_chunk.assign(sse_prefix);
+                    sse_chunk += "\"tool_calls\":[{\"index\":";
+                    sse_chunk += std::to_string(idx);
+                    sse_chunk += ",\"id\":\"";
+                    json_escape_into(tc.id, sse_chunk);
+                    sse_chunk += "\",\"type\":\"function\",\"function\":{\"name\":\"";
+                    json_escape_into(tc.name, sse_chunk);
+                    sse_chunk += "\",\"arguments\":\"";
+                    json_escape_into(tc.arguments, sse_chunk);
+                    sse_chunk += "\"}}]},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, sse_chunk)) { send_failed = true; engine.request_stop(); }
                 };
                 auto cb = [&](int32_t, const std::string& piece) {
                     ++comp_toks;
                     if (!send_failed) splitter.feed(piece, emit_delta, emit_tool);
                 };
                 if (has_img) {
-                    ok = engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
+                    ok = engine.generate_with_image_ids(prompt_ids, img_bytes, gp, cb, err);
                 } else {
                     ok = engine.generate_ids(prompt_ids, gp, cb, err);
                 }
@@ -1133,72 +1273,99 @@ inline int run_http_server(Mistral5Engine& engine,
                     std::fprintf(stderr, "[mistral5] STREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
                                  prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
                     if (!send_failed) {
-                        std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err) + "\"}}\n\n";
+                        std::string ev = "data: {\"error\":{\"message\":\"";
+                        json_escape_into(err, ev);
+                        ev += "\"}}\n\n";
                         send_str(fd, ev);
                     }
                 } else if (!send_failed) {
                     const char* finish = (emitted_tool_calls > 0) ? "tool_calls"
                                        : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
-                    std::string fin =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + std::string(finish) +
-                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
-                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}\n\ndata: [DONE]\n\n";
+                    std::string fin;
+                    fin.reserve(320);
+                    fin += "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":";
+                    fin += created_str;
+                    fin += ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"";
+                    fin += finish;
+                    fin += "\"}],\"usage\":{\"prompt_tokens\":";
+                    fin += std::to_string(prompt_tokens);
+                    fin += ",\"completion_tokens\":";
+                    fin += std::to_string(comp_toks);
+                    fin += ",\"total_tokens\":";
+                    fin += std::to_string(total_toks);
+                    fin += "}}\n\ndata: [DONE]\n\n";
                     send_str(fd, fin);
                 }
             } else {
-                std::string acc, err;
+                std::string err;
                 int comp_toks = 0;
+                std::string content_out, reasoning_out;
+                std::vector<ParsedToolCall> tool_calls;
+                ThinkStreamSplitter parser;
+                auto on_text = [&](bool is_think, const std::string& t) {
+                    if (is_think) reasoning_out += t;
+                    else content_out += t;
+                };
+                auto on_tool = [&](int, const ParsedToolCall& tc) { tool_calls.push_back(tc); };
+                // Feed the think/tool parser incrementally instead of buffering the
+                // whole completion in an intermediate string and parsing it twice.
+                auto on_piece = [&](int32_t, const std::string& p) {
+                    ++comp_toks;
+                    parser.feed(p, on_text, on_tool);
+                };
                 bool ok = has_img
-                    ? engine.generate_with_image(prompt, img_tmp_path, gp,
-                                                 [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
-                    : engine.generate_ids(prompt_ids, gp,
-                                          [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
+                    ? engine.generate_with_image_ids(prompt_ids, img_bytes, gp, on_piece, err)
+                    : engine.generate_ids(prompt_ids, gp, on_piece, err);
                 cleanup_img();
                 if (!ok) {
                     std::fprintf(stderr, "[mistral5] NONSTREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
                                  prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
-                    send_http_response(fd, 500, "Internal Server Error", "application/json",
-                        "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    std::string err_body = "{\"error\":{\"message\":\"";
+                    json_escape_into(err, err_body);
+                    err_body += "\"}}";
+                    send_http_response(fd, 500, "Internal Server Error", "application/json", err_body);
                 } else {
-                    std::string content_out, reasoning_out;
-                    std::vector<ParsedToolCall> tool_calls;
-                    ThinkStreamSplitter parser;
-                    auto on_text = [&](bool is_think, const std::string& t) {
-                        if (is_think) reasoning_out += t;
-                        else content_out += t;
-                    };
-                    auto on_tool = [&](int, const ParsedToolCall& tc) { tool_calls.push_back(tc); };
-                    parser.feed(acc, on_text, on_tool);
                     parser.flush(on_text, on_tool);
 
                     const char* finish = (!tool_calls.empty()) ? "tool_calls"
                                        : ((comp_toks >= gp.max_tokens) ? "length" : "stop");
                     const int total_toks = prompt_tokens + comp_toks;
-                    std::string msg = "{\"role\":\"assistant\",\"content\":";
+                    std::string msg;
+                    msg.reserve(64 + content_out.size() + reasoning_out.size());
+                    msg += "{\"role\":\"assistant\",\"content\":";
                     if (content_out.empty() && !tool_calls.empty()) {
                         msg += "null";
                     } else {
-                        msg += "\"" + json_escape(content_out) + "\"";
+                        msg += "\"";
+                        json_escape_into(content_out, msg);
+                        msg += "\"";
                     }
                     if (!reasoning_out.empty()) {
-                        msg += ",\"reasoning_content\":\"" + json_escape(reasoning_out) + "\"";
+                        msg += ",\"reasoning_content\":\"";
+                        json_escape_into(reasoning_out, msg);
+                        msg += "\"";
                     }
                     if (!tool_calls.empty()) {
-                        msg += ",\"tool_calls\":" + format_tool_calls_json(tool_calls);
+                        msg += ",\"tool_calls\":";
+                        format_tool_calls_json_into(tool_calls, msg);
                     }
                     msg += "}";
-                    std::string resp =
-                        "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":" +
-                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
-                        "\"choices\":[{\"index\":0,\"message\":" + msg +
-                        ",\"finish_reason\":\"" + std::string(finish) +
-                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
-                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
-                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}";
+                    std::string resp;
+                    resp.reserve(256 + msg.size());
+                    resp += "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":";
+                    resp += created_str;
+                    resp += ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"message\":";
+                    resp += msg;
+                    resp += ",\"finish_reason\":\"";
+                    resp += finish;
+                    resp += "\"}],\"usage\":{\"prompt_tokens\":";
+                    resp += std::to_string(prompt_tokens);
+                    resp += ",\"completion_tokens\":";
+                    resp += std::to_string(comp_toks);
+                    resp += ",\"total_tokens\":";
+                    resp += std::to_string(total_toks);
+                    resp += "}}";
                     send_http_response(fd, 200, "OK", "application/json", resp);
                 }
             }
@@ -1207,7 +1374,7 @@ inline int run_http_server(Mistral5Engine& engine,
             return;
         }
 
-        if (method == "GET" && serve_static_file(fd, webui_dir, raw_path)) {
+        if (method == "GET" && serve_static_file(fd, webui_dir, raw_path, &static_file_cache)) {
             close_fd();
             return;
         }
