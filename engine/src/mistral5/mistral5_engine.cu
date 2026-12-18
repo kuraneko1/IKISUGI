@@ -2632,11 +2632,12 @@ struct Mistral5Engine::Impl {
             }
         }
 
+        const int n_pp_bufs = (n_stages == 2) ? 1 : kPpStageBufs;
         auto kick_ram_wave = [&](int w_idx) -> bool {
             int start = w_idx * kPpStageSlots;
             if (start >= (int)h_ram_grps.size()) return true;
             int end = std::min((int)h_ram_grps.size(), start + kPpStageSlots);
-            int b = w_idx % kPpStageBufs;
+            int b = w_idx % n_pp_bufs;
             if (pp_slot_used[b]) {
                 NvtxScope _nv_ws("MoE_Wait_StageSlot");
                 M5_CUDA_CHECK(cudaEventSynchronize(ev_pp_used[b]));
@@ -2831,13 +2832,13 @@ struct Mistral5Engine::Impl {
             if (!run_expert_batch_wmma(d_expert_cache, h_vram_grps.data(), (int)h_vram_grps.size(), false, kPpStageBufs)) return false;
         }
 
-        // 3-buffer PCIe wave loop: kick wave 1 early if available, then overlap wave w compute with wave w+1/w+2 DMA!
+        // Multi-buffer PCIe wave loop (1 buf on 2-GPU to save VRAM, 3-buf ring on 1-GPU).
         const int n_waves = ((int)h_ram_grps.size() + kPpStageSlots - 1) / kPpStageSlots;
-        if (n_waves > 1) {
-            if (!kick_ram_wave(1)) return false;
+        for (int w0 = 1; w0 < std::min(n_waves, n_pp_bufs); ++w0) {
+            if (!kick_ram_wave(w0)) return false;
         }
         for (int w = 0; w < n_waves; ++w) {
-            int b = w % kPpStageBufs;
+            int b = w % n_pp_bufs;
             int start = w * kPpStageSlots;
             int end = std::min((int)h_ram_grps.size(), start + kPpStageSlots);
             {
@@ -2850,8 +2851,8 @@ struct Mistral5Engine::Impl {
             }
             M5_CUDA_CHECK(cudaEventRecord(ev_pp_used[b], stream));
             pp_slot_used[b] = true;
-            if (w + 2 < n_waves) {
-                if (!kick_ram_wave(w + 2)) return false;
+            if (w + n_pp_bufs < n_waves) {
+                if (!kick_ram_wave(w + n_pp_bufs)) return false;
             }
         }
 
