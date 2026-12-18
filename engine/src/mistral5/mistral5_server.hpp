@@ -978,6 +978,10 @@ inline int run_http_server(Mistral5Engine& engine,
                 if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
             };
             const int prompt_tokens = (int)engine.encode(prompt, true).size();
+            std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
+                         stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
+                         (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0,
+                         has_img ? 1 : 0, engine.current_pos());
 
             std::lock_guard<std::mutex> lk(eng_mu);
             if (has_img) engine.reset();
@@ -1038,6 +1042,8 @@ inline int run_http_server(Mistral5Engine& engine,
                 if (!send_failed) splitter.flush(emit_delta, emit_tool);
                 cleanup_img();
                 if (!ok) {
+                    std::fprintf(stderr, "[mistral5] STREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
+                                 prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
                     if (!send_failed) {
                         std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err) + "\"}}\n\n";
                         send_str(fd, ev);
@@ -1065,6 +1071,8 @@ inline int run_http_server(Mistral5Engine& engine,
                                       [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
                 cleanup_img();
                 if (!ok) {
+                    std::fprintf(stderr, "[mistral5] NONSTREAM_ERR (prompt=%d comp=%d pos=%d): %s\n",
+                                 prompt_tokens, comp_toks, engine.current_pos(), err.c_str());
                     send_http_response(fd, 500, "Internal Server Error", "application/json",
                         "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
                 } else {
