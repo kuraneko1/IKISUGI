@@ -4183,6 +4183,27 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
     }
 }
 
+// Issue #171: aligned uint4 (8 half = 16 B) sA staging helper shared by the 4-warp
+// M32/M64 fallback kernel and the 8-warp N_TILE=256 M64 kernel.
+template <int M_TILE, int NTHREADS>
+__device__ __forceinline__ void moe_load_sA_u4(
+    __half* __restrict__ dst, const __half* __restrict__ in_ptr,
+    int in_row0, int K, int kb, int m_valid, int tid)
+{
+    #pragma unroll
+    for (int i = tid; i < M_TILE * 4; i += NTHREADS) {
+        const int ar = i >> 2;
+        const int col = (i & 3) << 3; // 8 half = 16 B
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (ar < m_valid) {
+            const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K +
+                                  (uint64_t)(kb << 5) + (uint64_t)col;
+            v = __ldg(reinterpret_cast<const uint4*>(in_ptr + base));
+        }
+        *reinterpret_cast<uint4*>(dst + ar * 40 + col) = v;
+    }
+}
+
 // ---- 9a-2. 4-warp all-M-row 8-block coalesced MXFP4 SOA grouped M32 kernel (opt-moe-prefill) ----
 // One 4-warp/128-thread block computes an M32 x N128 tile: each warp owns 32 N columns and
 // accumulates all 32 M rows (4 m8 row groups), so every decoded weight is reused across 32 rows
@@ -4205,7 +4226,7 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
 {
     constexpr int M_TILE = MG * 8;
     __shared__ uint32_t sRaw[128][35]; // [0..31]=8 blocks*4 words (128B), [32..33]=8 scale bytes
-    __shared__ __half   sA[2][M_TILE][40]; // double-buffered A [M_TILE, K32], pad 40 for bank-conflict-free reads
+    __shared__ __align__(16) __half sA[2][M_TILE][40]; // double-buffered A [M_TILE, K32], pad 40 for bank-conflict-free reads
     const int nt_tot = n_tiles_ptr ? *n_tiles_ptr : n_tiles;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -4253,36 +4274,12 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                         row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
                 }
             }
-            #pragma unroll
-            for (int g = 0; g < MG; ++g) {
-                const int ar = g * 8 + (tid >> 4);
-                const int col = (tid & 15) * 2;
-                if (ar < m_valid) {
-                    const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K + (uint64_t)(kb0 << 5) + col;
-                    *reinterpret_cast<uint32_t*>(&sA[0][ar][col]) =
-                        __ldg(reinterpret_cast<const uint32_t*>(in_ptr + base));
-                } else {
-                    *reinterpret_cast<uint32_t*>(&sA[0][ar][col]) = 0u;
-                }
-            }
+            moe_load_sA_u4<M_TILE, 128>(&sA[0][0][0], in_ptr, in_row0, K, kb0, m_valid, tid);
             __syncthreads();
             for (int sub = 0; sub < n_sub; ++sub) {
                 const int cur = sub & 1;
                 if (sub + 1 < n_sub) {
-                    const int kb_nxt = kb0 + sub + 1;
-                    #pragma unroll
-                    for (int g = 0; g < MG; ++g) {
-                        const int ar = g * 8 + (tid >> 4);
-                        const int col = (tid & 15) * 2;
-                        if (ar < m_valid) {
-                            const uint64_t base = (uint64_t)(in_row0 + ar) * (uint64_t)K +
-                                                  (uint64_t)(kb_nxt << 5) + col;
-                            *reinterpret_cast<uint32_t*>(&sA[cur ^ 1][ar][col]) =
-                                __ldg(reinterpret_cast<const uint32_t*>(in_ptr + base));
-                        } else {
-                            *reinterpret_cast<uint32_t*>(&sA[cur ^ 1][ar][col]) = 0u;
-                        }
-                    }
+                    moe_load_sA_u4<M_TILE, 128>(&sA[cur ^ 1][0][0], in_ptr, in_row0, K, kb0 + sub + 1, m_valid, tid);
                 }
                 const uint32_t qw[4] = {sRaw[r_my][sub * 4 + 0], sRaw[r_my][sub * 4 + 1],
                                         sRaw[r_my][sub * 4 + 2], sRaw[r_my][sub * 4 + 3]};
@@ -4291,6 +4288,124 @@ mxfp4_moe_grouped_m8n8k4_4w8b_kernel(
                 if (df > 5456.0f) df = 5456.0f;
                 const __half2 dh2 = __half2half2(__float2half_rn(df));
                 #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t w = qw[wi];
+                    #pragma unroll
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int k_off = wi * 8 + kh * 4;
+                        const uint32_t byte0 = (w >> (kh * 16)) & 0xffu;
+                        const uint32_t byte1 = (w >> (kh * 16 + 8)) & 0xffu;
+                        __half2 hb0 = __hmul2(fp4_byte_to_h2(byte0), dh2);
+                        __half2 hb1 = __hmul2(fp4_byte_to_h2(byte1), dh2);
+                        uint32_t b_reg[2] = {*reinterpret_cast<uint32_t*>(&hb0),
+                                             *reinterpret_cast<uint32_t*>(&hb1)};
+                        #pragma unroll
+                        for (int g = 0; g < MG; ++g) {
+                            const uint2 a_raw = *reinterpret_cast<const uint2*>(&sA[cur][g * 8 + t_qp][k_off]);
+                            uint32_t a_reg[2] = {a_raw.x, a_raw.y};
+                            mma_m8n8k4_row_col(acc[g], a_reg, b_reg, acc[g]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        const int out_row0 = (IS_W1 ? tl.h_off : tl.x_off) + tl.m_local;
+        #pragma unroll
+        for (int g = 0; g < MG; ++g) {
+            #pragma unroll
+            for (int e_i = 0; e_i < 8; ++e_i) {
+                const int m_loc = g * 8 + (lane & 1) + 2 * ((e_i >> 1) & 1) + 4 * h;
+                const int n_loc = wn * 32 + qp * 8 + 2 * ((lane >> 1) & 1) + (e_i & 1) + 4 * (e_i >> 2);
+                if (m_loc < m_valid && n0 + n_loc < N) {
+                    if constexpr (IS_W1) {
+                        __half* ho = static_cast<__half*>(out_ptr);
+                        ho[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] =
+                            __float2half_rn(clamp_f16_range(clamp_sqreluf(acc[g][e_i], clamp_scale)));
+                    } else {
+                        float* yo = static_cast<float*>(out_ptr);
+                        yo[(uint64_t)(out_row0 + m_loc) * (uint64_t)N + (n0 + n_loc)] = acc[g][e_i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Issue #171: N_TILE=256 / 8-warp grouped MXFP4 SOA GEMM (M64 tier, default on).
+// Each warp owns 32 N columns (8 warps cover 256) and accumulates all MG*8 M rows, so A (sA)
+// is loaded once per 256 N columns instead of twice and the N-tile count halves. The K loop,
+// decoded weights, MMA sequence and FP32 accumulation order are identical to the 128-wide
+// 4-warp kernels (bit-exact output). sA is staged with aligned uint4 (8 half) loads; for
+// M_TILE=64 one 16B load per thread covers a 32-K sub-block.
+template <bool IS_W1, int MG>
+__global__ void __launch_bounds__(256, 2)
+mxfp4_moe_grouped_m8n8k4_8w8b_kernel(
+    void* __restrict__ out_ptr,
+    const __half* __restrict__ in_ptr,
+    const uint8_t* __restrict__ blob_base,
+    const MoETile* __restrict__ tiles,
+    int n_tiles,
+    int N, int K,
+    uint64_t w_byte_offset,
+    float clamp_scale,
+    const int* __restrict__ n_tiles_ptr = nullptr)
+{
+    constexpr int M_TILE = MG * 8;
+    constexpr int N_TILE = 256;
+    __shared__ uint32_t sRaw[256][35]; // 35.84 KiB: [0..31]=128B quants, [32..33]=8B scales
+    __shared__ __align__(16) __half sA[2][M_TILE][40]; // M16..M64 -> total 38.4..46.1 KiB/block
+    const int nt_tot = n_tiles_ptr ? *n_tiles_ptr : n_tiles;
+    const int tid = threadIdx.x; // 0..255 (8 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int h = lane >> 4;
+    const int t_qp = (lane & 3) + (h << 2); // 0..7
+    const int wn = warp;                     // 0..7 -> N cols wn*32..wn*32+31
+    const int r_my = wn * 32 + qp * 8 + t_qp; // 0..255
+    const int nb_k = K >> 5;
+    const uint64_t soa_s_off = (uint64_t)N * (uint64_t)nb_k * 16ull;
+    for (int t_idx = blockIdx.x; t_idx < nt_tot; t_idx += gridDim.x) {
+        const MoETile tl = tiles[t_idx];
+        const int n0 = tl.n_tile * N_TILE;
+        const int m_rem = tl.cnt - tl.m_local;
+        const int m_valid = m_rem < M_TILE ? m_rem : M_TILE;
+        const int in_row0 = (IS_W1 ? tl.x_off : tl.h_off) + tl.m_local;
+        const uint8_t* w_base = blob_base + tl.blob_off + w_byte_offset;
+        const uint32_t* q32_base = reinterpret_cast<const uint32_t*>(w_base);
+        const uint8_t* sc_base = w_base + soa_s_off;
+        float acc[MG][8];
+        #pragma unroll
+        for (int g = 0; g < MG; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[g][i] = 0.0f;
+        }
+        for (int kb0 = 0; kb0 < nb_k; kb0 += 8) {
+            const int n_sub = (nb_k - kb0 < 8) ? (nb_k - kb0) : 8;
+            #pragma unroll
+            for (int ri = 0; ri < 32; ++ri) {
+                const int r = warp * 32 + ri;
+                const bool row_ok = (n0 + r < N);
+                const uint64_t blk_off = (uint64_t)(n0 + r) * (uint64_t)nb_k + (uint64_t)kb0;
+                if (lane < n_sub * 4) sRaw[r][lane] = row_ok ? __ldg(q32_base + blk_off * 4ull + (uint64_t)lane) : 0u;
+                if (lane < n_sub) reinterpret_cast<uint8_t*>(&sRaw[r][32])[lane] =
+                    row_ok ? __ldg(sc_base + blk_off + (uint64_t)lane) : 0u;
+            }
+            moe_load_sA_u4<M_TILE, 256>(&sA[0][0][0], in_ptr, in_row0, K, kb0, m_valid, tid);
+            __syncthreads();
+            for (int sub = 0; sub < n_sub; ++sub) {
+                const int cur = sub & 1;
+                if (sub + 1 < n_sub) {
+                    moe_load_sA_u4<M_TILE, 256>(&sA[cur ^ 1][0][0], in_ptr, in_row0, K, kb0 + sub + 1, m_valid, tid);
+                }
+                const uint32_t qw[4] = {sRaw[r_my][sub * 4 + 0], sRaw[r_my][sub * 4 + 1],
+                                        sRaw[r_my][sub * 4 + 2], sRaw[r_my][sub * 4 + 3]};
+                const uint8_t sc_byte = reinterpret_cast<const uint8_t*>(&sRaw[r_my][32])[sub];
+                float df = ue8m0_f32(sc_byte) * 0.5f;
+                if (df > 5456.0f) df = 5456.0f;
+                const __half2 dh2 = __half2half2(__float2half_rn(df));
+                #pragma unroll 1
                 for (int wi = 0; wi < 4; ++wi) {
                     const uint32_t w = qw[wi];
                     #pragma unroll
@@ -4445,7 +4560,8 @@ __global__ void moe_gpu_hist_and_plan_m64_kernel(
     MoETile* __restrict__ tl_w2_16,
     MoETile* __restrict__ tl_w2_32,
     MoETile* __restrict__ tl_w2_64,
-    int n_pairs, int NE, int n_tiles_w1, int n_tiles_w2, uint64_t expert_bytes)
+    int n_pairs, int NE, int n_tiles_w1, int n_tiles_w2,
+    int n_tiles_w1_64, int n_tiles_w2_64, uint64_t expert_bytes)
 {
     __shared__ int s_cnt[512];
     __shared__ int s_wsum[16];
@@ -4482,18 +4598,18 @@ __global__ void moe_gpu_hist_and_plan_m64_kernel(
         d_tile_cnts[1] = tot_m32 * n_tiles_w1;
         d_tile_cnts[2] = tot_m16 * n_tiles_w2;
         d_tile_cnts[3] = tot_m32 * n_tiles_w2;
-        d_tile_cnts[4] = tot_m64 * n_tiles_w1;
-        d_tile_cnts[5] = tot_m64 * n_tiles_w2;
+        d_tile_cnts[4] = tot_m64 * n_tiles_w1_64;
+        d_tile_cnts[5] = tot_m64 * n_tiles_w2_64;
     }
 
     if (tid < NE && c > 0) {
         const uint64_t boff = (uint64_t)layer_slots[tid] * expert_bytes;
         for (int k = 0; k < n_m64; ++k) {
             const int ml = k * 64;
-            const int base1 = (off_m64 + k) * n_tiles_w1;
-            const int base2 = (off_m64 + k) * n_tiles_w2;
-            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_64[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
-            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_64[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
+            const int base1 = (off_m64 + k) * n_tiles_w1_64;
+            const int base2 = (off_m64 + k) * n_tiles_w2_64;
+            for (int nt = 0; nt < n_tiles_w1_64; ++nt) tl_w1_64[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
+            for (int nt = 0; nt < n_tiles_w2_64; ++nt) tl_w2_64[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
         }
         const int tail_ml = n_m64 * 64;
         if (n_m32) {
@@ -7516,7 +7632,10 @@ __global__ void attn_nope_mqa_q8_sparse_wmma_kernel(float* __restrict__ out,
 //  - 8 warps/SM (2 per scheduler) instead of 4, doubling copy/rescale/PV parallelism and hiding latency
 //  - V copy overlapped with softmax (both run between QK and the next barrier)
 //  - padded sS/sO strides to cut WMMA shared-memory bank conflicts
-template <bool UseQ8>
+//  - Issue #172 opt-in REG_O: keep the PV accumulator in WMMA registers across key tiles
+//    (rescale elementwise by row before each tile's MMA; removes sO shared-memory round-trips
+//    and the rescale barrier while preserving the exact FP32 rescale/MMA order).
+template <bool UseQ8, bool REG_O = false>
 __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
                                                         const float* __restrict__ q,
                                                         const __half* __restrict__ k16,
@@ -7529,6 +7648,11 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
                                                         uint32_t T, uint32_t pos0,
                                                         uint32_t dsa_top_k) {
     using namespace nvcuda;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700)
+    constexpr bool kRegO = REG_O;
+#else
+    constexpr bool kRegO = false; // accumulator fragment layout is sm_70-specific
+#endif
     const uint32_t t = blockIdx.x;
     if (t >= T) return;
 
@@ -7553,12 +7677,18 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
     for (uint32_t idx = tid; idx < 16u * 256u; idx += 256u) {
         const uint32_t h = idx >> 8;
         const uint32_t d = idx & 255u;
-        sO[h][d] = 0.0f;
+        if constexpr (!kRegO) sO[h][d] = 0.0f;
         const float qv = q[((uint64_t)t * 16u + h) * 256u + d];
         sQ[h][d] = __float2half_rn(clamp_f16_range(qv));
     }
     if (tid < 16u) { s_m[tid] = -3.4e38f; s_l[tid] = 0.0f; s_resc[tid] = 0.0f; }
     __syncthreads();
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_o_reg[2];
+    if constexpr (kRegO) {
+        wmma::fill_fragment(acc_o_reg[0], 0.0f);
+        wmma::fill_fragment(acc_o_reg[1], 0.0f);
+    }
 
     for (uint32_t it0 = 0u; it0 < n_iter; it0 += 32u) {
         const uint32_t tile_n = (n_iter - it0 < 32u) ? (n_iter - it0) : 32u;
@@ -7676,29 +7806,62 @@ __global__ void attn_nope_mqa_f16_sparse_wmma256_kernel(float* __restrict__ out,
         }
         __syncthreads();
 
-        // 4. Rescale sO (256 threads, 16 floats each)
-        for (uint32_t idx = tid; idx < 16u * 256u; idx += 256u) {
-            const uint32_t h = idx >> 8;
-            const uint32_t d = idx & 255u;
-            sO[h][d] *= s_resc[h];
+        // 4. Rescale sO (256 threads, 16 floats each); skipped when O stays in registers
+        if constexpr (!kRegO) {
+            for (uint32_t idx = tid; idx < 16u * 256u; idx += 256u) {
+                const uint32_t h = idx >> 8;
+                const uint32_t d = idx & 255u;
+                sO[h][d] *= s_resc[h];
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         // 5. P @ V via WMMA (16 heads x 256 dims, K=32); 8 warps x 2 d-tiles each
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fp0, fp1;
+        if constexpr (kRegO) {
+            // sm_70 WMMA 16x16x16 FP32 accumulator layout: each lane holds 8 elements
+            // across two rows (row_base and row_base+2, selected by e bit 1).
+            const uint32_t lane = tid & 31u;
+            const uint32_t row0 = (lane & 1u) | (((lane >> 2) & 1u) << 3) | (((lane >> 4) & 1u) << 2);
+            const float resc0 = s_resc[row0];
+            const float resc1 = s_resc[row0 + 2u];
+            #pragma unroll
+            for (uint32_t dt = 0u; dt < 2u; ++dt) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc_o_reg[dt].x[e] *= ((e & 2) ? resc1 : resc0);
+                }
+            }
+        }
         wmma::load_matrix_sync(fp0, &sP[0][0], 40);
         wmma::load_matrix_sync(fp1, &sP[0][16], 40);
         #pragma unroll
         for (uint32_t dt = 0u; dt < 2u; ++dt) {
             const uint32_t d0 = (warp * 2u + dt) * 16u;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_o;
-            wmma::load_matrix_sync(acc_o, &sO[0][d0], 264, wmma::mem_row_major);
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fv0, fv1;
-            wmma::load_matrix_sync(fv0, &sKV[0][d0], 264);
-            wmma::load_matrix_sync(fv1, &sKV[16][d0], 264);
-            wmma::mma_sync(acc_o, fp0, fv0, acc_o);
-            wmma::mma_sync(acc_o, fp1, fv1, acc_o);
-            wmma::store_matrix_sync(&sO[0][d0], acc_o, 264, wmma::mem_row_major);
+            if constexpr (kRegO) {
+                wmma::load_matrix_sync(fv0, &sKV[0][d0], 264);
+                wmma::load_matrix_sync(fv1, &sKV[16][d0], 264);
+                wmma::mma_sync(acc_o_reg[dt], fp0, fv0, acc_o_reg[dt]);
+                wmma::mma_sync(acc_o_reg[dt], fp1, fv1, acc_o_reg[dt]);
+            } else {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_o;
+                wmma::load_matrix_sync(acc_o, &sO[0][d0], 264, wmma::mem_row_major);
+                wmma::load_matrix_sync(fv0, &sKV[0][d0], 264);
+                wmma::load_matrix_sync(fv1, &sKV[16][d0], 264);
+                wmma::mma_sync(acc_o, fp0, fv0, acc_o);
+                wmma::mma_sync(acc_o, fp1, fv1, acc_o);
+                wmma::store_matrix_sync(&sO[0][d0], acc_o, 264, wmma::mem_row_major);
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (kRegO) {
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 2u; ++dt) {
+            const uint32_t d0 = (warp * 2u + dt) * 16u;
+            wmma::store_matrix_sync(&sO[0][d0], acc_o_reg[dt], 264, wmma::mem_row_major);
         }
         __syncthreads();
     }

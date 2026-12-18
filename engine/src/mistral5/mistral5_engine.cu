@@ -845,6 +845,8 @@ struct Mistral5Engine::Impl {
     kernels::LmHeadPartial* d_lm_part_hi_mirror = nullptr; // Stage 1 GPU mirror of d_lm_part_hi
     cudaEvent_t ev_lm_hi_done = nullptr;
     bool mxfp4_soa_enabled = false; // Load-time 16B-aligned SOA MXFP4 layout (Issue #45, +0B VRAM!)
+    bool moe_ntile256 = true;        // Issue #171: N_TILE=256 8-warp M64 grouped MXFP4 GEMM (default on; STRATA_MOE_NTILE256=0 disables)
+    bool mqa_rego = false;           // Issue #172: opt-in register-resident O for 16-head MQA prefill (STRATA_MQA_REGO=1)
     int moe_down_variant = 0;       // Decode down-kernel selector (0=bit-exact monolithic; 1=r2w5 faster, FP reorder)
     int gemv_1r_mode = 0;           // 1-row/warp decode GEMV selector (0=bit-exact; 2=opt-in small-out/fused T=1)
     bool verify_int8_lm = false;    // Opt-in approximate verify LM head (INT8 weights; default off = exact FP16)
@@ -2749,6 +2751,12 @@ struct Mistral5Engine::Impl {
         if (const char* e = std::getenv("STRATA_MOE_M64")) {
             if (e[0] == '0' && e[1] == '\0') opts.moe_m64 = false;
         }
+        if (const char* e = std::getenv("STRATA_MOE_NTILE256")) {
+            moe_ntile256 = !(e[0] == '0' && e[1] == '\0');
+        }
+        if (const char* e = std::getenv("STRATA_MQA_REGO")) {
+            mqa_rego = (e[0] == '1');
+        }
         if (opts.verbose && !opts.moe_m64) {
             std::fprintf(stderr, "[mistral5] MoE M64 (MG=8) tier disabled by opt-in (#166); M16/M32 only.\n");
         }
@@ -3626,6 +3634,12 @@ struct Mistral5Engine::Impl {
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
             cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_8w8b_kernel<true, 8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_8w8b_kernel<false, 8>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
             const size_t splitkv_floats =
@@ -5036,6 +5050,8 @@ struct Mistral5Engine::Impl {
             // host-staged batcher below when the bound does not fit.
             const int n_tiles_w1_chk = (FE + 127) / 128;
             const int n_tiles_w2_chk = (LD + 127) / 128;
+            const int n_tiles_w1_64 = (moe_ntile256 && FE % 256 == 0) ? (FE / 256) : n_tiles_w1_chk;
+            const int n_tiles_w2_64 = (moe_ntile256 && LD % 256 == 0) ? (LD / 256) : n_tiles_w2_chk;
             const int64_t m16_w1_ub = (int64_t)NE * n_tiles_w1_chk;
             const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
             const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
@@ -5045,10 +5061,12 @@ struct Mistral5Engine::Impl {
                 const bool m64_fits = m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
                     (int64_t)NE * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
                     (int64_t)NE * n_tiles_w2_chk <= kMaxMoETiles / 2 &&
-                    m64_ub * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
-                    m64_ub * n_tiles_w2_chk <= kMaxMoETiles / 2;
+                    m64_ub * n_tiles_w1_64 <= kMaxMoETiles / 2 &&
+                    m64_ub * n_tiles_w2_64 <= kMaxMoETiles / 2;
                 if (!m64_fits) use_m64 = false;
             }
+            const bool use_8w_w1 = moe_ntile256 && use_m64 && (FE % 256 == 0);
+            const bool use_8w_w2 = moe_ntile256 && use_m64 && (LD % 256 == 0);
             const bool tile_capacity_ok = use_m64 ||
                 (m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
                  m32_ub * n_tiles_w1_chk <= kMaxMoETiles &&
@@ -5066,7 +5084,8 @@ struct Mistral5Engine::Impl {
                         d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
                         d_moe_tiles[0], d_moe_tiles[1], tl_w1_64,
                         d_moe_tiles[2], d_moe_tiles[3], tl_w2_64,
-                        n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
+                        n_pairs, NE, n_tiles_w1, n_tiles_w2,
+                        n_tiles_w1_64, n_tiles_w2_64, (uint64_t)expert_bytes);
                 } else {
                     kernels::moe_gpu_hist_and_plan_kernel<<<1, 512, 0, stream>>>(
                         top_idx_in, d_slot_of + (size_t)mi * (size_t)NE,
@@ -5084,6 +5103,7 @@ struct Mistral5Engine::Impl {
                 }
                 // Hybrid exact MoE dispatch: M16 + M32 + M64 (MG=8 reuses decoded MXFP4 weights across 64 rows!)
                 const uint32_t grid_m64 = std::max(1u, grid_m32 / 2u);
+                const uint32_t grid_8w = (uint32_t)(sms * 2);
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<grid_m16, 128u, 0, stream>>>(
                     d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[0], 0,
                     FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 0);
@@ -5091,9 +5111,15 @@ struct Mistral5Engine::Impl {
                     d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[1], 0,
                     FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 1);
                 if (use_m64) {
-                    kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true, 8><<<grid_m64, 128u, 0, stream>>>(
-                        d_moe_h_f16, d_moe_x_f16, d_expert_cache, tl_w1_64, 0,
-                        FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 4);
+                    if (use_8w_w1) {
+                        kernels::mxfp4_moe_grouped_m8n8k4_8w8b_kernel<true, 8><<<grid_8w, 256u, 0, stream>>>(
+                            d_moe_h_f16, d_moe_x_f16, d_expert_cache, tl_w1_64, 0,
+                            FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 4);
+                    } else {
+                        kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<true, 8><<<grid_m64, 128u, 0, stream>>>(
+                            d_moe_h_f16, d_moe_x_f16, d_expert_cache, tl_w1_64, 0,
+                            FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 4);
+                    }
                 }
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, stream>>>(
                     d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[2], 0,
@@ -5102,9 +5128,15 @@ struct Mistral5Engine::Impl {
                     d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[3], 0,
                     LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 3);
                 if (use_m64) {
-                    kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8><<<grid_m64, 128u, 0, stream>>>(
-                        d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
-                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
+                    if (use_8w_w2) {
+                        kernels::mxfp4_moe_grouped_m8n8k4_8w8b_kernel<false, 8><<<grid_8w, 256u, 0, stream>>>(
+                            d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
+                    } else {
+                        kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8><<<grid_m64, 128u, 0, stream>>>(
+                            d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
+                    }
                 }
                 M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
                 dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
@@ -5882,11 +5914,19 @@ struct Mistral5Engine::Impl {
                         // Issue #145: sparse prefill dequantizes only the selected rows inside the attention kernel
                         // (bit-identical __hmul2 dequant), skipping the full-prefix pre-dequant pass.
                         if (sel_ptr != nullptr) {
-                            kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<true><<<(uint32_t)T, 256u, 0, stream>>>(
-                                d_k, d_q, nullptr, nullptr,
-                                kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
-                                kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai],
-                                sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            if (mqa_rego) {
+                                kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<true, true><<<(uint32_t)T, 256u, 0, stream>>>(
+                                    d_k, d_q, nullptr, nullptr,
+                                    kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
+                                    kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai],
+                                    sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            } else {
+                                kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<true><<<(uint32_t)T, 256u, 0, stream>>>(
+                                    d_k, d_q, nullptr, nullptr,
+                                    kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
+                                    kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai],
+                                    sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            }
                         } else {
                             // Pre-dequantize KV prefix once into the free d_dsa_scores scratch (FP16 K + V) and run
                             // attention directly on FP16 with coalesced uint4 copies (no per-tile Q8 dequant).
@@ -5895,9 +5935,15 @@ struct Mistral5Engine::Impl {
                             kernels::kv_dequant_q8_to_f16_kernel<<<(seq_max + 7u) / 8u, 256u, 0, stream>>>(
                                 k16, v16, kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
                                 kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai], seq_max);
-                            kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<false><<<(uint32_t)T, 256u, 0, stream>>>(
-                                d_k, d_q, k16, v16, nullptr, nullptr, nullptr, nullptr,
-                                sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            if (mqa_rego) {
+                                kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<false, true><<<(uint32_t)T, 256u, 0, stream>>>(
+                                    d_k, d_q, k16, v16, nullptr, nullptr, nullptr, nullptr,
+                                    sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            } else {
+                                kernels::attn_nope_mqa_f16_sparse_wmma256_kernel<false><<<(uint32_t)T, 256u, 0, stream>>>(
+                                    d_k, d_q, k16, v16, nullptr, nullptr, nullptr, nullptr,
+                                    sel_ptr, (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.dsa_top_k);
+                            }
                         }
                     } else if (T >= 64 && cfg.head_dim == 256 && sel_ptr == nullptr && pos_dev == nullptr) {
                         dim3 ag((uint32_t)cfg.n_heads, (uint32_t)((T + 15) / 16));
