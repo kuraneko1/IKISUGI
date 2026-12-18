@@ -2969,15 +2969,19 @@ struct Mistral5Engine::Impl {
         // Issue #55: Deferred draft-only quantized LMHead on Stage (n_stages - 1) ONLY if 100% experts fit in VRAM.
         // Prefer MXFP4 SOA (428 MiB, ~3.7x less HBM2 traffic than FP16) when it fits the headroom; fall back to INT8
         // (769 MiB) only when MXFP4 is unavailable or does not fit but INT8 does. Draft-only => verified output exact.
-        if (ram_slots == 0 && d_lm_head != nullptr) {
+        // Issue #128: only reserve it when something actually consumes it: an MTP layer is loaded (draft path)
+        // or --target-lmhead-mx opts into the approximate MXFP4 target head. Loading with --no-mtp therefore
+        // avoids the 408/768 MiB draft-only head entirely while leaving default MTP behavior unchanged.
+        const bool need_draft_lmhead = mtp.loaded;
+        if (ram_slots == 0 && d_lm_head != nullptr && (need_draft_lmhead || opts.target_lmhead_mx)) {
             if (!switch_stage(n_stages - 1, err)) return false;
             const size_t lm_i8_bytes = (size_t)cfg.vocab_size * (size_t)E * sizeof(int8_t);
             const size_t mx_blocks = (size_t)cfg.vocab_size * (size_t)(E / 32);
             const size_t lm_mx_bytes = mx_blocks * 16ull + mx_blocks; // quants + scales
             size_t free_b = 0, tot_b = 0;
             cudaMemGetInfo(&free_b, &tot_b);
-            const bool allow_mx = (opts.draft_lmhead == 0 || opts.draft_lmhead == 3);
-            const bool allow_i8 = (opts.draft_lmhead == 0 || opts.draft_lmhead == 2);
+            const bool allow_mx = opts.target_lmhead_mx || (need_draft_lmhead && (opts.draft_lmhead == 0 || opts.draft_lmhead == 3));
+            const bool allow_i8 = need_draft_lmhead && (opts.draft_lmhead == 0 || opts.draft_lmhead == 2);
             const bool need_mx = allow_mx || opts.target_lmhead_mx;
             if (need_mx && opts.mxfp4_split_half == false && (E & 31) == 0 && free_b > lm_mx_bytes + (40ull << 20)) {
                 if (gpu_alloc(d_lm_head_mx, lm_mx_bytes, err)) {
