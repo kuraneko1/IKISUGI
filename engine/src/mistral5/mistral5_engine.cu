@@ -452,6 +452,8 @@ struct Mistral5Engine::Impl {
     float* d_moe_y_f32 = nullptr;           // [T * K, LD] FP32 W2 outputs before weighted scatter
     int32_t* d_moe_tok_idx = nullptr;       // [T * K]
     float* d_moe_tok_w = nullptr;           // [T * K]
+    int32_t* d_gpu_moe_cursors = nullptr;   // [NE] GPU-resident tile builder cursors (#52)
+    int32_t* d_gpu_moe_tile_cnts = nullptr; // [4] GPU-resident tile counts [t1_16, t1_32, t2_16, t2_32] (#52)
     int32_t* h_moe_tok_idx_pin = nullptr;   // [kMaxSlabT * K]
     float* h_moe_tok_w_pin = nullptr;       // [kMaxSlabT * K]
 
@@ -506,6 +508,8 @@ struct Mistral5Engine::Impl {
         int32_t* d_moe_u_slots = nullptr;
         uint32_t* d_moe_u_tmask = nullptr;
         int32_t* d_moe_u_tk = nullptr;
+        int32_t* d_gpu_moe_cursors = nullptr;
+        int32_t* d_gpu_moe_tile_cnts = nullptr;
         int16_t* d_row_exp = nullptr;
         int16_t* d_moe_x_exp = nullptr;
         Mistral5VerifyState* d_verify_state = nullptr;
@@ -538,6 +542,7 @@ struct Mistral5Engine::Impl {
         st.d_moe_h_f16 = d_moe_h_f16; st.d_exp_w_f16 = d_exp_w_f16; st.d_pos = d_pos;
         st.d_moe_u_cnt = d_moe_u_cnt; st.d_moe_u_slots = d_moe_u_slots;
         st.d_moe_u_tmask = d_moe_u_tmask; st.d_moe_u_tk = d_moe_u_tk;
+        st.d_gpu_moe_cursors = d_gpu_moe_cursors; st.d_gpu_moe_tile_cnts = d_gpu_moe_tile_cnts;
         st.d_row_exp = d_row_exp; st.d_moe_x_exp = d_moe_x_exp;
         st.d_verify_state = d_verify_state;
         st.ptrs = {
@@ -567,6 +572,7 @@ struct Mistral5Engine::Impl {
         d_moe_h_f16 = st.d_moe_h_f16; d_exp_w_f16 = st.d_exp_w_f16; d_pos = st.d_pos;
         d_moe_u_cnt = st.d_moe_u_cnt; d_moe_u_slots = st.d_moe_u_slots;
         d_moe_u_tmask = st.d_moe_u_tmask; d_moe_u_tk = st.d_moe_u_tk;
+        d_gpu_moe_cursors = st.d_gpu_moe_cursors; d_gpu_moe_tile_cnts = st.d_gpu_moe_tile_cnts;
         d_row_exp = st.d_row_exp; d_moe_x_exp = st.d_moe_x_exp;
         d_verify_state = st.d_verify_state;
         const auto& p = st.ptrs;
@@ -1754,6 +1760,8 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
             if (!gpu_alloc(d_moe_tok_idx, (size_t)T * cfg.top_k, err)) return false;
             if (!gpu_alloc(d_moe_tok_w, (size_t)T * cfg.top_k, err)) return false;
+            if (!gpu_alloc(d_gpu_moe_cursors, (size_t)cfg.n_experts, err, true)) return false;
+            if (!gpu_alloc(d_gpu_moe_tile_cnts, 4, err, true)) return false;
             if (!gpu_alloc(d_row_exp, (size_t)kMaxSlabT + 8, err, true)) return false;
             if (!gpu_alloc(d_moe_x_exp, (size_t)kMaxSlabT * cfg.top_k + 8, err, true)) return false;
             if (!gpu_alloc(d_verify_state, 1, err, true)) return false;
@@ -2495,6 +2503,56 @@ struct Mistral5Engine::Impl {
         const int LD = cfg.expert_latent_dim;
         const int FE = cfg.expert_hidden_dim;
         const int n_pairs = T * K;
+
+        // Fast path (#52): 100% GPU-resident MoE tile building (ZERO D2H, ZERO host sync, ZERO H2D!)
+        // Active whenever all experts in layer `mi` are VRAM-resident and SOA m8n8k4 path is enabled.
+        const bool qref_fast = opts.use_qgemm4_tc_ref;
+        const bool scaled_fast = (opts.use_scaled_f16 && d_moe_x_exp != nullptr);
+        if (!qref_fast && mxfp4_soa_enabled && !scaled_fast && n_pairs <= kMaxHBatchRows && NE <= 512) {
+            bool all_vram = true;
+            for (int e = 0; e < NE; ++e) {
+                if (h_slot_of[(size_t)mi][(size_t)e] < 0) { all_vram = false; break; }
+            }
+            if (all_vram) {
+                NvtxScope _nv_gpu_moe("MoE_GPU_ZeroSync");
+                add_hits((uint64_t)n_pairs, 0ull);
+                const int n_tiles_w1 = FE / 128;
+                const int n_tiles_w2 = LD / 128;
+                kernels::moe_gpu_hist_and_plan_kernel<<<1, 512, 0, stream>>>(
+                    d_top_idx, d_slot_of + (size_t)mi * (size_t)NE,
+                    d_gpu_moe_cursors, d_gpu_moe_tile_cnts,
+                    d_moe_tiles[0], d_moe_tiles[1], d_moe_tiles[2], d_moe_tiles[3],
+                    n_pairs, NE, n_tiles_w1, n_tiles_w2, (uint64_t)expert_bytes);
+                kernels::moe_gpu_scatter_pairs_kernel<<<(uint32_t)((n_pairs + 255) / 256), 256, 0, stream>>>(
+                    d_top_idx, d_top_w, d_gpu_moe_cursors, d_moe_tok_idx, d_moe_tok_w,
+                    n_pairs, NE, K);
+                {
+                    dim3 gg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
+                    kernels::moe_gather_f32_to_f16_kernel<<<gg, 256, 0, stream>>>(
+                        d_moe_x_f16, d_latent, d_moe_tok_idx, (uint32_t)n_pairs, (uint32_t)LD);
+                }
+                if (overlapped_work) {
+                    if (!overlapped_work()) return false;
+                }
+                kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<true><<<560u, 128u, 0, stream>>>(
+                    d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[0], 0,
+                    FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 0);
+                kernels::mxfp4_moe_grouped_m8n8k4_kernel<true><<<320u, 256u, 0, stream>>>(
+                    d_moe_h_f16, d_moe_x_f16, d_expert_cache, d_moe_tiles[1], 0,
+                    FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 1);
+                kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<560u, 128u, 0, stream>>>(
+                    d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[2], 0,
+                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 2);
+                kernels::mxfp4_moe_grouped_m8n8k4_kernel<false><<<320u, 256u, 0, stream>>>(
+                    d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[3], 0,
+                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 3);
+                M5_CUDA_CHECK(cudaMemsetAsync(d_routed_lat, 0, (size_t)T * LD * sizeof(float), stream));
+                dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
+                kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(
+                    d_routed_lat, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                return true;
+            }
+        }
 
         {
             NvtxScope _nv_d2h("MoE_Router_D2H");

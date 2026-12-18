@@ -3078,11 +3078,13 @@ mxfp4_moe_grouped_m8n8k4_kernel(
     int n_tiles,
     int N, int K,
     uint64_t w_byte_offset,
-    float clamp_scale)
+    float clamp_scale,
+    const int* __restrict__ n_tiles_ptr = nullptr)
 {
     __shared__ uint32_t sRaw[128][35]; // 17.92 KiB: [0..31]=128B quants, [32..33]=8B scales (odd stride = 0 bank conflict)
     __shared__ __half   sA[2][32][40]; //  5.12 KiB double-buffered -> Total = 23.04 KiB (4 blocks/SM on Volta 96 KiB SMEM!)
 
+    const int nt_tot = n_tiles_ptr ? *n_tiles_ptr : n_tiles;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3097,7 +3099,7 @@ mxfp4_moe_grouped_m8n8k4_kernel(
     const int nb_k = K >> 5;
     const uint64_t soa_s_off = (uint64_t)N * (uint64_t)nb_k * 16ull;
 
-    for (int t_idx = blockIdx.x; t_idx < n_tiles; t_idx += gridDim.x) {
+    for (int t_idx = blockIdx.x; t_idx < nt_tot; t_idx += gridDim.x) {
         const MoETile tl = tiles[t_idx];
         const int n0 = tl.n_tile * 128;
         const int m_rem = tl.cnt - tl.m_local;
@@ -3210,11 +3212,13 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
     int n_tiles,
     int N, int K,
     uint64_t w_byte_offset,
-    float clamp_scale)
+    float clamp_scale,
+    const int* __restrict__ n_tiles_ptr = nullptr)
 {
     __shared__ uint32_t sRaw[128][19]; //  9.73 KiB: [0..15]=64B quants (4 SOA blocks), [16]=4B scales (odd stride = 0 bank conflict)
     __shared__ __half   sA[2][16][40]; //  2.56 KiB double-buffered -> Total = 12.29 KiB (7 blocks/SM on Volta 96 KiB!)
 
+    const int nt_tot = n_tiles_ptr ? *n_tiles_ptr : n_tiles;
     const int tid   = threadIdx.x; // 0..127
     const int warp  = tid >> 5;    // 0..3 -> wn = warp (all 4 warps cover N=128, M=0..15!)
     const int lane  = tid & 31;
@@ -3229,7 +3233,7 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
     const int nb_k  = K >> 5;
     const uint64_t soa_s_off = (uint64_t)N * (uint64_t)nb_k * 16ull;
 
-    for (int t_idx = blockIdx.x; t_idx < n_tiles; t_idx += gridDim.x) {
+    for (int t_idx = blockIdx.x; t_idx < nt_tot; t_idx += gridDim.x) {
         const MoETile tl = tiles[t_idx];
         const int n0 = tl.n_tile * 128;
         const int m_rem = tl.cnt - tl.m_local;
@@ -3326,6 +3330,120 @@ mxfp4_moe_grouped_m8n8k4_m16_kernel(
             }
         }
     }
+}
+
+// ---- 9b. GPU-resident MoE tile builder (Issue #52): zero D2H / zero host sync / zero H2D! ----
+__device__ __forceinline__ int block_excl_scan_512(int orig, int* s_wsum, int* s_woff, int& total_out) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int v = orig;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int u = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += u;
+    }
+    if (lane == 31) s_wsum[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int x = (lane < 16) ? s_wsum[lane] : 0;
+        int y = x;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            int u = __shfl_up_sync(0xffffffffu, y, off);
+            if (lane >= off) y += u;
+        }
+        if (lane < 16) {
+            s_woff[lane] = y - x;
+            if (lane == 15) s_woff[16] = y;
+        }
+    }
+    __syncthreads();
+    total_out = s_woff[16];
+    return (v - orig) + s_woff[warp];
+}
+
+// Single-CTA (512 threads) histogram + prefix sum + M16/M32 MoETile list builder for all-VRAM layers.
+__global__ void moe_gpu_hist_and_plan_kernel(
+    const int32_t* __restrict__ top_idx,
+    const int32_t* __restrict__ layer_slots,
+    int32_t* __restrict__ d_cursors,
+    int32_t* __restrict__ d_tile_cnts,
+    MoETile* __restrict__ tl_w1_16,
+    MoETile* __restrict__ tl_w1_32,
+    MoETile* __restrict__ tl_w2_16,
+    MoETile* __restrict__ tl_w2_32,
+    int n_pairs, int NE, int n_tiles_w1, int n_tiles_w2, uint64_t expert_bytes)
+{
+    __shared__ int s_cnt[512];
+    __shared__ int s_wsum[16];
+    __shared__ int s_woff[17];
+
+    const int tid = threadIdx.x;
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int tk = tid; tk < n_pairs; tk += 512) {
+        int e = top_idx[tk];
+        if (e < 0 || e >= NE) e = 0;
+        atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    const int c = (tid < NE) ? s_cnt[tid] : 0;
+    int tot_pairs = 0;
+    const int x_off = block_excl_scan_512(c, s_wsum, s_woff, tot_pairs);
+    if (tid < NE) d_cursors[tid] = x_off;
+
+    const int rem = c & 31;
+    const int n_m32 = (c >> 5) + ((rem > 16) ? 1 : 0);
+    const int n_m16 = (rem > 0 && rem <= 16) ? 1 : 0;
+
+    int tot_m16 = 0, tot_m32 = 0;
+    const int off_m16 = block_excl_scan_512(n_m16, s_wsum, s_woff, tot_m16);
+    const int off_m32 = block_excl_scan_512(n_m32, s_wsum, s_woff, tot_m32);
+
+    if (tid == 0) {
+        d_tile_cnts[0] = tot_m16 * n_tiles_w1;
+        d_tile_cnts[1] = tot_m32 * n_tiles_w1;
+        d_tile_cnts[2] = tot_m16 * n_tiles_w2;
+        d_tile_cnts[3] = tot_m32 * n_tiles_w2;
+    }
+
+    if (tid < NE && c > 0) {
+        const uint64_t boff = (uint64_t)layer_slots[tid] * expert_bytes;
+        for (int k = 0; k < n_m32; ++k) {
+            const int ml = k * 32;
+            const int base1 = (off_m32 + k) * n_tiles_w1;
+            const int base2 = (off_m32 + k) * n_tiles_w2;
+            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_32[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
+            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_32[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
+        }
+        if (n_m16) {
+            const int ml = n_m32 * 32;
+            const int base1 = off_m16 * n_tiles_w1;
+            const int base2 = off_m16 * n_tiles_w2;
+            for (int nt = 0; nt < n_tiles_w1; ++nt) tl_w1_16[base1 + nt] = {boff, x_off, x_off, c, ml, nt};
+            for (int nt = 0; nt < n_tiles_w2; ++nt) tl_w2_16[base2 + nt] = {boff, x_off, x_off, c, ml, nt};
+        }
+    }
+}
+
+__global__ void moe_gpu_scatter_pairs_kernel(
+    const int32_t* __restrict__ top_idx,
+    const float* __restrict__ top_w,
+    int32_t* __restrict__ d_cursors,
+    int32_t* __restrict__ out_tok_idx,
+    float* __restrict__ out_tok_w,
+    int n_pairs, int NE, int K)
+{
+    const int tk = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tk >= n_pairs) return;
+    int e = top_idx[tk];
+    if (e < 0 || e >= NE) e = 0;
+    const int dst = atomicAdd(&d_cursors[e], 1);
+    out_tok_idx[dst] = tk / K;
+    out_tok_w[dst] = top_w[tk];
 }
 
 __global__ void moe_scatter_accum_kernel(float* __restrict__ out,
