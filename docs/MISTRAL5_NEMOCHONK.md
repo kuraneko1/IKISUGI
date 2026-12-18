@@ -114,6 +114,12 @@ They have not been benchmarked yet, so none changes the default path.
   16-head/1-KV-head path for T<=4 and is validated against the `d_dsa_scores` scratch capacity
   for worst-case T=4 (1..512). Changing S changes partial-sum merge order and FP32 rounding,
   so the default is unchanged.
+- **TP=2 prefill MoE tiers** (`STRATA_TP2_MOE_M64=1`): default uses the exact M16/M32 grouped
+  MXFP4 planner for T > 4 (including ping-pong micro-batches and the MTP MoE path). The opt-in
+  adds the 3-tier M16/M32/M64 planner for A/B measurement (#112). The M64 lists occupy the
+  upper half of the M32 tile tables, and the flag is ignored with a note when the worst-case
+  tile bound exceeds `kMaxMoETiles` or the shapes do not fit. Unset keeps the default path
+  unchanged.
 
 Server endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `GET /metrics`, `GET /api/stats`, `POST /api/stop`, `POST /api/rebalance`, `GET/POST /settings`,
