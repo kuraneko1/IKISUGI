@@ -476,13 +476,19 @@ struct Mistral5Engine::Impl {
     };
     BatchPtrs base_ptrs{};
 
-    // Prefix cache snapshot (GDP recurrent state 30.19 MiB + MTP state + token prefix)
+    // Multi-checkpoint Prefix Cache (GDP recurrent state 30.19 MiB + MTP h per checkpoint)
+    static constexpr int kPrefixCkptInterval = 2048;
+    static constexpr size_t kMaxPrefixCkpts = 24;
+    struct PrefixCheckpoint {
+        int pos = 0;
+        int mtp_pos = 0;
+        std::vector<float> gdp_blob;
+        std::vector<float> mtp_h;
+    };
     bool prefix_valid = false;
     std::vector<int32_t> prefix_tokens;
-    int prefix_pos = 0;
-    int prefix_mtp_pos = 0;
-    std::vector<float> prefix_gdp_blob;
-    std::vector<float> prefix_mtp_h;
+    std::vector<PrefixCheckpoint> prefix_ckpts;
+    int last_ckpt_pos = 0;
 
     // 2-GPU Layer-Split (Pipeline-Parallel) context: Stage 0 = blocks [0..split_block-1] + Vision,
     // Stage 1 = blocks [split_block..43] + LMHead + MTP. Only d_R [T, 3, 3072] crosses PCIe once!
@@ -2194,6 +2200,9 @@ struct Mistral5Engine::Impl {
         pos_pub.store(0, std::memory_order_relaxed);
         mtp_pos = 0;
         prefix_valid = false;
+        prefix_tokens.clear();
+        prefix_ckpts.clear();
+        last_ckpt_pos = 0;
         stage1_r_busy = false;
         emb_buf_busy[0] = false;
         emb_buf_busy[1] = false;
@@ -2498,8 +2507,8 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
-    // Prefix Cache Reuse: snapshot/restore 30.19 MiB GDP recurrent state + MTP h
-    bool save_prefix_snapshot(const std::vector<int32_t>& toks, std::string& err) {
+    // Multi-checkpoint Prefix Cache: snapshot/restore 30.19 MiB GDP recurrent state + MTP h
+    bool append_prefix_checkpoint(std::string& err) {
         const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int NH = cfg.gdp_num_householder;
@@ -2509,14 +2518,18 @@ struct Mistral5Engine::Impl {
         const size_t kh_el = (size_t)ht * NH * QK_DIM;
         const size_t vh_el = (size_t)ht * NH * V_DIM;
         const size_t per_layer = s_el + qh_el + kh_el + vh_el;
-        prefix_gdp_blob.resize((size_t)cfg.n_gdp_layers * per_layer);
+
+        PrefixCheckpoint cp;
+        cp.pos = pos;
+        cp.mtp_pos = mtp_pos;
+        cp.gdp_blob.resize((size_t)cfg.n_gdp_layers * per_layer);
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
             M5_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
             if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
-            float* dst = prefix_gdp_blob.data() + (size_t)i * per_layer;
+            float* dst = cp.gdp_blob.data() + (size_t)i * per_layer;
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_S[(size_t)i], s_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += s_el;
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_q_hist[(size_t)i], qh_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += qh_el;
             M5_CUDA_CHECK(cudaMemcpy(dst, gdp_k_hist[(size_t)i], kh_el * sizeof(float), cudaMemcpyDeviceToHost)); dst += kh_el;
@@ -2524,18 +2537,35 @@ struct Mistral5Engine::Impl {
         }
         if (mtp.loaded) {
             if (!switch_stage(n_stages - 1, err)) return false;
-            prefix_mtp_h.resize((size_t)cfg.dim);
-            M5_CUDA_CHECK(cudaMemcpy(prefix_mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost));
+            cp.mtp_h.resize((size_t)cfg.dim);
+            M5_CUDA_CHECK(cudaMemcpy(cp.mtp_h.data(), d_mtp_h, (size_t)cfg.dim * sizeof(float), cudaMemcpyDeviceToHost));
         }
-        prefix_tokens = toks;
-        prefix_pos = pos;
-        prefix_mtp_pos = mtp_pos;
-        prefix_valid = true;
+        if (!prefix_ckpts.empty() && prefix_ckpts.back().pos == cp.pos) {
+            prefix_ckpts.back() = std::move(cp);
+        } else {
+            // Keep checkpoints strictly sorted by ascending pos
+            while (!prefix_ckpts.empty() && prefix_ckpts.back().pos > cp.pos) {
+                prefix_ckpts.pop_back();
+            }
+            prefix_ckpts.push_back(std::move(cp));
+        }
+        if (prefix_ckpts.size() > kMaxPrefixCkpts) {
+            // Thin older checkpoints while keeping the first and the 4 most recent checkpoints intact
+            std::vector<PrefixCheckpoint> kept;
+            kept.reserve(kMaxPrefixCkpts);
+            const size_t n = prefix_ckpts.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (i == 0 || i + 4 >= n || (i & 1u) == 0u) {
+                    kept.push_back(std::move(prefix_ckpts[i]));
+                }
+            }
+            prefix_ckpts = std::move(kept);
+        }
+        last_ckpt_pos = pos;
         return true;
     }
 
-    bool restore_prefix_snapshot(std::string& err) {
-        if (!prefix_valid) return false;
+    bool restore_prefix_checkpoint(const PrefixCheckpoint& cp, std::string& err) {
         const int QK_DIM = cfg.gdp_qk_heads * cfg.gdp_qk_head_dim;
         const int V_DIM = cfg.gdp_v_heads * cfg.gdp_v_head_dim;
         const int NH = cfg.gdp_num_householder;
@@ -2547,19 +2577,27 @@ struct Mistral5Engine::Impl {
         const size_t per_layer = s_el + qh_el + kh_el + vh_el;
         for (int i = 0; i < cfg.n_gdp_layers; ++i) {
             if (!switch_stage(gdp_stage[(size_t)i], err)) return false;
-            const float* src = prefix_gdp_blob.data() + (size_t)i * per_layer;
+            const float* src = cp.gdp_blob.data() + (size_t)i * per_layer;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_S[(size_t)i], src, s_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += s_el;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_q_hist[(size_t)i], src, qh_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += qh_el;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_k_hist[(size_t)i], src, kh_el * sizeof(float), cudaMemcpyHostToDevice, stream)); src += kh_el;
             M5_CUDA_CHECK(cudaMemcpyAsync(gdp_v_hist[(size_t)i], src, vh_el * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
-        if (mtp.loaded && prefix_mtp_h.size() == (size_t)cfg.dim) {
+        if (mtp.loaded && cp.mtp_h.size() == (size_t)cfg.dim) {
             if (!switch_stage(n_stages - 1, err)) return false;
-            M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_h, prefix_mtp_h.data(), (size_t)cfg.dim * sizeof(float), cudaMemcpyHostToDevice, stream));
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_mtp_h, cp.mtp_h.data(), (size_t)cfg.dim * sizeof(float), cudaMemcpyHostToDevice, stream));
         }
-        pos = prefix_pos;
+        for (int s = 0; s < n_stages; ++s) {
+            if (!switch_stage(s, err)) return false;
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        stage1_r_busy = false;
+        emb_buf_busy[0] = false;
+        emb_buf_busy[1] = false;
+        mtp_emb_busy = false;
+        pos = cp.pos;
         pos_pub.store(pos, std::memory_order_relaxed);
-        mtp_pos = prefix_mtp_pos;
+        mtp_pos = cp.mtp_pos;
         return true;
     }
 
@@ -4452,25 +4490,58 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
             ok = false;
             break;
         }
+        const bool want_ckpt = (!last && impl_->pos - impl_->last_ckpt_pos >= Impl::kPrefixCkptInterval);
         if (do_mtp) {
-            int mtp_n = last ? (chunk - 1) : chunk;
-            if (mtp_n > 0) {
-                if (!impl_->mtp_forward(tokens.data() + off + 1, impl_->d_mtp_h, mtp_n, impl_->mtp_pos,
+            if (want_ckpt) {
+                int mtp_n = chunk - 1;
+                if (mtp_n > 0) {
+                    if (!impl_->mtp_forward(tokens.data() + off + 1, impl_->d_mtp_h, mtp_n, impl_->mtp_pos,
+                                            false, nullptr, nullptr, err)) {
+                        ok = false;
+                        break;
+                    }
+                    impl_->mtp_pos += mtp_n;
+                }
+                if (chunk > 1) {
+                    cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                                           (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                    if (copy_err != cudaSuccess) {
+                        err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
+                        ok = false;
+                        break;
+                    }
+                }
+                std::string snap_err;
+                impl_->append_prefix_checkpoint(snap_err);
+                if (!impl_->mtp_forward(tokens.data() + off + chunk, impl_->d_mtp_h, 1, impl_->mtp_pos,
                                         false, nullptr, nullptr, err)) {
                     ok = false;
                     break;
                 }
-                impl_->mtp_pos += mtp_n;
-            }
-            if (last && chunk > 1) {
-                cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
-                                                       (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
-                if (copy_err != cudaSuccess) {
-                    err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
-                    ok = false;
-                    break;
+                impl_->mtp_pos += 1;
+            } else {
+                int mtp_n = last ? (chunk - 1) : chunk;
+                if (mtp_n > 0) {
+                    if (!impl_->mtp_forward(tokens.data() + off + 1, impl_->d_mtp_h, mtp_n, impl_->mtp_pos,
+                                            false, nullptr, nullptr, err)) {
+                        ok = false;
+                        break;
+                    }
+                    impl_->mtp_pos += mtp_n;
+                }
+                if (last && chunk > 1) {
+                    cudaError_t copy_err = cudaMemcpyAsync(impl_->d_mtp_h, impl_->d_mtp_h + (size_t)(chunk - 1) * E,
+                                                           (size_t)E * sizeof(float), cudaMemcpyDeviceToDevice, impl_->stream);
+                    if (copy_err != cudaSuccess) {
+                        err = std::string("MTP hidden copy failed: ") + cudaGetErrorString(copy_err);
+                        ok = false;
+                        break;
+                    }
                 }
             }
+        } else if (want_ckpt) {
+            std::string snap_err;
+            impl_->append_prefix_checkpoint(snap_err);
         }
         off += (size_t)chunk;
     }
@@ -4875,15 +4946,33 @@ bool Mistral5Engine::generate(const std::string& prompt,
     std::vector<float> logits;
     const bool sync_mtp = (params.use_mtp && impl_->mtp.loaded && params.max_tokens > 1);
 
-    // Prefix Cache Reuse: if cached prompt is a strict prefix of `ids` (e.g. multi-turn chat),
-    // restore the 30.19 MiB GDP snapshot + KV pos and prefill ONLY the new suffix tokens!
+    // Multi-checkpoint Prefix Cache Reuse: find the longest common prefix with cached tokens
+    // and restore the highest GDP+MTP checkpoint <= lcp (so even branched/identical/partial-match prompts hit!).
     size_t reuse = 0;
-    if (impl_->prefix_valid && impl_->prefix_tokens.size() >= 16 && ids.size() > impl_->prefix_tokens.size() &&
-        (!sync_mtp || impl_->prefix_mtp_pos == impl_->prefix_pos - 1)) {
-        if (std::equal(impl_->prefix_tokens.begin(), impl_->prefix_tokens.end(), ids.begin())) {
-            if (impl_->restore_prefix_snapshot(err)) {
-                reuse = impl_->prefix_tokens.size();
+    size_t lcp = 0;
+    if (impl_->prefix_valid && !impl_->prefix_ckpts.empty() && ids.size() > 1) {
+        const size_t max_cmp = std::min(impl_->prefix_tokens.size(), ids.size() - 1);
+        while (lcp < max_cmp && impl_->prefix_tokens[lcp] == ids[lcp]) ++lcp;
+        for (size_t ci = impl_->prefix_ckpts.size(); ci > 0; --ci) {
+            const auto& cp = impl_->prefix_ckpts[ci - 1];
+            if (cp.pos >= 16 && (size_t)cp.pos <= lcp && (!sync_mtp || cp.mtp_pos == cp.pos - 1)) {
+                if (impl_->restore_prefix_checkpoint(cp, err)) {
+                    reuse = (size_t)cp.pos;
+                    impl_->prefix_ckpts.resize(ci);
+                    impl_->last_ckpt_pos = cp.pos;
+                }
+                break;
             }
+        }
+    }
+    if (impl_->opts.verbose) {
+        if (reuse > 0) {
+            std::fprintf(stderr, "[mistral5] PREFIX_CACHE hit=%zu/%zu (%.1f%%) suffix=%zu lcp=%zu ckpts=%zu\n",
+                         reuse, ids.size(), 100.0 * (double)reuse / (double)ids.size(),
+                         ids.size() - reuse, lcp, impl_->prefix_ckpts.size());
+        } else {
+            std::fprintf(stderr, "[mistral5] PREFIX_CACHE miss (prompt=%zu lcp=%zu ckpts=%zu)\n",
+                         ids.size(), lcp, impl_->prefix_ckpts.size());
         }
     }
     if (reuse == 0) {
@@ -4901,8 +4990,10 @@ bool Mistral5Engine::generate(const std::string& prompt,
     }
     // Snapshot state at end of prompt (before generation) for next-turn prefix reuse
     if (ids.size() >= 16) {
+        impl_->prefix_tokens = ids;
+        impl_->prefix_valid = true;
         std::string snap_err;
-        impl_->save_prefix_snapshot(ids, snap_err);
+        impl_->append_prefix_checkpoint(snap_err);
     }
     return run_decode_loop(logits, params, on_token, err);
 }
