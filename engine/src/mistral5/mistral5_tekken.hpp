@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,11 +20,13 @@ namespace strata::mistral5 {
 class TekkenTokenizer {
     int num_special_ = 1000;
     int vocab_size_ = 262144;
+    int32_t bos_id_ = 1;
+    int32_t eos_id_ = 2;
     std::vector<std::string> id_to_bytes_;
     std::unordered_map<std::string, int32_t> bytes_to_rank_;
     std::unordered_map<std::string, int32_t> special_to_id_;
     std::vector<std::pair<std::string, int32_t>> specials_sorted_;
-    int32_t byte_to_id_[256] = {};
+    int32_t byte_to_id_[256];
 
     struct CpInfo {
         uint32_t cp;
@@ -288,7 +292,10 @@ class TekkenTokenizer {
                 out.push_back(f->second + num_special_);
             } else {
                 for (unsigned char b : cand) {
-                    if (byte_to_id_[b] >= 0) out.push_back(byte_to_id_[b]);
+                    if (byte_to_id_[b] < 0) {
+                        throw std::runtime_error("tekken tokenizer: byte is not mapped to a token");
+                    }
+                    out.push_back(byte_to_id_[b]);
                 }
             }
         }
@@ -308,7 +315,24 @@ class TekkenTokenizer {
     }
 
 public:
+    TekkenTokenizer() {
+        for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
+    }
+
     bool load_from_json(const JsonVal& root, std::string& err) {
+        if (root.type != JsonVal::J_OBJ) {
+            err = "tekken.json: root must be a JSON object";
+            return false;
+        }
+        if (!root.has("vocab") || root["vocab"].type != JsonVal::J_ARR) {
+            err = "tekken.json: missing vocab array";
+            return false;
+        }
+        if (!root.has("special_tokens") || root["special_tokens"].type != JsonVal::J_ARR ||
+            root["special_tokens"].arr.empty()) {
+            err = "tekken.json: missing special_tokens array";
+            return false;
+        }
         int num_special = 1000;
         int vocab_size = 262144;
         if (root.has("config")) {
@@ -341,30 +365,81 @@ public:
         specials_sorted_.clear();
         for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
 
-        if (root.has("special_tokens")) {
-            for (const auto& sp : root["special_tokens"].arr) {
-                int rank = sp["rank"].as_int(-1);
-                std::string tok = sp["token_str"].as_str();
-                if (rank >= 0 && rank < num_special_ && rank < (int)id_to_bytes_.size()) {
-                    id_to_bytes_[(size_t)rank] = tok;
-                    if (!tok.empty()) special_to_id_[tok] = rank;
-                }
+        std::vector<uint8_t> special_seen((size_t)num_special_, 0);
+        for (const auto& sp : root["special_tokens"].arr) {
+            if (sp.type != JsonVal::J_OBJ || !sp.has("rank") || sp["rank"].type != JsonVal::J_NUM ||
+                !(sp["rank"].num >= 0.0) ||
+                !(sp["rank"].num <= (double)std::numeric_limits<int>::max()) ||
+                sp["rank"].num != (double)(int)sp["rank"].num) {
+                err = "tekken.json: invalid special token entry";
+                return false;
+            }
+            int rank = (int)sp["rank"].num;
+            if (rank >= num_special_) {
+                err = "tekken.json: special token rank out of range";
+                return false;
+            }
+            if (special_seen[(size_t)rank]) {
+                err = "tekken.json: duplicate special token rank " + std::to_string(rank);
+                return false;
+            }
+            if (!sp.has("token_str") || sp["token_str"].type != JsonVal::J_STR) {
+                err = "tekken.json: special token missing token_str";
+                return false;
+            }
+            special_seen[(size_t)rank] = 1;
+            std::string tok = sp["token_str"].str;
+            id_to_bytes_[(size_t)rank] = tok;
+            if (!tok.empty()) special_to_id_[tok] = rank;
+        }
+        auto bos_it = special_to_id_.find("<s>");
+        auto eos_it = special_to_id_.find("</s>");
+        if (bos_it == special_to_id_.end() || eos_it == special_to_id_.end()) {
+            err = "tekken.json: missing <s> or </s> special token";
+            return false;
+        }
+        bos_id_ = bos_it->second;
+        eos_id_ = eos_it->second;
+
+        std::vector<uint8_t> vocab_seen((size_t)vocab_size_, 0);
+        for (const auto& v : root["vocab"].arr) {
+            if (v.type != JsonVal::J_OBJ || !v.has("rank") || v["rank"].type != JsonVal::J_NUM ||
+                !(v["rank"].num >= 0.0) ||
+                !(v["rank"].num <= (double)std::numeric_limits<int>::max()) ||
+                v["rank"].num != (double)(int)v["rank"].num) {
+                err = "tekken.json: invalid vocab entry";
+                return false;
+            }
+            int rank = (int)v["rank"].num;
+            long long id = (long long)rank + (long long)num_special_;
+            if (id < 0 || id >= vocab_size_) {
+                err = "tekken.json: vocab rank out of range";
+                return false;
+            }
+            if (vocab_seen[(size_t)id]) {
+                err = "tekken.json: duplicate vocab rank " + std::to_string(rank);
+                return false;
+            }
+            if (!v.has("token_bytes") || v["token_bytes"].type != JsonVal::J_STR) {
+                err = "tekken.json: vocab entry missing token_bytes";
+                return false;
+            }
+            vocab_seen[(size_t)id] = 1;
+            std::string raw = b64_decode(v["token_bytes"].str);
+            id_to_bytes_[(size_t)id] = raw;
+            if (bytes_to_rank_.find(raw) == bytes_to_rank_.end()) {
+                bytes_to_rank_.emplace(raw, rank);
+            }
+            if (raw.size() == 1) {
+                byte_to_id_[(unsigned char)raw[0]] = (int32_t)id;
             }
         }
-        if (root.has("vocab")) {
-            for (const auto& v : root["vocab"].arr) {
-                int rank = v["rank"].as_int(-1);
-                if (rank < 0) continue;
-                long long id = (long long)rank + (long long)num_special_;
-                if (id < 0 || id >= vocab_size_) continue;
-                std::string raw = b64_decode(v["token_bytes"].as_str());
-                id_to_bytes_[(size_t)id] = raw;
-                if (bytes_to_rank_.find(raw) == bytes_to_rank_.end()) {
-                    bytes_to_rank_.emplace(raw, rank);
-                }
-                if (raw.size() == 1) {
-                    byte_to_id_[(unsigned char)raw[0]] = (int32_t)id;
-                }
+        for (int b = 0; b < 256; ++b) {
+            if (byte_to_id_[b] < 0) {
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "0x%02x", b);
+                err = std::string("tekken.json: vocab does not cover byte ") + hex;
+                return false;
             }
         }
         for (const auto& kv : special_to_id_) specials_sorted_.emplace_back(kv.first, kv.second);
@@ -388,8 +463,8 @@ public:
         return load_from_json(root, err);
     }
 
-    int32_t bos_id() const { return 1; }
-    int32_t eos_id() const { return 2; }
+    int32_t bos_id() const { return bos_id_; }
+    int32_t eos_id() const { return eos_id_; }
     int vocab_size() const { return vocab_size_; }
     std::vector<std::string> pretokenize(const std::string& text) const {
         auto views = pretokenize_chunks(text);
