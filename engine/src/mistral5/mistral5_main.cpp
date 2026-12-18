@@ -1,11 +1,13 @@
 #include "strata/mistral5/engine.hpp"
 #include "mistral5_server.hpp"
 
-#include <cuda_profiler_api.h>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 
 static void print_usage(const char* prog) {
@@ -14,7 +16,7 @@ static void print_usage(const char* prog) {
         "  --prompt <text>         Input prompt (default: 'The capital of France is')\n"
         "  --image <path>          Input image for Pixtral Vision (auto-enables --vision)\n"
         "  --vision                Load Pixtral Vision encoder (FP16, ~3.08 GiB)\n"
-        "  --max-tokens <N>        Tokens to generate (default: 64)\n"
+        "  --max-tokens <N>        Tokens to generate (default: 128)\n"
         "  --ctx <N>               Max context length (default: 65536)\n"
         "  --vram-cache-gb <GB>    Expert cache size in GiB (0 = auto)\n"
         "  --gpu <id>              CUDA device ID for Stage 0 (default: 0)\n"
@@ -27,7 +29,7 @@ static void print_usage(const char* prog) {
         "  --min-p <P>             Min-p relative floor (default: 0.005)\n"
         "  --top-k <K>             Top-k filter (default: 0 disabled)\n"
         "  --no-mtp                Disable MTP (depth 3) speculative decoding\n"
-        "  --mtp-depth <1..3>      MTP speculative draft depth (default: 3)\n"
+        "  --mtp-depth <1..8>      MTP speculative draft depth (default: 3)\n"
         "  --no-cuda-graph         Disable CUDA Graph capture for T=1 decode\n"
         "  --split-half            Use GGML split-half MXFP4 nibble order instead of OCP interleaved\n"
         "  --scaled-f16            Enable power-of-2 row-scaled FP16 packing [4096, 8192) + FP64 repair (#32)\n"
@@ -36,16 +38,50 @@ static void print_usage(const char* prog) {
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
         "  --rebalance             Rebalance V100 expert cache after warmup pass and run 2nd pass\n"
         "  --serve <port>          Launch IKISUGI WebUI & OpenAI-compatible HTTP server on <port>\n"
-        "  --webui-dir <path>      Static WebUI directory (default: /home/ryu/projects/IKISUGI-mistral5/terminal/serve/web)\n",
+        "  --host <ip>             Server bind address (default: 127.0.0.1; 0.0.0.0 for LAN)\n"
+        "  --webui-dir <path>      Static WebUI directory (default: terminal/serve/web)\n",
         prog);
+}
+
+static bool parse_int_arg(const char* flag, const char* s, long long lo, long long hi, int& out) {
+    if (!s || !*s) {
+        std::fprintf(stderr, "missing value for %s\n", flag);
+        return false;
+    }
+    errno = 0;
+    char* endp = nullptr;
+    long long v = std::strtoll(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v < lo || v > hi) {
+        std::fprintf(stderr, "invalid value for %s: '%s' (expected %lld..%lld)\n", flag, s, lo, hi);
+        return false;
+    }
+    out = (int)v;
+    return true;
+}
+
+static bool parse_double_arg(const char* flag, const char* s, double lo, double hi, double& out) {
+    if (!s || !*s) {
+        std::fprintf(stderr, "missing value for %s\n", flag);
+        return false;
+    }
+    errno = 0;
+    char* endp = nullptr;
+    double v = std::strtod(s, &endp);
+    if (errno != 0 || !endp || *endp != '\0' || !std::isfinite(v) || v < lo || v > hi) {
+        std::fprintf(stderr, "invalid value for %s: '%s' (expected %.6g..%.6g)\n", flag, s, lo, hi);
+        return false;
+    }
+    out = v;
+    return true;
 }
 
 int main(int argc, char** argv) {
     setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-    std::string model_dir = "/mnt/data1/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL";
+    std::string model_dir;
     std::string prompt = "The capital of France is";
     std::string image_path;
-    std::string webui_dir = "/home/ryu/projects/IKISUGI-mistral5/terminal/serve/web";
+    std::string webui_dir = "terminal/serve/web";
+    std::string bind_host = "127.0.0.1";
     strata::mistral5::Mistral5Options opts;
     strata::mistral5::GenerateParams gen;
     bool do_rebalance = false;
@@ -65,42 +101,83 @@ int main(int argc, char** argv) {
         else if (a == "--prompt") prompt = need("--prompt");
         else if (a == "--image") { image_path = need("--image"); opts.enable_vision = true; }
         else if (a == "--vision") opts.enable_vision = true;
-        else if (a == "--max-tokens") gen.max_tokens = std::atoi(need("--max-tokens"));
-        else if (a == "--ctx") opts.max_ctx = std::atoi(need("--ctx"));
-        else if (a == "--gpu") opts.gpu_id = std::atoi(need("--gpu"));
-        else if (a == "--gpu2") opts.gpu2_id = std::atoi(need("--gpu2"));
-        else if (a == "--gpus") {
-            std::string s = need("--gpus");
-            size_t comma = s.find(',');
+        else if (a == "--max-tokens") {
+            if (!parse_int_arg("--max-tokens", need("--max-tokens"), 1, 10000000, gen.max_tokens)) return 2;
+        } else if (a == "--ctx") {
+            if (!parse_int_arg("--ctx", need("--ctx"), 1, 10000000, opts.max_ctx)) return 2;
+        } else if (a == "--gpu") {
+            if (!parse_int_arg("--gpu", need("--gpu"), 0, 1024, opts.gpu_id)) return 2;
+        } else if (a == "--gpu2") {
+            if (!parse_int_arg("--gpu2", need("--gpu2"), -1, 1024, opts.gpu2_id)) return 2;
+        } else if (a == "--gpus") {
+            const char* s = need("--gpus");
+            std::string val(s);
+            auto comma = val.find(',');
             if (comma == std::string::npos) {
-                opts.gpu_id = std::atoi(s.c_str());
+                if (!parse_int_arg("--gpus", val.c_str(), 0, 1024, opts.gpu_id)) return 2;
                 opts.gpu2_id = -1;
             } else {
-                opts.gpu_id = std::atoi(s.substr(0, comma).c_str());
-                opts.gpu2_id = std::atoi(s.substr(comma + 1).c_str());
+                std::string a0 = val.substr(0, comma);
+                std::string a1 = val.substr(comma + 1);
+                if (a0.empty() || a1.empty()) {
+                    std::fprintf(stderr, "invalid value for --gpus: '%s' (expected id0,id1)\n", s);
+                    return 2;
+                }
+                if (!parse_int_arg("--gpus", a0.c_str(), 0, 1024, opts.gpu_id)) return 2;
+                if (!parse_int_arg("--gpus", a1.c_str(), -1, 1024, opts.gpu2_id)) return 2;
             }
-        }
-        else if (a == "--split-block") opts.split_block = std::atoi(need("--split-block"));
-        else if (a == "--vram-cache-gb") opts.vram_cache_gb = std::atof(need("--vram-cache-gb"));
-        else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(need("--cpu-threads"));
-        else if (a == "--temp") { gen.temperature = (float)std::atof(need("--temp")); temp_set = true; }
-        else if (a == "--top-p") gen.top_p = (float)std::atof(need("--top-p"));
-        else if (a == "--min-p") gen.min_p = (float)std::atof(need("--min-p"));
-        else if (a == "--top-k") gen.top_k = std::atoi(need("--top-k"));
-        else if (a == "--no-mtp") { opts.enable_mtp = false; gen.use_mtp = false; }
-        else if (a == "--mtp-depth") gen.mtp_depth = std::atoi(need("--mtp-depth"));
-        else if (a == "--mtp-conf") gen.mtp_conf_threshold = (float)std::atof(need("--mtp-conf"));
-        else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
+        } else if (a == "--split-block") {
+            if (!parse_int_arg("--split-block", need("--split-block"), -1, 1024, opts.split_block)) return 2;
+        } else if (a == "--vram-cache-gb") {
+            double v = 0.0;
+            if (!parse_double_arg("--vram-cache-gb", need("--vram-cache-gb"), 0.0, 4096.0, v)) return 2;
+            opts.vram_cache_gb = v;
+        } else if (a == "--cpu-threads") {
+            if (!parse_int_arg("--cpu-threads", need("--cpu-threads"), 0, 1024, opts.cpu_threads)) return 2;
+        } else if (a == "--temp") {
+            double v = 0.0;
+            if (!parse_double_arg("--temp", need("--temp"), 0.0, 1000.0, v)) return 2;
+            gen.temperature = (float)v;
+            temp_set = true;
+        } else if (a == "--top-p") {
+            double v = 1.0;
+            if (!parse_double_arg("--top-p", need("--top-p"), 1e-6, 1.0, v)) return 2;
+            gen.top_p = (float)v;
+        } else if (a == "--min-p") {
+            double v = 0.0;
+            if (!parse_double_arg("--min-p", need("--min-p"), 0.0, 0.999999, v)) return 2;
+            gen.min_p = (float)v;
+        } else if (a == "--top-k") {
+            if (!parse_int_arg("--top-k", need("--top-k"), 0, 1000000, gen.top_k)) return 2;
+        } else if (a == "--no-mtp") { opts.enable_mtp = false; gen.use_mtp = false; }
+        else if (a == "--mtp-depth") {
+            if (!parse_int_arg("--mtp-depth", need("--mtp-depth"), 1, 8, gen.mtp_depth)) return 2;
+        } else if (a == "--mtp-conf") {
+            double v = 0.0;
+            if (!parse_double_arg("--mtp-conf", need("--mtp-conf"), 0.0, 0.999999, v)) return 2;
+            gen.mtp_conf_threshold = (float)v;
+        } else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
         else if (a == "--split-half") opts.mxfp4_split_half = true;
         else if (a == "--scaled-f16") opts.use_scaled_f16 = true;
         else if (a == "--gpu-verify") opts.enable_gpu_verify = true;
         else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
         else if (a == "--logits-chunk") opts.logits_chunk_vocab = std::atoi(need("--logits-chunk"));
         else if (a == "--rebalance") do_rebalance = true;
-        else if (a == "--serve") serve_port = std::atoi(need("--serve"));
-        else if (a == "--webui-dir") webui_dir = need("--webui-dir");
+        else if (a == "--serve") {
+            if (!parse_int_arg("--serve", need("--serve"), 1, 65535, serve_port)) return 2;
+        } else if (a == "--host") {
+            bind_host = need("--host");
+            if (bind_host.empty()) {
+                std::fprintf(stderr, "invalid value for --host: empty\n");
+                return 2;
+            }
+        } else if (a == "--webui-dir") webui_dir = need("--webui-dir");
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); print_usage(argv[0]); return 2; }
+    }
+    if (model_dir.empty()) {
+        std::fprintf(stderr, "missing required --model-dir (see --help)\n");
+        return 2;
     }
 
     strata::mistral5::Mistral5Engine engine;
@@ -111,10 +188,11 @@ int main(int argc, char** argv) {
     }
 
     if (serve_port > 0) {
+        setenv("MISTRAL5_HOST", bind_host.c_str(), 1);
         float default_temp = temp_set ? gen.temperature : 1.0f;
         return strata::mistral5::run_http_server(
             engine, serve_port, default_temp, gen.top_p, gen.min_p, gen.top_k,
-            gen.mtp_depth, opts.enable_vision, opts.enable_mtp, opts.max_ctx, webui_dir, gen.mtp_conf_threshold);
+            gen.mtp_depth, opts.enable_vision, opts.enable_mtp, opts.max_ctx, webui_dir, bind_host, gen.mtp_conf_threshold);
     }
 
     auto run_once = [&](const char* label) -> bool {
