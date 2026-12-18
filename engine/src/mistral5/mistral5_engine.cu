@@ -2114,12 +2114,23 @@ struct Mistral5Engine::Impl {
                 int grid1 = std::min(240, t1_cnt);
                 int grid2 = std::min(240, t2_cnt);
                 const bool use_soa_now = (mxfp4_soa_enabled && !is_staged);
-                kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
-                    d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
-                    FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now);
-                kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
-                    d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
-                    LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now);
+                if (use_soa_now) {
+                    int g1 = std::min(320, t1_cnt);
+                    int g2 = std::min(320, t2_cnt);
+                    kernels::mxfp4_moe_grouped_m8n8k4_kernel<true><<<(uint32_t)g1, 256u, 0, stream>>>(
+                        d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
+                        FE, LD, 0ull, cfg.sqrelu_clamp_scale);
+                    kernels::mxfp4_moe_grouped_m8n8k4_kernel<false><<<(uint32_t)g2, 256u, 0, stream>>>(
+                        d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
+                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                } else {
+                    kernels::mxfp4_moe_grouped_wmma_kernel<true><<<(uint32_t)grid1, 256u, 0, stream>>>(
+                        d_moe_h_f16, d_moe_x_f16, blob_base, d_tl, t1_cnt,
+                        FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, false);
+                    kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
+                        d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
+                        LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, false);
+                }
                 if (gi < n_grps) M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
             return true;
