@@ -55,25 +55,41 @@ inline bool pixtral_preprocess_image(const std::string& path,
                                      int& gh_out, int& gw_out,
                                      std::string& err) {
     int orig_w = 0, orig_h = 0, comp = 0;
-    unsigned char* img = stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 3);
+    // Load as RGBA so images with alpha can be composited over white like the reference.
+    unsigned char* img = stbi_load(path.c_str(), &orig_w, &orig_h, &comp, 4);
     if (!img || orig_w <= 0 || orig_h <= 0) {
         err = "failed to load image '" + path + "': " + (stbi_failure_reason() ? stbi_failure_reason() : "unknown");
         return false;
+    }
+    for (size_t i = 0; i < (size_t)orig_w * (size_t)orig_h; ++i) {
+        unsigned char* px = img + i * 4u;
+        const unsigned int a = px[3];
+        for (int c = 0; c < 3; ++c) {
+            px[c] = (unsigned char)((px[c] * a + 255u * (255u - a) + 127u) / 255u);
+        }
     }
 
     const int P = cfg.vis_patch;                  // 14
     const int M = cfg.vis_spatial_merge;          // 2
     const int mult = P * M;                       // 28
     const int max_sz = (cfg.vis_max_image_size / mult) * mult; // 1540
+    if (max_sz < mult) {
+        stbi_image_free(img);
+        err = "invalid vision max_image_size";
+        return false;
+    }
 
     double scale = 1.0;
     if (orig_w > max_sz || orig_h > max_sz) {
         scale = std::min((double)max_sz / (double)orig_w, (double)max_sz / (double)orig_h);
     }
-    int new_w = std::max(mult, (int)std::round((orig_w * scale) / mult) * mult);
-    int new_h = std::max(mult, (int)std::round((orig_h * scale) / mult) * mult);
-    new_w = std::min(max_sz, new_w);
-    new_h = std::min(max_sz, new_h);
+    auto calc_dim = [&](int orig) {
+        int tokens = (int)std::ceil(((double)orig * scale) / (double)mult);
+        tokens = std::max(1, std::min(tokens, max_sz / mult));
+        return tokens * mult;
+    };
+    int new_w = calc_dim(orig_w);
+    int new_h = calc_dim(orig_h);
 
     // Bilinear resize + CLIP normalize -> CHW float [3, new_h, new_w]
     static constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -94,10 +110,10 @@ inline bool pixtral_preprocess_image(const std::string& path,
             int x1 = std::min(orig_w - 1, x0 + 1);
             float wx = std::max(0.0f, std::min(1.0f, fx - x0));
 
-            const unsigned char* p00 = img + ((size_t)y0 * orig_w + x0) * 3;
-            const unsigned char* p01 = img + ((size_t)y0 * orig_w + x1) * 3;
-            const unsigned char* p10 = img + ((size_t)y1 * orig_w + x0) * 3;
-            const unsigned char* p11 = img + ((size_t)y1 * orig_w + x1) * 3;
+            const unsigned char* p00 = img + ((size_t)y0 * orig_w + x0) * 4;
+            const unsigned char* p01 = img + ((size_t)y0 * orig_w + x1) * 4;
+            const unsigned char* p10 = img + ((size_t)y1 * orig_w + x0) * 4;
+            const unsigned char* p11 = img + ((size_t)y1 * orig_w + x1) * 4;
             for (int c = 0; c < 3; ++c) {
                 float v0 = p00[c] * (1.0f - wx) + p01[c] * wx;
                 float v1 = p10[c] * (1.0f - wx) + p11[c] * wx;

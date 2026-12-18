@@ -106,6 +106,7 @@ struct Mistral5Config {
     int vis_spatial_merge = 2;
     int vis_max_image_size = 1540;
     float vis_rope_theta = 10000.0f;
+    bool vis_gelu_tanh = false; // params.json vision_encoder.projector_gelu_tanh_approximate
     int image_token_id = 10;
     int image_break_token_id = 12;
     int image_end_token_id = 13;

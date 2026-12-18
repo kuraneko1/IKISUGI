@@ -4322,6 +4322,13 @@ __global__ void mtp_verify_stochastic_minp_gpu_kernel(MtpVerifyResult* __restric
         for (uint32_t i = tid; i < E; i += blockDim.x) {
             d_mtp_h[i] = src[i];
         }
+// Tanh-approximate GELU used when params.json requests projector_gelu_tanh_approximate.
+__global__ void gelu_tanh_kernel(float* __restrict__ x, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        const float k = 0.7978845608028654f;
+        x[i] = 0.5f * v * (1.0f + tanhf(k * (v + 0.044715f * v * v * v)));
     }
 }
 
