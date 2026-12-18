@@ -60,7 +60,8 @@ static bool shape_is(const TensorEntry& te, std::initializer_list<int64_t> dims)
 #define M5_CUDA_CHECK(call) do {                                            \
     cudaError_t _e = (call);                                                \
     if (_e != cudaSuccess) {                                                \
-        err = std::string(#call " failed: ") + cudaGetErrorString(_e);      \
+        err = std::string(#call " [L") + std::to_string(__LINE__) +         \
+              "] failed: " + cudaGetErrorString(_e);                        \
         return false;                                                       \
     }                                                                       \
 } while (0)
@@ -495,10 +496,17 @@ struct Mistral5Engine::Impl {
         int32_t* d_slot_of = nullptr;
         uint32_t* d_hits = nullptr;
         uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
+        uint8_t* h_pp_stage_pin[kPpStageBufs] = {nullptr, nullptr, nullptr};
         cudaEvent_t ev_pp_copy[kPpStageBufs] = {nullptr, nullptr, nullptr};
         cudaEvent_t ev_pp_used[kPpStageBufs] = {nullptr, nullptr, nullptr};
         bool pp_slot_used[kPpStageBufs] = {false, false, false};
         kernels::MoETile* d_moe_tiles[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
+        kernels::MoETile* h_moe_tiles_pin[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
+        int32_t* h_top_idx_pin = nullptr;
+        int32_t* h_top_slot_pin = nullptr;
+        float* h_top_w_pin = nullptr;
+        int32_t* h_moe_tok_idx_pin = nullptr;
+        float* h_moe_tok_w_pin = nullptr;
         float* d_dsa_scores = nullptr;
         float* d_moe_h = nullptr;
         __half* d_moe_h_f16 = nullptr;
@@ -540,11 +548,20 @@ struct Mistral5Engine::Impl {
         st.d_expert_cache = d_expert_cache; st.d_slot_of = d_slot_of; st.d_hits = d_hits;
         for (int b = 0; b < kPpStageBufs; ++b) {
             st.d_pp_stage[b] = d_pp_stage[b];
+            st.h_pp_stage_pin[b] = h_pp_stage_pin[b];
             st.ev_pp_copy[b] = ev_pp_copy[b];
             st.ev_pp_used[b] = ev_pp_used[b];
             st.pp_slot_used[b] = pp_slot_used[b];
         }
-        for (int i = 0; i < kPpStageBufs + 1; ++i) st.d_moe_tiles[i] = d_moe_tiles[i];
+        for (int i = 0; i < kPpStageBufs + 1; ++i) {
+            st.d_moe_tiles[i] = d_moe_tiles[i];
+            st.h_moe_tiles_pin[i] = h_moe_tiles_pin[i];
+        }
+        st.h_top_idx_pin = h_top_idx_pin;
+        st.h_top_slot_pin = h_top_slot_pin;
+        st.h_top_w_pin = h_top_w_pin;
+        st.h_moe_tok_idx_pin = h_moe_tok_idx_pin;
+        st.h_moe_tok_w_pin = h_moe_tok_w_pin;
         st.d_dsa_scores = d_dsa_scores; st.d_moe_h = d_moe_h;
         st.d_moe_h_f16 = d_moe_h_f16; st.d_exp_w_f16 = d_exp_w_f16; st.d_pos = d_pos;
         st.d_moe_u_cnt = d_moe_u_cnt; st.d_moe_u_slots = d_moe_u_slots;
@@ -570,11 +587,20 @@ struct Mistral5Engine::Impl {
         d_expert_cache = st.d_expert_cache; d_slot_of = st.d_slot_of; d_hits = st.d_hits;
         for (int b = 0; b < kPpStageBufs; ++b) {
             d_pp_stage[b] = st.d_pp_stage[b];
+            h_pp_stage_pin[b] = st.h_pp_stage_pin[b];
             ev_pp_copy[b] = st.ev_pp_copy[b];
             ev_pp_used[b] = st.ev_pp_used[b];
             pp_slot_used[b] = st.pp_slot_used[b];
         }
-        for (int i = 0; i < kPpStageBufs + 1; ++i) d_moe_tiles[i] = st.d_moe_tiles[i];
+        for (int i = 0; i < kPpStageBufs + 1; ++i) {
+            d_moe_tiles[i] = st.d_moe_tiles[i];
+            h_moe_tiles_pin[i] = st.h_moe_tiles_pin[i];
+        }
+        h_top_idx_pin = st.h_top_idx_pin;
+        h_top_slot_pin = st.h_top_slot_pin;
+        h_top_w_pin = st.h_top_w_pin;
+        h_moe_tok_idx_pin = st.h_moe_tok_idx_pin;
+        h_moe_tok_w_pin = st.h_moe_tok_w_pin;
         d_dsa_scores = st.d_dsa_scores; d_moe_h = st.d_moe_h;
         d_moe_h_f16 = st.d_moe_h_f16; d_exp_w_f16 = st.d_exp_w_f16; d_pos = st.d_pos;
         d_moe_u_cnt = st.d_moe_u_cnt; d_moe_u_slots = st.d_moe_u_slots;
@@ -600,9 +626,10 @@ struct Mistral5Engine::Impl {
 
     bool switch_stage(int s, std::string& err) {
         if (n_stages <= 1) return true;
+        // Always set thread-local CUDA device: HTTP server handles each request on a new std::thread!
+        M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
         if (active_stage == s) return true;
         save_stage_state(active_stage);
-        M5_CUDA_CHECK(cudaSetDevice(stages[s].gpu_id));
         bind_stage_state(s);
         active_stage = s;
         return true;
@@ -1688,34 +1715,36 @@ struct Mistral5Engine::Impl {
         w1_bytes = (size_t)FE * w1_row_bytes;
         expert_bytes = w1_bytes + (size_t)LD * w2_row_bytes; // 3,342,336 B (3.1875 MiB)
 
-        // Pinned host buffers (shared across stages)
+        // Pinned host buffers (shared across stages; per-stage MoE pinned buffers are allocated below
+        // to avoid concurrent Stage 0 / Stage 1 GPipe races on h_moe_tiles_pin / h_top_*_pin / h_moe_tok_*_pin!)
         if (!pin_alloc(h_emb_pin, (size_t)kMaxSlabT * E, err)) return false;
         if (!pin_alloc(h_emb_pin_alt, (size_t)kBaseBatchT * E, err)) return false;
         if (!pin_alloc(h_mtp_emb_pin, (size_t)kBaseBatchT * E, err)) return false;
-        if (!pin_alloc(h_top_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
-        if (!pin_alloc(h_top_slot_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
-        if (!pin_alloc(h_top_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
         if (!pin_alloc(h_latent_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_cpu_lat_sum_pin, (size_t)T * LD, err)) return false;
         if (!pin_alloc(h_argmax_pin, (size_t)mtp_max_verify, err)) return false;
         if (!pin_alloc(h_draft_sample_pin, 1, err)) return false;
         if (!pin_alloc(h_mtp_verify_res_pin, 1, err)) return false;
-        if (!pin_alloc(h_moe_tok_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
-        if (!pin_alloc(h_moe_tok_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
-        for (int b = 0; b < kPpStageBufs; ++b) {
-            if (!pin_alloc(h_pp_stage_pin[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
-        }
-        for (int s = 0; s < kPpStageBufs + 1; ++s) {
-            if (!pin_alloc(h_moe_tiles_pin[s], (size_t)kMaxMoETiles, err)) return false;
-        }
         if (n_stages == 2 && !p2p_ok) {
             if (!pin_alloc(h_handoff_R_pin, (size_t)kMaxSlabT * WR * E, err)) return false;
         }
         h_cpu_job_outs.resize((size_t)T * cfg.top_k * LD);
         cpu_jobs.reserve((size_t)T * cfg.top_k);
 
+        const int n_pp_bufs_stage = (n_stages == 2) ? 2 : kPpStageBufs;
         for (int s = 0; s < n_stages; ++s) {
             if (!switch_stage(s, err)) return false;
+            if (!pin_alloc(h_top_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+            if (!pin_alloc(h_top_slot_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+            if (!pin_alloc(h_top_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+            if (!pin_alloc(h_moe_tok_idx_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+            if (!pin_alloc(h_moe_tok_w_pin, (size_t)kMaxSlabT * cfg.top_k, err)) return false;
+            for (int b = 0; b < n_pp_bufs_stage; ++b) {
+                if (!pin_alloc(h_pp_stage_pin[b], (size_t)kPpStageSlots * expert_bytes, err)) return false;
+            }
+            for (int ti = 0; ti < kPpStageBufs + 1; ++ti) {
+                if (!pin_alloc(h_moe_tiles_pin[ti], (size_t)kMaxMoETiles, err)) return false;
+            }
             cudaFuncSetAttribute(kernels::gdp_chunkwise_wmma_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)sizeof(kernels::GdpChunkSmem));
