@@ -231,6 +231,10 @@ struct Tp2Runner {
             std::vector<float> tmp(elems);
             if (!gguf.read_tensor(*ge, tmp.data())) { err = "TP2 read failed: " + key; return false; }
             for (size_t i = 0; i < elems; ++i) scratch[i] = f32_to_f16(tmp[i]);
+        } else if (ge->ggml_type == 30) {
+            if (ge->nbytes != elems * 2) { err = "TP2 size mismatch (BF16): " + key; return false; }
+            if (!gguf.read_tensor(*ge, scratch.data())) { err = "TP2 read failed: " + key; return false; }
+            for (size_t i = 0; i < elems; ++i) scratch[i] = f32_to_f16(bf16_to_f32(scratch[i]));
         } else {
             err = "TP2 unsupported GGUF type for " + key; return false;
         }
@@ -250,6 +254,11 @@ struct Tp2Runner {
             std::vector<uint16_t> tmp(elems);
             if (!gguf.read_tensor(*ge, tmp.data())) { err = "TP2 read failed: " + key; return false; }
             for (size_t i = 0; i < elems; ++i) scratch[i] = __half2float(*reinterpret_cast<const __half*>(&tmp[i]));
+        } else if (ge->ggml_type == 30) {
+            if (ge->nbytes != elems * 2) { err = "TP2 size mismatch (BF16): " + key; return false; }
+            std::vector<uint16_t> tmp(elems);
+            if (!gguf.read_tensor(*ge, tmp.data())) { err = "TP2 read failed: " + key; return false; }
+            for (size_t i = 0; i < elems; ++i) scratch[i] = bf16_to_f32(tmp[i]);
         } else {
             err = "TP2 unsupported GGUF type for f32 " + key; return false;
         }
