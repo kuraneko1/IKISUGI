@@ -2254,16 +2254,22 @@ __global__ void dsa_topk_smem_v2_kernel(int32_t* __restrict__ sel,
     const uint32_t lanemask_lt = (1u << lane) - 1u;
 
     if (seq_len <= cap_entries) {
-        const uint32_t n4 = seq_len >> 2;
-        for (uint32_t i4 = tid; i4 < n4; i4 += blockDim.x) {
-            const float4 v = reinterpret_cast<const float4*>(st)[i4];
-            const uint32_t b = i4 << 2;
-            ords[b + 0] = f32_to_ord(v.x);
-            ords[b + 1] = f32_to_ord(v.y);
-            ords[b + 2] = f32_to_ord(v.z);
-            ords[b + 3] = f32_to_ord(v.w);
+        const bool vec4_ok = ((stride & 3u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(st) & 15u) == 0u);
+        if (vec4_ok) {
+            const uint32_t n4 = seq_len >> 2;
+            for (uint32_t i4 = tid; i4 < n4; i4 += blockDim.x) {
+                const float4 v = reinterpret_cast<const float4*>(st)[i4];
+                const uint32_t b = i4 << 2;
+                ords[b + 0] = f32_to_ord(v.x);
+                ords[b + 1] = f32_to_ord(v.y);
+                ords[b + 2] = f32_to_ord(v.z);
+                ords[b + 3] = f32_to_ord(v.w);
+            }
+            for (uint32_t i = (n4 << 2) + tid; i < seq_len; i += blockDim.x) ords[i] = f32_to_ord(st[i]);
+        } else {
+            for (uint32_t i = tid; i < seq_len; i += blockDim.x) ords[i] = f32_to_ord(st[i]);
         }
-        for (uint32_t i = (n4 << 2) + tid; i < seq_len; i += blockDim.x) ords[i] = f32_to_ord(st[i]);
         __syncthreads();
         if (tid == 0u) { ctr[0] = 0u; ctr[1] = top_k; }
         __syncthreads();
