@@ -480,8 +480,9 @@ struct Tp2Runner {
                                  cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         }
 
-        // Init P2P AllReduce context (sized for T=512 x E=3072 = 6 MiB/slot x 2 slots = 12 MiB/GPU)
-        if (!p2p.init(r[0].gpu_id, r[1].gpu_id, (size_t)kTpBatchT * (size_t)std::max(E, Q_DIM), err)) return false;
+        // Init P2P AllReduce context: largest payload is T*E (all-reduces), T*LD is smaller.
+        // 1024 x 3072 floats = 12 MiB/slot x 2 slots = 24 MiB/GPU (issue #160).
+        if (!p2p.init(r[0].gpu_id, r[1].gpu_id, (size_t)kTpBatchT * (size_t)std::max(E, LD), err)) return false;
         for (int i = 0; i < 2; ++i) {
             if (cudaHostAlloc(&h_emb_pin[i], (size_t)kTpBatchT * E * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess) {
                 err = "TP2 pinned emb alloc failed"; return false;
@@ -1004,9 +1005,9 @@ struct Tp2Runner {
     bool allreduce_fp32(float* b0, float* b1, int n_floats, bool use_spin, int slot, std::string& err) {
         if (use_spin) {
             cudaSetDevice(r[0].gpu_id);
-            p2p.launch_spin_wait(0, b0, n_floats, r[0].stream, slot);
+            if (!p2p.launch_spin_wait(0, b0, n_floats, r[0].stream, slot, err)) return false;
             cudaSetDevice(r[1].gpu_id);
-            p2p.launch_spin_wait(1, b1, n_floats, r[1].stream, slot);
+            if (!p2p.launch_spin_wait(1, b1, n_floats, r[1].stream, slot, err)) return false;
             return true;
         }
         return p2p.allreduce_peer_async(b0, b1, n_floats, slot,
@@ -1207,7 +1208,7 @@ struct Tp2Runner {
                     if (!linear_rank_from_f16(rk, x.d_u, aw[rk]->wo, T, E, Q_DIM / 2, err)) return false;
                 }
                 cudaSetDevice(x.gpu_id);
-                p2p.launch_spin_wait(rk, x.d_u, T * E, x.stream, 0);
+                if (!p2p.launch_spin_wait(rk, x.d_u, T * E, x.stream, 0, err)) return false;
             }
             return true;
         }
@@ -1327,7 +1328,7 @@ struct Tp2Runner {
             }
             if (use_spin) {
                 cudaSetDevice(x.gpu_id);
-                p2p.launch_spin_wait(rk, x.d_routed_lat, T * LD, x.stream, 0);
+                if (!p2p.launch_spin_wait(rk, x.d_routed_lat, T * LD, x.stream, 0, err)) return false;
             }
         }
 
@@ -1370,7 +1371,7 @@ struct Tp2Runner {
             if (st != CUBLAS_STATUS_SUCCESS) { err = "TP2 up_proj cublasGemmEx failed"; return false; }
             if (use_spin) {
                 cudaSetDevice(x.gpu_id);
-                p2p.launch_spin_wait(rk, x.d_u2, T * E, x.stream, 1);
+                if (!p2p.launch_spin_wait(rk, x.d_u2, T * E, x.stream, 1, err)) return false;
             }
         }
         if (!use_spin) {
@@ -1659,7 +1660,7 @@ struct Tp2Runner {
                             x.d_gdp_on, x.d_gdp_o, x.d_gate, g.o_norm, (uint32_t)T, (uint32_t)QKH_loc, grp_sz, cfg.norm_eps);
                         if (!linear_rank(rk, x.d_u, g.wo, x.d_gdp_on, T, E, V_DIM_loc, err)) return false;
                         cudaSetDevice(x.gpu_id);
-                        p2p.launch_spin_wait(rk, x.d_u, T * E, x.stream, 0);
+                        if (!p2p.launch_spin_wait(rk, x.d_u, T * E, x.stream, 0, err)) return false;
                     } else {
                         if (!run_mqa_splitkv(bs.attn_idx, r[0].blocks[bi].mqa, r[1].blocks[bi].mqa,
                                              T, pos0, use_d_pos, true, err, rk)) return false;
@@ -1699,7 +1700,7 @@ struct Tp2Runner {
                     if (!linear_rank(rk, x.d_ffn_h, f.w1, x.d_sx, T, FD_loc, E, err)) return false;
                     if (!sqrelu_linear_rank(rk, x.d_u2, f.w2, x.d_ffn_h, T, E, FD_loc, err)) return false;
                     cudaSetDevice(x.gpu_id);
-                    p2p.launch_spin_wait(rk, x.d_u2, T * E, x.stream, 1);
+                    if (!p2p.launch_spin_wait(rk, x.d_u2, T * E, x.stream, 1, err)) return false;
                 }
                 if (bs.ffn != 0) {
                     cudaSetDevice(x.gpu_id);

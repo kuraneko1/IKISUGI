@@ -353,12 +353,25 @@ struct P2PAllReduceCtx {
         return true;
     }
 
+    bool check_capacity(int n_floats, const char* op, std::string& err) const {
+        if (n_floats < 0 || (size_t)n_floats > cap_floats) {
+            err = std::string("TP2 P2P ") + op + " payload " + std::to_string(n_floats) +
+                  " floats exceeds d_recv capacity " + std::to_string(cap_floats) +
+                  " (sized for T*max(E,LD)) (issue #160)";
+            return false;
+        }
+        return true;
+    }
+
     // Decode (T <= 8): zero-copy P2P spin-wait exact FP32 AllReduce (CUDA Graph safe!)
-    void launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream, int slot = 0) const {
+    bool launch_spin_wait(int rank, float* local_buf, int n_floats, cudaStream_t stream,
+                          int slot, std::string& err) const {
+        if (!check_capacity(n_floats, "allreduce", err)) return false;
         kernels::p2p_allreduce_fp32_kernel<<<1u, 256u, 0, stream>>>(
             local_buf, d_recv[rank][slot], d_recv[rank ^ 1][slot],
             d_flag[rank], d_flag[rank ^ 1], d_seq[rank],
             d_done[rank], d_done[rank ^ 1], n_floats);
+        return true;
     }
 
     // Signals the peer (on its GPU) that this rank finished consuming its previous P2P exchange.
@@ -370,6 +383,7 @@ struct P2PAllReduceCtx {
     bool start_peer_copy(float* buf0, float* buf1, int n_floats, int slot,
                          cudaStream_t st0, cudaStream_t st1,
                          cudaStream_t cp0, cudaStream_t cp1, std::string& err) const {
+        if (!check_capacity(n_floats, "peer copy", err)) return false;
         const size_t bytes = (size_t)n_floats * sizeof(float);
         cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
@@ -390,6 +404,7 @@ struct P2PAllReduceCtx {
 
     bool finish_peer_add(float* buf0, float* buf1, int n_floats, int slot,
                          cudaStream_t st0, cudaStream_t st1, std::string& err) const {
+        if (!check_capacity(n_floats, "peer add", err)) return false;
         const uint32_t blk = (uint32_t)(((n_floats >> 2) + 255) / 256);
         cudaError_t ce;
         ce = cudaSetDevice(gpu[0]); if (ce != cudaSuccess) { err = cudaGetErrorString(ce); return false; }
