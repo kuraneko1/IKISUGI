@@ -8,11 +8,16 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -90,6 +95,7 @@ inline bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         sent += (size_t)n;
     }
@@ -105,9 +111,7 @@ inline void send_http_response(int fd, int code, const char* status, const char*
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: " << ctype << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
@@ -139,8 +143,18 @@ inline bool serve_static_file(int fd, const std::string& webui_dir, const std::s
     if (qpos != std::string::npos) rel = rel.substr(0, qpos);
     if (rel == "/" || rel.empty()) rel = "/index.html";
     if (rel.rfind("/web/", 0) == 0) rel = rel.substr(4);
-    if (rel.find("..") != std::string::npos) return false;
+    if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+        rel.find('\0') != std::string::npos) return false;
     std::string full = webui_dir + rel;
+    char real_web[4096], real_full[4096];
+    if (!::realpath(webui_dir.c_str(), real_web) || !::realpath(full.c_str(), real_full)) return false;
+    std::string web_root(real_web);
+    if (!web_root.empty() && web_root.back() == '/') web_root.pop_back();
+    std::string full_real(real_full);
+    if (full_real.compare(0, web_root.size(), web_root) != 0 ||
+        (full_real.size() > web_root.size() && full_real[web_root.size()] != '/')) {
+        return false;
+    }
     struct stat st{};
     if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
     std::ifstream ifs(full, std::ios::binary);
@@ -172,9 +186,11 @@ inline std::string strip_think_blocks(const std::string& s) {
 inline std::string format_mistral_chat_prompt(const JsonVal& messages,
                                               const std::string& reasoning_effort,
                                               bool strip_hist_think,
-                                              std::string& out_image_data_uri) {
+                                              std::string& out_image_data_uri,
+                                              int* out_image_count = nullptr) {
     std::string prompt;
     out_image_data_uri.clear();
+    if (out_image_count) *out_image_count = 0;
     if (messages.type != JsonVal::J_ARR) return prompt;
 
     auto extract_content = [&](const JsonVal& c, bool capture_image) -> std::string {
@@ -188,7 +204,10 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
                     txt += part["text"].as_str();
                 } else if (capture_image && ptype == "image_url") {
                     std::string url = part["image_url"]["url"].as_str();
-                    if (!url.empty()) out_image_data_uri = url;
+                    if (!url.empty()) {
+                        out_image_data_uri = url;
+                        if (out_image_count) ++(*out_image_count);
+                    }
                 }
             }
             return txt;
@@ -225,54 +244,104 @@ inline std::string format_mistral_chat_prompt(const JsonVal& messages,
 }
 
 inline bool save_data_uri_to_tmp(const std::string& uri, std::string& out_path) {
-    static std::atomic<uint64_t> counter{0};
     auto comma = uri.find(',');
-    if (uri.rfind("data:", 0) == 0 && comma != std::string::npos) {
-        std::string raw = base64_decode_bytes(uri.substr(comma + 1));
-        if (raw.empty()) return false;
-        out_path = "/tmp/m5_webui_img_" + std::to_string(++counter) + ".img";
-        std::ofstream ofs(out_path, std::ios::binary);
-        if (!ofs) return false;
-        ofs.write(raw.data(), (std::streamsize)raw.size());
-        return ofs.good();
+    if (uri.rfind("data:", 0) != 0 || comma == std::string::npos || comma < 12) return false;
+    std::string meta = uri.substr(5, comma - 5);
+    if (meta.rfind("image/", 0) != 0 || meta.size() < 7 ||
+        meta.compare(meta.size() - 7, 7, ";base64") != 0) return false;
+    std::string raw = base64_decode_bytes(uri.substr(comma + 1));
+    if (raw.empty()) return false;
+    char path_tmpl[] = "/tmp/m5_webui_img_XXXXXX";
+    int fd = ::mkstemp(path_tmpl);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < raw.size()) {
+        ssize_t n = ::write(fd, raw.data() + off, raw.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(path_tmpl);
+            return false;
+        }
+        off += (size_t)n;
     }
-    return false;
-}
-
-// Return number of trailing bytes in s[0..n) that form an incomplete multi-byte UTF-8 sequence (0..3).
-// Invalid lead/orphan continuation bytes return 0 so they are flushed rather than hanging the stream.
-inline size_t utf8_incomplete_tail(const std::string& s, size_t n) {
-    if (n == 0) return 0;
-    size_t back = 0;
-    while (back < n && back < 3 && (static_cast<unsigned char>(s[n - 1 - back]) & 0xC0u) == 0x80u) {
-        ++back;
+    if (::close(fd) != 0) {
+        ::unlink(path_tmpl);
+        return false;
     }
-    if (back == n) return 0; // only orphan continuation bytes
-    unsigned char lead = static_cast<unsigned char>(s[n - 1 - back]);
-    size_t expected = 1;
-    if ((lead & 0x80u) == 0x00u) expected = 1;
-    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
-    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
-    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
-    else return 0; // invalid lead byte -> do not hold
-    size_t have = back + 1;
-    return (have < expected) ? have : 0;
+    out_path = path_tmpl;
+    return true;
 }
 
 // Streaming [THINK] ... [/THINK] splitter for OpenAI SSE delta.reasoning_content vs delta.content.
-// Also buffers incomplete UTF-8 tail bytes so multi-byte characters (e.g. emoji) are never split across chunks.
 struct ThinkStreamSplitter {
     bool in_think = false;
     std::string pending;
 
+    // Length of the prefix of s that is not a truncated trailing UTF-8 sequence.
+    static size_t complete_utf8_len(const std::string& s) {
+        size_t i = 0, last = 0;
+        const size_t n = s.size();
+        while (i < n) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x80) { ++i; last = i; continue; }
+            int need = 0;
+            if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            else { ++i; last = i; continue; } // invalid lead; sanitize later
+            if (i + (size_t)need > n) break;
+            bool ok = true;
+            for (int k = 1; k < need; ++k) {
+                if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
+            }
+            if (!ok) { ++i; last = i; continue; }
+            i += (size_t)need;
+            last = i;
+        }
+        return last;
+    }
+
+    // Replace malformed UTF-8 bytes with U+FFFD so SSE JSON stays valid text.
+    static std::string sanitize_utf8(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        size_t i = 0;
+        const size_t n = s.size();
+        while (i < n) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x80) { out.push_back((char)c); ++i; continue; }
+            int need = 0;
+            if ((c & 0xE0) == 0xC0) need = 2;
+            else if ((c & 0xF0) == 0xE0) need = 3;
+            else if ((c & 0xF8) == 0xF0) need = 4;
+            bool ok = need > 0 && i + (size_t)need <= n;
+            if (ok) {
+                for (int k = 1; k < need; ++k) {
+                    if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
+                }
+            }
+            if (ok && need == 2 && c < 0xC2) ok = false; // overlong
+            if (ok) { out.append(s, i, (size_t)need); i += (size_t)need; }
+            else { out += "\xEF\xBF\xBD"; ++i; }
+        }
+        return out;
+    }
+
     template <typename EmitFn>
     void feed(const std::string& piece, EmitFn&& emit) {
         pending += piece;
+        const size_t complete = complete_utf8_len(pending);
+        std::string tail;
+        if (complete < pending.size()) {
+            tail = pending.substr(complete);
+            pending.erase(complete);
+        }
         while (!pending.empty()) {
             if (!in_think) {
                 size_t p = pending.find("[THINK]");
                 if (p != std::string::npos) {
-                    if (p > 0) emit(false, pending.substr(0, p));
+                    if (p > 0) emit(false, sanitize_utf8(pending.substr(0, p)));
                     pending.erase(0, p + 7);
                     in_think = true;
                     continue;
@@ -283,17 +352,15 @@ struct ThinkStreamSplitter {
                 for (size_t k = std::min<size_t>(6, pending.size()); k > 0; --k) {
                     if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
                 }
-                size_t emit_len = pending.size() - hold;
-                if (hold == 0) emit_len -= utf8_incomplete_tail(pending, emit_len);
-                if (emit_len > 0) {
-                    emit(false, pending.substr(0, emit_len));
-                    pending.erase(0, emit_len);
+                if (pending.size() > hold) {
+                    emit(false, sanitize_utf8(pending.substr(0, pending.size() - hold)));
+                    pending.erase(0, pending.size() - hold);
                 }
                 break;
             } else {
                 size_t p = pending.find("[/THINK]");
                 if (p != std::string::npos) {
-                    if (p > 0) emit(true, pending.substr(0, p));
+                    if (p > 0) emit(true, sanitize_utf8(pending.substr(0, p)));
                     pending.erase(0, p + 8);
                     in_think = false;
                     continue;
@@ -303,21 +370,20 @@ struct ThinkStreamSplitter {
                 for (size_t k = std::min<size_t>(7, pending.size()); k > 0; --k) {
                     if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
                 }
-                size_t emit_len = pending.size() - hold;
-                if (hold == 0) emit_len -= utf8_incomplete_tail(pending, emit_len);
-                if (emit_len > 0) {
-                    emit(true, pending.substr(0, emit_len));
-                    pending.erase(0, emit_len);
+                if (pending.size() > hold) {
+                    emit(true, sanitize_utf8(pending.substr(0, pending.size() - hold)));
+                    pending.erase(0, pending.size() - hold);
                 }
                 break;
             }
         }
+        pending += tail;
     }
 
     template <typename EmitFn>
     void flush(EmitFn&& emit) {
         if (!pending.empty()) {
-            emit(in_think, pending);
+            emit(in_think, sanitize_utf8(pending));
             pending.clear();
         }
     }
@@ -333,8 +399,23 @@ inline int run_http_server(Mistral5Engine& engine,
                            bool vision_enabled,
                            bool mtp_enabled,
                            int max_ctx,
-                           const std::string& webui_dir) {
+                           const std::string& webui_dir,
+                           const std::string& bind_host = "") {
     ::signal(SIGPIPE, SIG_IGN);
+    if (port <= 0 || port > 65535) {
+        std::fprintf(stderr, "[mistral5] invalid port %d (expected 1..65535)\n", port);
+        return 1;
+    }
+    std::string host = bind_host;
+    if (host.empty()) {
+        const char* env_host = std::getenv("MISTRAL5_HOST");
+        host = (env_host && *env_host) ? std::string(env_host) : std::string("127.0.0.1");
+    }
+    in_addr bind_addr{};
+    if (::inet_pton(AF_INET, host.c_str(), &bind_addr) != 1) {
+        std::fprintf(stderr, "[mistral5] invalid IPv4 bind address '%s' (use 127.0.0.1 or 0.0.0.0)\n", host.c_str());
+        return 1;
+    }
 
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { std::perror("socket"); return 1; }
@@ -343,7 +424,7 @@ inline int run_http_server(Mistral5Engine& engine,
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr = bind_addr;
     addr.sin_port = htons((uint16_t)port);
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         std::perror("bind");
@@ -357,54 +438,129 @@ inline int run_http_server(Mistral5Engine& engine,
     }
 
     std::fprintf(stderr,
-        "[mistral5] WebUI & OpenAI API server listening on http://0.0.0.0:%d "
+        "[mistral5] WebUI & OpenAI API server listening on http://%s:%d "
         "(temp=%.2f top_p=%.2f min_p=%.3f mtp=%s depth=%d vision=%s webui='%s')\n",
-        port, default_temp, default_top_p, default_min_p,
+        host.c_str(), port, default_temp, default_top_p, default_min_p,
         mtp_enabled ? "on" : "off", default_mtp_depth,
         vision_enabled ? "on" : "off", webui_dir.c_str());
+    if (host != "127.0.0.1" && host != "::1") {
+        std::fprintf(stderr, "[mistral5] WARNING: server is bound to %s without authentication\n", host.c_str());
+    }
 
     std::mutex eng_mu;
     std::mutex settings_mu;
     std::string saved_settings = "{}";
     std::atomic<bool> is_generating{false};
+    std::atomic<int> active_conns{0};
+    constexpr int kMaxConns = 64;
+    constexpr size_t kMaxHeader = 64u * 1024u;
+    constexpr size_t kMaxBody = 32u * 1024u * 1024u;
 
     auto handle_client = [&](int fd) {
+        auto close_fd = [&]() {
+            ::close(fd);
+            active_conns.fetch_sub(1, std::memory_order_relaxed);
+        };
+        timeval rtv{30, 0}, stv{30, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+
         std::string req;
         char buf[4096];
         size_t header_end = std::string::npos;
         size_t content_len = 0;
+        bool too_large = false;
+        bool bad_req = false;
         while (true) {
             ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             req.append(buf, (size_t)n);
             if (header_end == std::string::npos) {
                 header_end = req.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    std::string hdr = req.substr(0, header_end);
-                    for (char& c : hdr) c = (char)std::tolower((unsigned char)c);
-                    auto pos = hdr.find("content-length:");
-                    if (pos != std::string::npos) {
-                        content_len = (size_t)std::strtoull(hdr.c_str() + pos + 15, nullptr, 10);
+                if (header_end == std::string::npos) {
+                    if (req.size() > kMaxHeader) { too_large = true; break; }
+                    continue;
+                }
+                if (header_end > kMaxHeader) { too_large = true; break; }
+                bool cl_bad = false;
+                size_t p = 0;
+                while (p < header_end) {
+                    size_t eol = req.find("\r\n", p);
+                    if (eol == std::string::npos || eol > header_end) eol = header_end;
+                    std::string line = req.substr(p, eol - p);
+                    p = eol + 2;
+                    auto colon = line.find(':');
+                    if (colon == std::string::npos) continue;
+                    std::string hname = line.substr(0, colon);
+                    for (char& c : hname) c = (char)std::tolower((unsigned char)c);
+                    std::string hval = line.substr(colon + 1);
+                    if (hname == "content-length") {
+                        size_t a = hval.find_first_not_of(" \t");
+                        size_t b = hval.find_last_not_of(" \t");
+                        if (a == std::string::npos) { cl_bad = true; break; }
+                        hval = hval.substr(a, b - a + 1);
+                        if (hval.find_first_not_of("0123456789") != std::string::npos) { cl_bad = true; break; }
+                        errno = 0;
+                        char* endp = nullptr;
+                        unsigned long long v = std::strtoull(hval.c_str(), &endp, 10);
+                        if (errno != 0 || !endp || *endp != '\0') { cl_bad = true; break; }
+                        if (v > (unsigned long long)kMaxBody) { too_large = true; break; }
+                        content_len = (size_t)v;
+                    } else if (hname == "transfer-encoding") {
+                        for (char& c : hval) c = (char)std::tolower((unsigned char)c);
+                        if (hval.find("chunked") != std::string::npos) { bad_req = true; break; }
                     }
                 }
+                if (too_large || bad_req) break;
+                if (cl_bad) { bad_req = true; break; }
             }
-            if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) break;
-            if (req.size() > (32u << 20)) break; // allow up to 32 MB for base64 images
+            if (header_end != std::string::npos) {
+                const size_t total_need = header_end + 4 + content_len;
+                if (req.size() >= total_need) break;
+                if (req.size() > total_need + 64u * 1024u) break;
+                if (req.size() > kMaxHeader + 4 + kMaxBody) { too_large = true; break; }
+            }
         }
-        if (header_end == std::string::npos) { ::close(fd); return; }
+        if (too_large) {
+            send_http_response(fd, 413, "Payload Too Large", "application/json",
+                               "{\"error\":{\"message\":\"request too large\"}}");
+            close_fd();
+            return;
+        }
+        if (bad_req) {
+            send_http_response(fd, 400, "Bad Request", "application/json",
+                               "{\"error\":{\"message\":\"invalid request headers\"}}");
+            close_fd();
+            return;
+        }
+        if (header_end == std::string::npos) { close_fd(); return; }
+        if (req.size() < header_end + 4 + content_len) {
+            send_http_response(fd, 400, "Bad Request", "application/json",
+                               "{\"error\":{\"message\":\"truncated request body\"}}");
+            close_fd();
+            return;
+        }
 
         std::string first_line = req.substr(0, req.find("\r\n"));
         std::istringstream iss(first_line);
         std::string method, raw_path;
         iss >> method >> raw_path;
+        if (method.empty() || raw_path.empty()) {
+            send_http_response(fd, 400, "Bad Request", "application/json",
+                               "{\"error\":{\"message\":\"invalid request line\"}}");
+            close_fd();
+            return;
+        }
         std::string path = raw_path;
         auto qpos = path.find('?');
         if (qpos != std::string::npos) path = path.substr(0, qpos);
-        std::string body = req.substr(header_end + 4, std::min(content_len, req.size() - (header_end + 4)));
+        std::string body = req.substr(header_end + 4, content_len);
+        const long long created = (long long)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
         if (method == "OPTIONS") {
             send_http_response(fd, 204, "No Content", "text/plain", "");
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "GET" && (path == "/health" || path == "/v1/health")) {
@@ -415,31 +571,45 @@ inline int run_http_server(Mistral5Engine& engine,
                 vision_enabled ? "true" : "false", max_ctx,
                 mtp_enabled ? "true" : "false", default_mtp_depth);
             send_http_response(fd, 200, "OK", "application/json", jbuf);
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "GET" && (path == "/v1/models" || path == "/models")) {
-            send_http_response(fd, 200, "OK", "application/json",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"NemoChonk-95B-A7B (Mistral 5)\",\"object\":\"model\"}]}");
-            ::close(fd);
+            std::string resp = "{\"object\":\"list\",\"data\":[{\"id\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                               "\"object\":\"model\",\"created\":" + std::to_string(created) +
+                               ",\"owned_by\":\"mistral\"}]}";
+            send_http_response(fd, 200, "OK", "application/json", resp);
+            close_fd();
             return;
         }
         if (method == "GET" && path == "/mcp") {
             send_http_response(fd, 200, "OK", "application/json", "{\"servers\":[],\"tools\":0}");
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "GET" && path == "/settings") {
-            std::lock_guard<std::mutex> lk(settings_mu);
-            send_http_response(fd, 200, "OK", "application/json", saved_settings);
-            ::close(fd);
+            std::string out;
+            { std::lock_guard<std::mutex> lk(settings_mu); out = saved_settings; }
+            send_http_response(fd, 200, "OK", "application/json", out);
+            close_fd();
             return;
         }
         if (method == "POST" && path == "/settings") {
-            std::lock_guard<std::mutex> lk(settings_mu);
-            if (!body.empty()) saved_settings = body;
-            send_http_response(fd, 200, "OK", "application/json", saved_settings);
-            ::close(fd);
+            JsonVal sj;
+            if (!parse_json_string(body, sj) || sj.type != JsonVal::J_OBJ) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                                   "{\"error\":{\"message\":\"settings body must be a JSON object\"}}");
+                close_fd();
+                return;
+            }
+            std::string out;
+            {
+                std::lock_guard<std::mutex> lk(settings_mu);
+                saved_settings = body;
+                out = saved_settings;
+            }
+            send_http_response(fd, 200, "OK", "application/json", out);
+            close_fd();
             return;
         }
         if (method == "GET" && path == "/metrics") {
@@ -458,7 +628,7 @@ inline int run_http_server(Mistral5Engine& engine,
                 "\"series\":{\"tok_s\":[%.2f,%.2f]},\"requests\":[]}",
                 st, dtps, ptps, engine.current_pos(), max_ctx, vram_gb, hit, dtps, dtps);
             send_http_response(fd, 200, "OK", "application/json", jbuf);
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "GET" && path == "/api/stats") {
@@ -472,29 +642,38 @@ inline int run_http_server(Mistral5Engine& engine,
                 "{\"decode_tps\":%.2f,\"hit_pct\":%.1f,\"pos\":%d,\"max_ctx\":%d,\"mtp_accept_pct\":%.1f}",
                 dtps, hit, engine.current_pos(), max_ctx, acc);
             send_http_response(fd, 200, "OK", "application/json", jbuf);
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "POST" && path == "/api/stop") {
             engine.request_stop();
             send_http_response(fd, 200, "OK", "application/json", "{\"ok\":true}");
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "POST" && path == "/api/rebalance") {
-            std::lock_guard<std::mutex> lk(eng_mu);
-            int swaps = engine.rebalance_expert_cache();
+            int swaps = 0;
+            {
+                std::lock_guard<std::mutex> lk(eng_mu);
+                swaps = engine.rebalance_expert_cache();
+            }
             send_http_response(fd, 200, "OK", "application/json",
                 "{\"swaps\":" + std::to_string(swaps) + "}");
-            ::close(fd);
+            close_fd();
             return;
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             JsonVal j;
-            if (!parse_json_string(body, j)) {
+            if (!parse_json_string(body, j) || j.type != JsonVal::J_OBJ) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"invalid JSON\"}}");
-                ::close(fd);
+                close_fd();
+                return;
+            }
+            if (j["messages"].type != JsonVal::J_ARR) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"messages must be an array\"}}");
+                close_fd();
                 return;
             }
             GenerateParams gp;
@@ -502,9 +681,15 @@ inline int run_http_server(Mistral5Engine& engine,
             gp.top_p = j.has("top_p") ? j["top_p"].as_float(default_top_p) : default_top_p;
             gp.min_p = j.has("min_p") ? j["min_p"].as_float(default_min_p) : default_min_p;
             gp.top_k = j.has("top_k") ? j["top_k"].as_int(default_top_k) : default_top_k;
-            gp.max_tokens = j.has("max_tokens") ? j["max_tokens"].as_int(2048) : 2048;
+            gp.max_tokens = j.has("max_completion_tokens") ? j["max_completion_tokens"].as_int(2048)
+                          : (j.has("max_tokens") ? j["max_tokens"].as_int(2048) : 2048);
             if (gp.max_tokens <= 0) gp.max_tokens = 2048;
-            gp.seed = j.has("seed") ? (uint64_t)j["seed"].as_int(42)
+            if (gp.max_tokens > max_ctx) gp.max_tokens = max_ctx;
+            if (gp.temperature < 0.0f) gp.temperature = 0.0f;
+            if (!(gp.top_p > 0.0f && gp.top_p <= 1.0f)) gp.top_p = 1.0f;
+            if (!(gp.min_p >= 0.0f && gp.min_p < 1.0f)) gp.min_p = 0.0f;
+            if (gp.top_k < 0) gp.top_k = 0;
+            gp.seed = j.has("seed") ? (uint64_t)j["seed"].as_i64(42)
                                     : (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
             gp.mtp_depth = default_mtp_depth;
             gp.use_mtp = mtp_enabled;
@@ -513,9 +698,35 @@ inline int run_http_server(Mistral5Engine& engine,
             bool strip_hist_think = j.has("strip_think") ? j["strip_think"].as_bool(true) : true;
 
             std::string img_uri;
-            std::string prompt = format_mistral_chat_prompt(j["messages"], reasoning_effort, strip_hist_think, img_uri);
+            int img_count = 0;
+            std::string prompt = format_mistral_chat_prompt(j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count);
+            if (img_count > 1) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"only one image per request is supported\"}}");
+                close_fd();
+                return;
+            }
+            if (!img_uri.empty() && !vision_enabled) {
+                send_http_response(fd, 400, "Bad Request", "application/json",
+                    "{\"error\":{\"message\":\"vision is disabled for this server\"}}");
+                close_fd();
+                return;
+            }
             std::string img_tmp_path;
-            bool has_img = !img_uri.empty() && vision_enabled && save_data_uri_to_tmp(img_uri, img_tmp_path);
+            bool has_img = false;
+            if (!img_uri.empty()) {
+                if (!save_data_uri_to_tmp(img_uri, img_tmp_path)) {
+                    send_http_response(fd, 400, "Bad Request", "application/json",
+                        "{\"error\":{\"message\":\"invalid or unsupported image data URI\"}}");
+                    close_fd();
+                    return;
+                }
+                has_img = true;
+            }
+            auto cleanup_img = [&]() {
+                if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
+            };
+            const int prompt_tokens = (int)engine.encode(prompt, true).size();
 
             std::lock_guard<std::mutex> lk(eng_mu);
             if (has_img) engine.reset();
@@ -527,77 +738,117 @@ inline int run_http_server(Mistral5Engine& engine,
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream; charset=utf-8\r\n"
                     "Cache-Control: no-cache\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
-                send_str(fd, hdr);
-
-                ThinkStreamSplitter splitter;
+                bool send_failed = !send_str(fd, hdr);
+                bool ok = true;
                 int comp_toks = 0;
+                std::string err;
+                if (!send_failed) {
+                    std::string first =
+                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_str(fd, first)) send_failed = true;
+                }
+                ThinkStreamSplitter splitter;
                 auto emit_delta = [&](bool is_think, const std::string& text) {
-                    if (text.empty()) return;
+                    if (text.empty() || send_failed) return;
                     std::string field = is_think ? "reasoning_content" : "content";
                     std::string chunk =
-                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\","
-                        "\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"delta\":{\"" +
+                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                        "\"choices\":[{\"index\":0,\"delta\":{\"" +
                         field + "\":\"" + json_escape(text) + "\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(fd, chunk)) engine.request_stop();
+                    if (!send_str(fd, chunk)) { send_failed = true; engine.request_stop(); }
                 };
-
-                std::string err;
                 auto cb = [&](int32_t, const std::string& piece) {
                     ++comp_toks;
-                    splitter.feed(piece, emit_delta);
+                    if (!send_failed) splitter.feed(piece, emit_delta);
                 };
                 if (has_img) {
-                    engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
+                    ok = engine.generate_with_image(prompt, img_tmp_path, gp, cb, err);
                 } else {
-                    engine.generate(prompt, gp, cb, err);
+                    ok = engine.generate(prompt, gp, cb, err);
                 }
-                splitter.flush(emit_delta);
-                if (!img_tmp_path.empty()) ::unlink(img_tmp_path.c_str());
-
-                std::string fin =
-                    "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\","
-                    "\"model\":\"NemoChonk-95B-A7B (Mistral 5)\",\"choices\":[{\"index\":0,\"delta\":{},"
-                    "\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":" +
-                    std::to_string(comp_toks) + "}}\n\ndata: [DONE]\n\n";
-                send_str(fd, fin);
+                if (!send_failed) splitter.flush(emit_delta);
+                cleanup_img();
+                if (!ok) {
+                    if (!send_failed) {
+                        std::string ev = "data: {\"error\":{\"message\":\"" + json_escape(err) + "\"}}\n\n";
+                        send_str(fd, ev);
+                    }
+                } else if (!send_failed) {
+                    const char* finish = (comp_toks >= gp.max_tokens) ? "length" : "stop";
+                    const int total_toks = prompt_tokens + comp_toks;
+                    std::string fin =
+                        "data: {\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + std::string(finish) +
+                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
+                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}\n\ndata: [DONE]\n\n";
+                    send_str(fd, fin);
+                }
             } else {
                 std::string acc, err;
+                int comp_toks = 0;
                 bool ok = has_img
-                    ? engine.generate_with_image(prompt, img_tmp_path, gp, [&](int32_t, const std::string& p) { acc += p; }, err)
-                    : engine.generate(prompt, gp, [&](int32_t, const std::string& p) { acc += p; }, err);
-                if (!img_tmp_path.empty()) ::unlink(img_tmp_path.c_str());
+                    ? engine.generate_with_image(prompt, img_tmp_path, gp,
+                                                 [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err)
+                    : engine.generate(prompt, gp,
+                                      [&](int32_t, const std::string& p) { ++comp_toks; acc += p; }, err);
+                cleanup_img();
                 if (!ok) {
                     send_http_response(fd, 500, "Internal Server Error", "application/json",
                         "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
                 } else {
+                    const char* finish = (comp_toks >= gp.max_tokens) ? "length" : "stop";
+                    const int total_toks = prompt_tokens + comp_toks;
                     std::string resp =
-                        "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\","
-                        "\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
+                        "{\"id\":\"chatcmpl-m5\",\"object\":\"chat.completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"NemoChonk-95B-A7B (Mistral 5)\","
                         "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-                        json_escape(acc) + "\"},\"finish_reason\":\"stop\"}]}";
+                        json_escape(acc) + "\"},\"finish_reason\":\"" + std::string(finish) +
+                        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                        ",\"completion_tokens\":" + std::to_string(comp_toks) +
+                        ",\"total_tokens\":" + std::to_string(total_toks) + "}}";
                     send_http_response(fd, 200, "OK", "application/json", resp);
                 }
             }
             is_generating.store(false);
-            ::close(fd);
+            close_fd();
             return;
         }
 
         if (method == "GET" && serve_static_file(fd, webui_dir, raw_path)) {
-            ::close(fd);
+            close_fd();
             return;
         }
 
         send_http_response(fd, 404, "Not Found", "application/json", "{\"error\":{\"message\":\"Not Found\"}}");
-        ::close(fd);
+        close_fd();
     };
 
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) continue;
-        std::thread(handle_client, cfd).detach();
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        if (active_conns.load(std::memory_order_relaxed) >= kMaxConns) {
+            send_http_response(cfd, 503, "Service Unavailable", "application/json",
+                               "{\"error\":{\"message\":\"too many connections\"}}");
+            ::close(cfd);
+            continue;
+        }
+        active_conns.fetch_add(1, std::memory_order_relaxed);
+        try {
+            std::thread(handle_client, cfd).detach();
+        } catch (...) {
+            active_conns.fetch_sub(1, std::memory_order_relaxed);
+            ::close(cfd);
+        }
     }
     ::close(srv);
     return 0;
