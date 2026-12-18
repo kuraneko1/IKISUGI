@@ -3463,6 +3463,9 @@ struct Mistral5Engine::Impl {
         }
         // Phase-Split tail backup only needed in single-GPU mode when experts overflow to Host RAM
         phase_backup_cap = (n_stages == 1 && ram_slots > 0) ? std::min(vram_slots / 3, 1200) : 0;
+        // Issue #45/#147: SOA layout for VRAM-resident MXFP4 experts. Decided before loading so
+        // the host packer can emit SOA bytes directly (RAM/CPU experts stay AOS).
+        mxfp4_soa_enabled = ((ram_slots == 0 || (n_stages == 2 && phase_backup_cap == 0)) && !opts.mxfp4_split_half);
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
         h_ram_experts.ensure((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
         h_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
@@ -3496,6 +3499,13 @@ struct Mistral5Engine::Impl {
         const int load_threads = std::max(1, cpu_pool->num_threads());
         int load_pp_seq[2] = {0, 0};
         bool load_pp_pending[2][2] = {{false, false}, {false, false}};
+        const uint64_t mxfp4_w1_blks = (uint64_t)FE * (uint64_t)(LD >> 5);
+        const uint64_t mxfp4_w2_blks = (uint64_t)LD * (uint64_t)(FE >> 5);
+        std::vector<std::unique_ptr<uint8_t[]>> gguf_soa_tmp;
+        if (use_gguf && mxfp4_soa_enabled && vram_slots > 0) {
+            gguf_soa_tmp.resize((size_t)load_threads);
+            for (auto& p : gguf_soa_tmp) p.reset(new uint8_t[expert_bytes]);
+        }
 
         auto load_moe_layer_experts = [&](int m, const std::string& lp) -> bool {
             const int stg = moe_stage[(size_t)m];
@@ -3565,10 +3575,21 @@ struct Mistral5Engine::Impl {
                         int e = e0 + i;
                         uint8_t* dst = h_dst + (size_t)i * expert_bytes;
                         if (use_gguf) {
-                            if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
+                            if (mxfp4_soa_enabled) {
+                                uint8_t* tmp = gguf_soa_tmp[(size_t)tid].get();
+                                if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, tmp)) {
+                                    io_ok.store(false);
+                                    return;
+                                }
+                                aos_to_soa_mxfp4_host(dst, tmp, mxfp4_w1_blks);
+                                aos_to_soa_mxfp4_host(dst + w1_bytes, tmp + w1_bytes, mxfp4_w2_blks);
+                            } else if (!gguf_reader.read_tensor(*ptrs[(size_t)e].gguf_packed, dst)) {
                                 io_ok.store(false);
                                 return;
                             }
+                        } else if (mxfp4_soa_enabled) {
+                            pack_mxfp4_matrix_soa(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
+                            pack_mxfp4_matrix_soa(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
                         } else {
                             pack_mxfp4_matrix(dst, ptrs[(size_t)e].w1, ptrs[(size_t)e].s1, FE, LD);
                             pack_mxfp4_matrix(dst + w1_bytes, ptrs[(size_t)e].w2, ptrs[(size_t)e].s2, LD, FE);
@@ -3640,41 +3661,9 @@ struct Mistral5Engine::Impl {
         if (use_gguf) gguf_reader.advise_dontneed();
         else st.advise_dontneed();
 
-        // Load-time GPU SOA repack (Issue #45): converts 17B AOS -> 16B-aligned uint4 quants + uint8_t scales (+0B VRAM, ~55ms!)
-        // Safe on 2-GPU even when ram_slots > 0 (e.g. 1M ctx where only MTP mi=28 spills to RAM):
-        // VRAM experts in d_expert_cache are repacked to SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync on all 28 main layers),
-        // while staged RAM experts (!is_staged == false) and CPU decode keep AOS format, and 2-GPU never rebalances or borrows tail slots.
-        mxfp4_soa_enabled = ((ram_slots == 0 || (n_stages == 2 && phase_backup_cap == 0)) && !opts.mxfp4_split_half);
-        if (mxfp4_soa_enabled) {
-            const uint64_t w1_blks = (uint64_t)FE * (uint64_t)(LD >> 5);
-            const uint64_t w2_blks = (uint64_t)LD * (uint64_t)(FE >> 5);
-            for (int s = 0; s < n_stages; ++s) {
-                if (!switch_stage(s, err)) return false;
-                const int n_slots = stages[s].vram_slots;
-                uint8_t* repack_buf = (d_pp_stage[0] != nullptr)
-                    ? d_pp_stage[0]
-                    : reinterpret_cast<uint8_t*>(d_moe_h_f16);
-                const int repack_batch = (d_pp_stage[0] != nullptr)
-                    ? kPpStageSlots
-                    : std::max(1, (int)(((size_t)kMaxHBatchRows * (size_t)FE * sizeof(__half)) / expert_bytes));
-                for (int sl = 0; sl < n_slots; sl += repack_batch) {
-                    const int cnt = std::min(repack_batch, n_slots - sl);
-                    for (int i = 0; i < cnt; ++i) {
-                        const uint8_t* src_e = d_expert_cache + (size_t)(sl + i) * expert_bytes;
-                        uint8_t* dst_e = repack_buf + (size_t)i * expert_bytes;
-                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w1_blks + 255ull) / 256ull), 256u, 0, stream>>>(
-                            dst_e, src_e, w1_blks);
-                        kernels::mxfp4_aos_to_soa_kernel<<<(uint32_t)((w2_blks + 255ull) / 256ull), 256u, 0, stream>>>(
-                            dst_e + w1_bytes, src_e + w1_bytes, w2_blks);
-                    }
-                    M5_CUDA_CHECK(cudaMemcpyAsync(
-                        d_expert_cache + (size_t)sl * expert_bytes, repack_buf,
-                        (size_t)cnt * expert_bytes, cudaMemcpyDeviceToDevice, stream));
-                }
-                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
-            }
-            if (!switch_stage(0, err)) return false;
-        }
+        // Load-time SOA (Issue #45) is emitted directly by the host packer above (#147):
+        // VRAM experts in d_expert_cache are already SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync),
+        // while staged RAM experts and CPU decode keep AOS format.
 
         // Upload residency table d_slot_of [n_moe_total * NE] to each stage.
         std::vector<int32_t> flat_slots((size_t)total_experts);

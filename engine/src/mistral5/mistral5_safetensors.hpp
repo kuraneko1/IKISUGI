@@ -744,4 +744,41 @@ inline void pack_mxfp4_matrix(uint8_t* dst,
     }
 }
 
+// Load-time SOA packing (Issue #147): same byte size/layout as pack_mxfp4_matrix followed by
+// mxfp4_aos_to_soa_kernel, but written directly during the host load pack (no AOS->SOA GPU
+// kernel + full D2D copy). Layout: [total_blocks * 16B nibble quads][total_blocks scales].
+inline void pack_mxfp4_matrix_soa(uint8_t* dst,
+                                  const uint8_t* w_nibbles,
+                                  const uint8_t* w_scales,
+                                  int rows,
+                                  int cols) {
+    const int n_blocks = cols / 32;
+    const int row_nib_bytes = cols / 2;
+    const uint64_t total_blocks = (uint64_t)rows * (uint64_t)n_blocks;
+    uint8_t* dst_q = dst;
+    uint8_t* dst_s = dst + total_blocks * 16ull;
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* rn = w_nibbles + (size_t)r * row_nib_bytes;
+        const uint8_t* rs = w_scales + (size_t)r * n_blocks;
+        for (int b = 0; b < n_blocks; ++b) {
+            const uint64_t bi = (uint64_t)r * (uint64_t)n_blocks + (uint64_t)b;
+            std::memcpy(dst_q + bi * 16ull, rn + (size_t)b * 16, 16);
+            dst_s[bi] = rs[b];
+        }
+    }
+}
+
+// Host-side equivalent of mxfp4_aos_to_soa_kernel (used for pre-packed GGUF experts).
+inline void aos_to_soa_mxfp4_host(uint8_t* dst,
+                                  const uint8_t* src,
+                                  uint64_t total_blocks) {
+    uint8_t* dst_q = dst;
+    uint8_t* dst_s = dst + total_blocks * 16ull;
+    for (uint64_t bi = 0; bi < total_blocks; ++bi) {
+        const uint8_t* blk = src + bi * 17ull;
+        dst_s[bi] = blk[0];
+        std::memcpy(dst_q + bi * 16ull, blk + 1, 16);
+    }
+}
+
 } // namespace strata::mistral5
