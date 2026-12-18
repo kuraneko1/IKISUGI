@@ -3710,12 +3710,34 @@ struct Mistral5Engine::Impl {
             for (int e = 0; e < NE; ++e) {
                 if (h_slot_of[(size_t)mi][(size_t)e] < 0) { all_vram = false; break; }
             }
-            if (all_vram) {
+            // This path builds every tile on the GPU with no host sync, so a tile list
+            // that could exceed a fixed d_moe_tiles array cannot be split mid-plan. Bound
+            // the worst-case tile counts from (n_pairs, NE, n_tiles) and fall back to the
+            // host-staged batcher below when the bound does not fit.
+            const int n_tiles_w1_chk = FE / 128;
+            const int n_tiles_w2_chk = LD / 128;
+            const int64_t m16_w1_ub = (int64_t)NE * n_tiles_w1_chk;
+            const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
+            const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
+            const int64_t m64_ub = (int64_t)(n_pairs / 64) + NE; // sum_e floor(c_e/64)+[rem>32] <= n_pairs/64+NE
+            bool use_m64 = (T >= 1024);
+            if (use_m64) {
+                const bool m64_fits = m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
+                    (int64_t)NE * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
+                    (int64_t)NE * n_tiles_w2_chk <= kMaxMoETiles / 2 &&
+                    m64_ub * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
+                    m64_ub * n_tiles_w2_chk <= kMaxMoETiles / 2;
+                if (!m64_fits) use_m64 = false;
+            }
+            const bool tile_capacity_ok = use_m64 ||
+                (m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
+                 m32_ub * n_tiles_w1_chk <= kMaxMoETiles &&
+                 m32_ub * n_tiles_w2_chk <= kMaxMoETiles);
+            if (all_vram && tile_capacity_ok) {
                 NvtxScope _nv_gpu_moe("MoE_GPU_ZeroSync");
                 add_hits((uint64_t)n_pairs, 0ull);
-                const int n_tiles_w1 = FE / 128;
-                const int n_tiles_w2 = LD / 128;
-                const bool use_m64 = (T >= 1024);
+                const int n_tiles_w1 = n_tiles_w1_chk;
+                const int n_tiles_w2 = n_tiles_w2_chk;
                 kernels::MoETile* tl_w1_64 = d_moe_tiles[1] + (kMaxMoETiles / 2);
                 kernels::MoETile* tl_w2_64 = d_moe_tiles[3] + (kMaxMoETiles / 2);
                 if (use_m64) {
