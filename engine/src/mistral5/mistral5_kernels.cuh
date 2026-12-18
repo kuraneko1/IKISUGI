@@ -2388,31 +2388,64 @@ __global__ void dsa_topk_smem_v2_kernel(int32_t* __restrict__ sel,
         return;
     }
 
-    // Fallback for rows longer than smem cache: original 4-pass global radix.
+    // Fallback for rows longer than smem cache: exact 32-bit ordinal radix over global scores.
     if (tid == 0u) { ctr[0] = 0u; ctr[1] = top_k; }
     __syncthreads();
-    for (int pass = 3; pass >= 0; --pass) {
-        const uint32_t shift = (uint32_t)pass * 8u;
-        const uint32_t pmask = (pass == 3) ? 0u : (~((1u << (shift + 8u)) - 1u));
-        for (uint32_t b = tid; b < 256u; b += blockDim.x) hist[b] = 0u;
-        __syncthreads();
-        const uint32_t pref = ctr[0];
-        for (uint32_t j = tid; j < seq_len; j += blockDim.x) {
-            uint32_t ord = f32_to_ord(st[j]);
-            if ((ord & pmask) == pref) atomicAdd(&hist[(ord >> shift) & 0xffu], 1u);
-        }
-        __syncthreads();
-        if (tid == 0u) {
-            uint32_t rem = ctr[1], chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                uint32_t c = hist[b];
-                if (c >= rem) { chosen = (uint32_t)b; break; }
-                rem -= c;
+    if (cap_entries >= 2048u) {
+        // Issue #144: 11/11/10-bit split computes the same exact kth-largest ordinal with 3 global
+        // score reads instead of 4. The unused ords[] region holds the 2048-bin histogram. The
+        // selection emission loops below are unchanged (same order/tie behavior as before).
+        uint32_t* wh = ords;
+        for (int pass = 0; pass < 3; ++pass) {
+            const uint32_t shift = (pass == 0) ? 21u : ((pass == 1) ? 10u : 0u);
+            const uint32_t nb = (pass == 2) ? 1024u : 2048u;
+            const uint32_t bmask = nb - 1u;
+            const uint32_t pmask = (pass == 0) ? 0u
+                                : (~((1u << ((pass == 1) ? 21u : 10u)) - 1u));
+            for (uint32_t b = tid; b < nb; b += blockDim.x) wh[b] = 0u;
+            __syncthreads();
+            const uint32_t pref = ctr[0];
+            for (uint32_t j = tid; j < seq_len; j += blockDim.x) {
+                const uint32_t ord = f32_to_ord(st[j]);
+                if ((ord & pmask) == pref) atomicAdd(&wh[(ord >> shift) & bmask], 1u);
             }
-            ctr[0] = pref | (chosen << shift);
-            ctr[1] = rem;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t rem = ctr[1], chosen = 0u;
+                for (int b = (int)nb - 1; b >= 0; --b) {
+                    const uint32_t c = wh[b];
+                    if (c >= rem) { chosen = (uint32_t)b; break; }
+                    rem -= c;
+                }
+                ctr[0] = pref | (chosen << shift);
+                ctr[1] = rem;
+            }
+            __syncthreads();
         }
-        __syncthreads();
+    } else {
+        for (int pass = 3; pass >= 0; --pass) {
+            const uint32_t shift = (uint32_t)pass * 8u;
+            const uint32_t pmask = (pass == 3) ? 0u : (~((1u << (shift + 8u)) - 1u));
+            for (uint32_t b = tid; b < 256u; b += blockDim.x) hist[b] = 0u;
+            __syncthreads();
+            const uint32_t pref = ctr[0];
+            for (uint32_t j = tid; j < seq_len; j += blockDim.x) {
+                uint32_t ord = f32_to_ord(st[j]);
+                if ((ord & pmask) == pref) atomicAdd(&hist[(ord >> shift) & 0xffu], 1u);
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t rem = ctr[1], chosen = 0u;
+                for (int b = 255; b >= 0; --b) {
+                    uint32_t c = hist[b];
+                    if (c >= rem) { chosen = (uint32_t)b; break; }
+                    rem -= c;
+                }
+                ctr[0] = pref | (chosen << shift);
+                ctr[1] = rem;
+            }
+            __syncthreads();
+        }
     }
     const uint32_t thresh = ctr[0];
     if (tid == 0u) ctr[2] = 0u;
