@@ -148,6 +148,18 @@ struct DecodeGraphs {
     std::vector<cudaGraphExec_t> moe_fin_nocpu_exec;
     cudaGraphExec_t lm_head_exec = nullptr;
     cudaGraphExec_t lm_head_greedy_exec = nullptr;
+    // Full-stage CUDA Graphs for T>1 MTP Verify when ram_slots == 0 (1 launch per GPU stage!)
+    int verify_T = 0;
+    bool verify_for_dsa = false;
+    bool verify_stochastic = false;
+    cudaGraphExec_t verify_stage_exec[2] = {nullptr, nullptr};
+
+    void destroy_verify() {
+        auto kill = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
+        kill(verify_stage_exec[0]);
+        kill(verify_stage_exec[1]);
+        verify_T = 0;
+    }
 
     void destroy() {
         auto kill = [](cudaGraphExec_t& g) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } };
@@ -158,6 +170,7 @@ struct DecodeGraphs {
         for (auto& g : moe_fin_nocpu_exec) kill(g);
         kill(lm_head_exec);
         kill(lm_head_greedy_exec);
+        destroy_verify();
         block_exec.clear();
         moe_route_exec.clear();
         moe_body_exec.clear();
@@ -711,7 +724,21 @@ struct Mistral5Engine::Impl {
                 d_out, d_W, d_in, (uint32_t)out_dim, (uint32_t)in_dim);
             return true;
         }
-        // Prefill / MTP verify (T > 1): V100 sm_70 FP16 Tensor Core GEMM via cuBLAS
+        if (T <= 4) {
+            dim3 grid((uint32_t)((out_dim + 7) / 8), 1u);
+            if (T == 2) {
+                kernels::fp16_gemv_batch_kernel<2><<<grid, 128, 0, stream>>>(
+                    d_out, d_W, d_in, (uint32_t)out_dim, (uint32_t)in_dim);
+            } else if (T == 3) {
+                kernels::fp16_gemv_batch_kernel<3><<<grid, 128, 0, stream>>>(
+                    d_out, d_W, d_in, (uint32_t)out_dim, (uint32_t)in_dim);
+            } else {
+                kernels::fp16_gemv_batch_kernel<4><<<grid, 128, 0, stream>>>(
+                    d_out, d_W, d_in, (uint32_t)out_dim, (uint32_t)in_dim);
+            }
+            return true;
+        }
+        // Prefill (T >= 5): V100 sm_70 FP16 Tensor Core GEMM via cuBLAS
         if (!reuse_f16_in) {
             size_t n_in = (size_t)T * (size_t)in_dim;
             kernels::f32_to_f16_kernel<<<(uint32_t)((n_in + 255) / 256), 256, 0, stream>>>(d_x_f16, d_in, n_in);
@@ -2078,6 +2105,9 @@ struct Mistral5Engine::Impl {
 
         const bool use_graph = (T == 1 && opts.use_cuda_graph && !save_gdp_snap && img_embeds == nullptr);
         const bool need_dsa = (pos + T > cfg.dsa_top_k);
+        const bool use_verify_graph = (T >= 2 && T <= mtp_max_verify && opts.use_cuda_graph &&
+                                       ram_slots == 0 && save_gdp_snap && img_embeds == nullptr &&
+                                       ((all_logits_argmax && out_argmax_toks) || all_logits_out != nullptr));
         if (use_graph) {
             if (decode_graphs.initialized && decode_graphs.for_dsa != need_dsa) {
                 decode_graphs.destroy();
@@ -2093,8 +2123,15 @@ struct Mistral5Engine::Impl {
                 decode_graphs.initialized = true;
             }
             M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        } else if (use_verify_graph) {
+            const bool is_stoch = (all_logits_out != nullptr);
+            if (decode_graphs.verify_T != T || decode_graphs.verify_for_dsa != need_dsa ||
+                decode_graphs.verify_stochastic != is_stoch) {
+                decode_graphs.destroy_verify();
+            }
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         }
-        const int32_t* pos_dev = use_graph ? d_pos : nullptr;
+        const int32_t* pos_dev = (use_graph || use_verify_graph) ? d_pos : nullptr;
 
         // 1. Lookup embeddings from Host RAM (or inject Pixtral Vision embeddings) -> upload [T, E] -> replicate across WR=3 streams.
         for (int t = 0; t < T; ++t) {
@@ -2143,12 +2180,22 @@ struct Mistral5Engine::Impl {
                 float* vh_snap = save_gdp_snap ? gdp_v_hist_snap[(size_t)gi] : nullptr;
                 float* s_snap  = save_gdp_snap ? gdp_S_snap[(size_t)gi] : nullptr;
 
-                kernels::conv1d_silu_kernel<<<(uint32_t)((QK_DIM + 255) / 256), 256, 0, stream>>>(
-                    d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel, qh_snap);
-                kernels::conv1d_silu_kernel<<<(uint32_t)((NH * QK_DIM + 255) / 256), 256, 0, stream>>>(
-                    d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel, kh_snap);
-                kernels::conv1d_silu_kernel<<<(uint32_t)((NH * V_DIM + 255) / 256), 256, 0, stream>>>(
-                    d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel, vh_snap);
+                if (!save_gdp_snap && T >= 64) {
+                    uint32_t ty = (uint32_t)((T + 63) / 64);
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel);
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * QK_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel);
+                    kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * V_DIM + 255) / 256), ty), 256, 0, stream>>>(
+                        d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel);
+                } else {
+                    kernels::conv1d_silu_kernel<<<(uint32_t)((QK_DIM + 255) / 256), 256, 0, stream>>>(
+                        d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel, qh_snap);
+                    kernels::conv1d_silu_kernel<<<(uint32_t)((NH * QK_DIM + 255) / 256), 256, 0, stream>>>(
+                        d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel, kh_snap);
+                    kernels::conv1d_silu_kernel<<<(uint32_t)((NH * V_DIM + 255) / 256), 256, 0, stream>>>(
+                        d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel, vh_snap);
+                }
 
                 if (!save_gdp_snap && cfg.gdp_v_head_dim == 64) {
                     dim3 gdp_g((uint32_t)cfg.gdp_v_heads, 4u);
@@ -2208,7 +2255,7 @@ struct Mistral5Engine::Impl {
 
                     for (int dt0 = 0; dt0 < T; dt0 += kDsaBatch) {
                         int dT = std::min(kDsaBatch, T - dt0);
-                        uint32_t bx = use_graph ? 64u : std::min<uint32_t>(64u, (uint32_t)((pos + dt0 + dT + 255) / 256));
+                        uint32_t bx = (use_graph || use_verify_graph) ? 64u : std::min<uint32_t>(64u, (uint32_t)((pos + dt0 + dT + 255) / 256));
                         dim3 sg(bx ? bx : 1u, (uint32_t)dT);
                         kernels::dsa_scores_fp16_kernel<<<sg, 256, 0, stream>>>(
                             d_dsa_scores,
@@ -2271,13 +2318,51 @@ struct Mistral5Engine::Impl {
             return true;
         };
 
+        // Fast replay path for full-stage MTP Verify CUDA Graphs (1 launch per GPU stage!)
+        if (use_verify_graph && decode_graphs.verify_stage_exec[0] != nullptr) {
+            M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[0], stream));
+            if (n_stages == 2) {
+                if (!handoff_R_0_to_1(T, err)) return false;
+                M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[1], stream));
+            }
+            stats.expert_hits += (uint64_t)T * (uint64_t)K * (uint64_t)cfg.n_moe_layers;
+            pos += T;
+            if (all_logits_out) {
+                all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
+                M5_CUDA_CHECK(cudaMemcpyAsync(all_logits_out->data(), d_logits,
+                                              (size_t)T * (size_t)cfg.vocab_size * sizeof(float),
+                                              cudaMemcpyDeviceToHost, stream));
+                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            } else {
+                M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+                for (int t = 0; t < T; ++t) out_argmax_toks[t] = h_argmax_pin[t];
+            }
+            return true;
+        }
+
+        const bool capturing_verify = (use_verify_graph && decode_graphs.verify_stage_exec[0] == nullptr);
+        if (capturing_verify) {
+            M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        }
+
         // 2. Execute all 44 physical blocks (with 1 single d_R handoff at split_block in 2-GPU mode!).
         for (size_t bi = 0; bi < cfg.blocks.size(); ++bi) {
             if (n_stages == 2 && (int)bi == split_block) {
+                if (capturing_verify) {
+                    cudaGraph_t g0 = nullptr;
+                    M5_CUDA_CHECK(cudaStreamEndCapture(stream, &g0));
+                    M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[0], g0, nullptr, nullptr, 0));
+                    cudaGraphDestroy(g0);
+                    M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[0], stream));
+                }
                 if (!handoff_R_0_to_1(T, err)) return false;
-                if (use_graph) {
+                if (use_graph || use_verify_graph) {
                     pos_dev = d_pos;
                     M5_CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                }
+                if (capturing_verify) {
+                    M5_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
                 }
             }
             const auto& spec = cfg.blocks[bi];
@@ -2507,6 +2592,16 @@ struct Mistral5Engine::Impl {
             kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                 d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
             if (!linear_fp16(d_logits, d_lm_head, d_x, T, cfg.vocab_size, E, err)) return false;
+            if (capturing_verify) {
+                cudaGraph_t gf = nullptr;
+                M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
+                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[n_stages - 1], gf, nullptr, nullptr, 0));
+                cudaGraphDestroy(gf);
+                decode_graphs.verify_T = T;
+                decode_graphs.verify_for_dsa = need_dsa;
+                decode_graphs.verify_stochastic = true;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[n_stages - 1], stream));
+            }
             all_logits_out->resize((size_t)T * (size_t)cfg.vocab_size);
             M5_CUDA_CHECK(cudaMemcpyAsync(all_logits_out->data(), d_logits,
                                           (size_t)T * (size_t)cfg.vocab_size * sizeof(float),
@@ -2518,12 +2613,22 @@ struct Mistral5Engine::Impl {
                 kernels::wr_read_rms_kernel<<<(uint32_t)T, wr_tpb, 0, stream>>>(
                     d_x, d_R, d_wr_readout, d_out_norm, (uint32_t)T, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
                 if (!linear_fp16(d_logits, d_lm_head, d_x, T, cfg.vocab_size, E, err)) return false;
-                kernels::argmax_f32_kernel<<<(uint32_t)T, 512, 0, stream>>>(
+                kernels::argmax_f32_kernel<<<(uint32_t)T, 1024, 0, stream>>>(
                     d_argmax, d_logits, (uint32_t)T, (uint32_t)cfg.vocab_size);
                 M5_CUDA_CHECK(cudaMemcpyAsync(h_argmax_pin, d_argmax, (size_t)T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
                 return true;
             };
-            if (use_graph) {
+            if (capturing_verify) {
+                if (!run_lm_greedy()) return false;
+                cudaGraph_t gf = nullptr;
+                M5_CUDA_CHECK(cudaStreamEndCapture(stream, &gf));
+                M5_CUDA_CHECK(cudaGraphInstantiate(&decode_graphs.verify_stage_exec[n_stages - 1], gf, nullptr, nullptr, 0));
+                cudaGraphDestroy(gf);
+                decode_graphs.verify_T = T;
+                decode_graphs.verify_for_dsa = need_dsa;
+                decode_graphs.verify_stochastic = false;
+                M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.verify_stage_exec[n_stages - 1], stream));
+            } else if (use_graph) {
                 if (decode_graphs.lm_head_greedy_exec) {
                     M5_CUDA_CHECK(cudaGraphLaunch(decode_graphs.lm_head_greedy_exec, stream));
                 } else {

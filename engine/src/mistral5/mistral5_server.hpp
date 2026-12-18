@@ -239,7 +239,28 @@ inline bool save_data_uri_to_tmp(const std::string& uri, std::string& out_path) 
     return false;
 }
 
+// Return number of trailing bytes in s[0..n) that form an incomplete multi-byte UTF-8 sequence (0..3).
+// Invalid lead/orphan continuation bytes return 0 so they are flushed rather than hanging the stream.
+inline size_t utf8_incomplete_tail(const std::string& s, size_t n) {
+    if (n == 0) return 0;
+    size_t back = 0;
+    while (back < n && back < 3 && (static_cast<unsigned char>(s[n - 1 - back]) & 0xC0u) == 0x80u) {
+        ++back;
+    }
+    if (back == n) return 0; // only orphan continuation bytes
+    unsigned char lead = static_cast<unsigned char>(s[n - 1 - back]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u) expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return 0; // invalid lead byte -> do not hold
+    size_t have = back + 1;
+    return (have < expected) ? have : 0;
+}
+
 // Streaming [THINK] ... [/THINK] splitter for OpenAI SSE delta.reasoning_content vs delta.content.
+// Also buffers incomplete UTF-8 tail bytes so multi-byte characters (e.g. emoji) are never split across chunks.
 struct ThinkStreamSplitter {
     bool in_think = false;
     std::string pending;
@@ -262,9 +283,11 @@ struct ThinkStreamSplitter {
                 for (size_t k = std::min<size_t>(6, pending.size()); k > 0; --k) {
                     if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
                 }
-                if (pending.size() > hold) {
-                    emit(false, pending.substr(0, pending.size() - hold));
-                    pending.erase(0, pending.size() - hold);
+                size_t emit_len = pending.size() - hold;
+                if (hold == 0) emit_len -= utf8_incomplete_tail(pending, emit_len);
+                if (emit_len > 0) {
+                    emit(false, pending.substr(0, emit_len));
+                    pending.erase(0, emit_len);
                 }
                 break;
             } else {
@@ -280,9 +303,11 @@ struct ThinkStreamSplitter {
                 for (size_t k = std::min<size_t>(7, pending.size()); k > 0; --k) {
                     if (pending.compare(pending.size() - k, k, tag, k) == 0) { hold = k; break; }
                 }
-                if (pending.size() > hold) {
-                    emit(true, pending.substr(0, pending.size() - hold));
-                    pending.erase(0, pending.size() - hold);
+                size_t emit_len = pending.size() - hold;
+                if (hold == 0) emit_len -= utf8_incomplete_tail(pending, emit_len);
+                if (emit_len > 0) {
+                    emit(true, pending.substr(0, emit_len));
+                    pending.erase(0, emit_len);
                 }
                 break;
             }
