@@ -43,6 +43,7 @@ static void print_usage(const char* prog) {
         "  --gpu-verify            Enable 32-byte GPU-resident verify state (FNV-1a hash, NaN/max_abs) (#32)\n"
         "  --moe-qgemm-ref         Use vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA MoE kernel for A/B (#32)\n"
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
+        "  --gpipe-chunk <N>       Opt-in 2-GPU P2P GPipe prefill chunk (64..2048 multiple of 64; default 2048) (#111)\n"
         "  --draft-lmhead <m>      Draft-only MTP LMHead quantization: auto (default) | fp16 | int8 | mxfp4\n"
         "  --bench-runs <N>        Repeat full prefill+decode N times in one process (fresh state each)\n"
         "  --sweep-mtp-conf <csv>  Benchmark mtp_conf_threshold values in one loaded process\n"
@@ -220,6 +221,13 @@ int main(int argc, char** argv) {
         else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
         else if (a == "--logits-chunk") {
             if (!parse_int_arg("--logits-chunk", need("--logits-chunk"), 0, 10000000, opts.logits_chunk_vocab)) return 2;
+        }
+        else if (a == "--gpipe-chunk") {
+            if (!parse_int_arg("--gpipe-chunk", need("--gpipe-chunk"), 64, 2048, opts.gpipe_chunk)) return 2;
+            if ((opts.gpipe_chunk % 64) != 0) {
+                std::fprintf(stderr, "invalid value for --gpipe-chunk: '%d' (expected 64..2048 multiple of 64)\n", opts.gpipe_chunk);
+                return 2;
+            }
         }
         else if (a == "--kv-q8") opts.kv_q8 = true;
         else if (a == "--vram-headroom-gb") {

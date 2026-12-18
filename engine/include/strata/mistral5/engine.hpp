@@ -30,6 +30,7 @@ struct Mistral5Options {
     bool enable_gpu_verify = false;  // Issue #32: 32B GPU-resident verify state (NaN/max_abs/FNV-1a/expert hits in CUDA Graph)
     bool use_qgemm4_tc_ref = false;  // Issue #32: voltamaxxing vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA kernel for A/B
     int logits_chunk_vocab = 0;      // Issue #32: chunked greedy lm_head+argmax tile width (0 = full vocab)
+    int gpipe_chunk = 0;             // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (0 = default 2048; 64..2048 multiple of 64)
     bool kv_q8 = false;              // Q8_0 (block-32 INT8) KV + DSA K cache (~2x smaller VRAM, enables 1M ctx on 2x V100)
     int draft_lmhead = 0;            // 0=auto (MXFP4 if fits, else INT8), 1=FP16, 2=INT8, 3=MXFP4 (draft-only, verified output exact)
     bool target_lmhead_mx = false;   // APPROXIMATE: use MXFP4 SOA LM head for the verified/final target path too (default false = exact)

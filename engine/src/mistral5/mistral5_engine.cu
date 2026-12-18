@@ -21,6 +21,7 @@ struct NvtxScope {
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -64,6 +65,21 @@ static bool shape_is(const TensorEntry& te, std::initializer_list<int64_t> dims)
 static bool dsa_env_on(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
+}
+// Strict opt-in integer environment parser (issues #111/#141/#189): empty/unset leaves out unchanged.
+static bool read_env_int_strict(const char* name, int lo, int hi, int& out, std::string& err) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return true;
+    errno = 0;
+    char* endp = nullptr;
+    const long long val = std::strtoll(v, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || val < (long long)lo || val > (long long)hi) {
+        err = std::string("invalid ") + name + "='" + v + "' (expected " +
+              std::to_string(lo) + ".." + std::to_string(hi) + ")";
+        return false;
+    }
+    out = (int)val;
+    return true;
 }
 static bool dsa_use_legacy_topk() {
     static const bool v = dsa_env_on("STRATA_DSA_LEGACY_TOPK");
@@ -980,6 +996,7 @@ struct Mistral5Engine::Impl {
 
     // Activation & prefill workspaces (base = 2048 for 2-GPU 6K prefill push, prompt-adaptive up to 8192)
     int max_batch_T = 2048;
+    int prefill_gpipe_chunk = 2048; // Issue #111: opt-in 2-GPU P2P GPipe chunk (default 2048)
     static constexpr int kBaseBatchT = 2048;
     static constexpr int kMaxSlabT = 8192;
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
@@ -2686,6 +2703,21 @@ struct Mistral5Engine::Impl {
             moe_overlap_enabled = !(ov != nullptr && ov[0] == '0');
         }
         if (const char* e = std::getenv("STRATA_MOE_DOWN_VARIANT")) moe_down_variant = std::atoi(e);
+        // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (default 2048 unchanged; CLI wins over env).
+        {
+            int chunk = opts.gpipe_chunk;
+            if (chunk == 0) {
+                int ev = 0;
+                if (!read_env_int_strict("STRATA_GPIPE_CHUNK", 0, 2048, ev, err)) return false;
+                chunk = (ev != 0) ? ev : 2048;
+            }
+            if (chunk < 64 || chunk > 2048 || (chunk % 64) != 0) {
+                err = "invalid 2-GPU GPipe prefill chunk " + std::to_string(chunk) +
+                      " (expected 64..2048 in multiples of 64, e.g. 512/1024/1536/2048)";
+                return false;
+            }
+            prefill_gpipe_chunk = chunk;
+        }
         if (const char* e = std::getenv("STRATA_GEMV_1R")) gemv_1r_mode = std::atoi(e);
         if (const char* e = std::getenv("STRATA_INT8_VERIFY")) verify_int8_lm = (std::atoi(e) != 0);
         auto t0 = std::chrono::steady_clock::now();
@@ -7213,8 +7245,9 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
         }
     }
 
-    // Prompt-adaptive large prefill slab (Issue #18): {1024, 4096, 8192} via Phase-Split VRAM elasticity.
-    // On 2-GPU P2P Layer-Split (#53), keep 1024-tok GPipe micro-batches so GPU 0 and GPU 1 execute concurrently!
+    // Prompt-adaptive large prefill slab (Issue #18, non-2-GPU only): {1024, 4096, 8192} via Phase-Split
+    // VRAM elasticity. 2-GPU P2P Layer-Split (#53) instead runs fixed GPipe micro-batches (default 2048 tokens,
+    // opt-in --gpipe-chunk / STRATA_GPIPE_CHUNK, Issue #111) so GPU 0 and GPU 1 execute concurrently!
     const bool use_2gpu_gpipe = (impl_->n_stages == 2 && impl_->p2p_ok);
     if (!use_2gpu_gpipe && tokens.size() > (size_t)Impl::kBaseBatchT) {
         int want_T = (tokens.size() <= 4096) ? (int)tokens.size() : std::min<int>(Impl::kMaxSlabT, (int)tokens.size());
@@ -7233,7 +7266,10 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
             ok = false;
             break;
         }
-        int chunk = (int)std::min<size_t>((size_t)impl_->max_batch_T, tokens.size() - off);
+        const int chunk_cap = use_2gpu_gpipe
+            ? std::min(impl_->max_batch_T, impl_->prefill_gpipe_chunk)
+            : impl_->max_batch_T;
+        int chunk = (int)std::min<size_t>((size_t)chunk_cap, tokens.size() - off);
         bool last = (off + (size_t)chunk == tokens.size());
         if (!impl_->forward_chunk(tokens.data() + off, chunk, last, last ? &logits_out : nullptr, err,
                                   nullptr, 0, nullptr, false, false, nullptr, do_mtp)) {
