@@ -3189,6 +3189,35 @@ struct Mistral5Engine::Impl {
         }
         st.advise_dontneed();
 
+        // Issue #121: the host MoE staging buffers are only needed during expert loading and when
+        // a stage has RAM-expert overflow. Release the unused ones now (2-GPU keeps 1 of 2 per
+        // overflow stage; when everything fits in VRAM all buffers are unused after load).
+        {
+            const int prev_active = active_stage;
+            for (int s = 0; s < n_stages; ++s) {
+                const int stage_total_exp = stage_moe_layers[s] * NE;
+                int keep = 0;
+                if (n_stages == 2) keep = (stages[s].vram_slots < stage_total_exp) ? 1 : 0;
+                else keep = (ram_slots > 0) ? kPpStageBufs : 0;
+                if (keep >= kPpStageBufs) continue;
+                if (!switch_stage(s, err)) return false;
+                M5_CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+                for (int b = keep; b < kPpStageBufs; ++b) {
+                    uint8_t* raw = h_pp_stage_pin[b];
+                    if (!raw) continue;
+                    auto it = std::find(pinned_allocs.begin(), pinned_allocs.end(), static_cast<void*>(raw));
+                    if (it != pinned_allocs.end()) pinned_allocs.erase(it);
+                    M5_CUDA_CHECK(cudaFreeHost(raw));
+                    h_pp_stage_pin[b] = nullptr;
+                    stages[s].h_pp_stage_pin[b] = nullptr;
+                }
+                save_stage_state(s);
+            }
+            if (active_stage != prev_active) {
+                if (!switch_stage(prev_active, err)) return false;
+            }
+        }
+
         // Load-time GPU SOA repack (Issue #45): converts 17B AOS -> 16B-aligned uint4 quants + uint8_t scales (+0B VRAM, ~55ms!)
         // Safe on 2-GPU even when ram_slots > 0 (e.g. 1M ctx where only MTP mi=28 spills to RAM):
         // VRAM experts in d_expert_cache are repacked to SOA (enabling #51 m8n8k4 + #52 GPU Zero-Sync on all 28 main layers),
