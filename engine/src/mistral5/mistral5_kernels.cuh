@@ -5605,6 +5605,106 @@ __global__ void lm_head_merge_argmax_kernel(int32_t* __restrict__ out_idx,
     out_idx[r] = (hv > lv) ? hi_i : li;
 }
 
+// Single-slice draft partial with top-1 probability (Issue #140 opt-in): exact half-vocab argmax
+// with the same smaller-index tie-breaking as argmax_conf_f32_kernel, plus sum(exp(x-max)) over
+// this contiguous slice. Merge rescales each slice's sum by exp(slice_max - global_max); the
+// resulting probability differs from the full-vocab sum only by FP32 summation grouping.
+__global__ void lm_head_partial_conf_kernel(LmHeadPartial* __restrict__ out,
+                                            const float* __restrict__ logits,
+                                            uint32_t V, uint32_t rows) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    const float* lt = logits + (uint64_t)row * (uint64_t)V;
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    if ((V & 3u) == 0u) {
+        const uint32_t V4 = V >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(lt);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            const uint32_t base = i4 << 2;
+            if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
+            if (v.y > best_v || (v.y == best_v && base + 1u < best_i)) { best_v = v.y; best_i = base + 1u; }
+            if (v.z > best_v || (v.z == best_v && base + 2u < best_i)) { best_v = v.z; best_i = base + 2u; }
+            if (v.w > best_v || (v.w == best_v && base + 3u < best_i)) { best_v = v.w; best_i = base + 3u; }
+        }
+    } else {
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            const float v = __ldg(lt + i);
+            if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const uint32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sh_v[32];
+    __shared__ uint32_t sh_i[32];
+    __shared__ float sh_max;
+    __shared__ uint32_t sh_tok;
+    if (lane == 0u) { sh_v[warp] = best_v; sh_i[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sh_v[0];
+        uint32_t bi = sh_i[0];
+        for (uint32_t w = 1; w < nwarps; ++w) {
+            if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) { bv = sh_v[w]; bi = sh_i[w]; }
+        }
+        sh_max = bv;
+        sh_tok = bi;
+    }
+    __syncthreads();
+    const float max_v = sh_max;
+    float s = 0.0f;
+    if ((V & 3u) == 0u) {
+        const uint32_t V4 = V >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(lt);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            s += __expf(v.x - max_v) + __expf(v.y - max_v) + __expf(v.z - max_v) + __expf(v.w - max_v);
+        }
+    } else {
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            s += __expf(__ldg(lt + i) - max_v);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0u) sh_v[warp] = s;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) tot += sh_v[w];
+        out[row].best_v = max_v;
+        out[row].best_i = (int32_t)sh_tok;
+        out[row].sum_exp = tot;
+        out[row].pad = 0.0f;
+    }
+}
+
+// Merge half-vocab argmax + sum-exp partials into one draft sample (Issue #140 opt-in).
+__global__ void lm_head_merge_conf_kernel(MtpDraftSample* __restrict__ out_sample,
+                                          const LmHeadPartial* __restrict__ lo,
+                                          const LmHeadPartial* __restrict__ hi,
+                                          uint32_t v_split) {
+    if (threadIdx.x != 0u) return;
+    const float lv = __ldg(&lo[0].best_v);
+    const float hv = __ldg(&hi[0].best_v);
+    const int32_t li = __ldg(&lo[0].best_i);
+    const int32_t hi_i = __ldg(&hi[0].best_i) + (int32_t)v_split;
+    const float lsum = __ldg(&lo[0].sum_exp);
+    const float hsum = __ldg(&hi[0].sum_exp);
+    const bool take_hi = (hv > lv);
+    const float gmax = take_hi ? hv : lv;
+    const float tot = lsum * __expf(lv - gmax) + hsum * __expf(hv - gmax);
+    out_sample->tok = take_hi ? hi_i : li;
+    out_sample->prob = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
+}
+
 __device__ __forceinline__ float splitmix64_f01(uint64_t z) {
     z += 0x9e3779b97f4a7c15ULL;
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -6688,10 +6788,12 @@ __host__ inline uint32_t launch_attn_q8_decode_splitkv(float* out, float* part, 
                                                        const int8_t* kv_v_q8, const __half* kv_v_s,
                                                        const int32_t* sel, uint32_t T, uint32_t pos,
                                                        const int32_t* pos_dev, uint32_t n_heads, uint32_t n_kv_heads,
-                                                       uint32_t dsa_top_k, cudaStream_t stream) {
+                                                       uint32_t dsa_top_k, cudaStream_t stream,
+                                                       uint32_t mh_s_override = 0u) {
     uint32_t S;
     if (n_heads == 16u && n_kv_heads == 1u) {
-        S = (T == 1u) ? 32u : 16u;
+        // Issue #189 opt-in: override S for A/B; default stays 32 at T=1 / 16 otherwise.
+        S = (mh_s_override != 0u) ? mh_s_override : ((T == 1u) ? 32u : 16u);
         dim3 ag(S, T);
         attn_nope_mqa_q8_d256_mh_splitkv_kernel<<<ag, 512u, 0, stream>>>(
             part, q, kv_k_q8, kv_k_s, kv_v_q8, kv_v_s, sel, T, pos, pos_dev, dsa_top_k, S);

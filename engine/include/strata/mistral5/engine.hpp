@@ -30,9 +30,14 @@ struct Mistral5Options {
     bool enable_gpu_verify = false;  // Issue #32: 32B GPU-resident verify state (NaN/max_abs/FNV-1a/expert hits in CUDA Graph)
     bool use_qgemm4_tc_ref = false;  // Issue #32: voltamaxxing vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA kernel for A/B
     int logits_chunk_vocab = 0;      // Issue #32: chunked greedy lm_head+argmax tile width (0 = full vocab)
+    int gpipe_chunk = 0;             // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (0 = default 2048; 64..2048 multiple of 64)
     bool kv_q8 = false;              // Q8_0 (block-32 INT8) KV + DSA K cache (~2x smaller VRAM, enables 1M ctx on 2x V100)
     int draft_lmhead = 0;            // 0=auto (MXFP4 if fits, else INT8), 1=FP16, 2=INT8, 3=MXFP4 (draft-only, verified output exact)
     bool target_lmhead_mx = false;   // APPROXIMATE: use MXFP4 SOA LM head for the verified/final target path too (default false = exact)
+    bool split_lm_draft_partial = false; // Issue #140: opt-in 2-GPU draft partial max/sum-exp merge (drops hi-logits P2P copy; confidence grouping differs)
+    int dr_double_mode = 0;          // Issue #141: 0=default legacy (2-GPU P2P on unless STRATA_NO_DR_DOUBLE=1), 1=on, 2=off, 3=auto (free-VRAM aware)
+    bool moe_m64 = true;             // Issue #166: allow M64 (MG=8) MoE tier at T>=1024 (default true; --no-moe-m64 / STRATA_NO_MOE_M64=1)
+    int decode_mqa_splitkv_s = 0;    // Issue #189: opt-in decode Q8 MQA mh_splitkv S override (0 = default: 32 at T=1, 16 otherwise)
     bool verbose = true;
 };
 

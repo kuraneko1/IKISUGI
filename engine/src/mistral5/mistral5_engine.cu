@@ -21,6 +21,7 @@ struct NvtxScope {
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -64,6 +65,21 @@ static bool shape_is(const TensorEntry& te, std::initializer_list<int64_t> dims)
 static bool dsa_env_on(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] == '1';
+}
+// Strict opt-in integer environment parser (issues #111/#141/#189): empty/unset leaves out unchanged.
+static bool read_env_int_strict(const char* name, int lo, int hi, int& out, std::string& err) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return true;
+    errno = 0;
+    char* endp = nullptr;
+    const long long val = std::strtoll(v, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || val < (long long)lo || val > (long long)hi) {
+        err = std::string("invalid ") + name + "='" + v + "' (expected " +
+              std::to_string(lo) + ".." + std::to_string(hi) + ")";
+        return false;
+    }
+    out = (int)val;
+    return true;
 }
 static bool dsa_use_legacy_topk() {
     static const bool v = dsa_env_on("STRATA_DSA_LEGACY_TOPK");
@@ -980,6 +996,7 @@ struct Mistral5Engine::Impl {
 
     // Activation & prefill workspaces (base = 2048 for 2-GPU 6K prefill push, prompt-adaptive up to 8192)
     int max_batch_T = 2048;
+    int prefill_gpipe_chunk = 2048; // Issue #111: opt-in 2-GPU P2P GPipe chunk (default 2048)
     static constexpr int kBaseBatchT = 2048;
     static constexpr int kMaxSlabT = 8192;
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
@@ -1147,6 +1164,7 @@ struct Mistral5Engine::Impl {
     bool stage1_r_busy = false;
     // Double-buffered residual handoff for 2-GPU prefill GPipe (pipeline agent)
     bool dR_double = false;
+    bool dR_auto_pending = false; // Issue #141: defer opt-in auto mode until workspace allocations are known
     size_t dR_stride_elems = 0;
     int dR_cur_buf = 0;
     bool dR_async_chunk = false;
@@ -2563,9 +2581,13 @@ struct Mistral5Engine::Impl {
     }
 
     // MTP greedy draft split LM head (T=1): d_x already ready on Stage 1 stream.
-    // Writes the low-vocab half straight into d_logits and P2P-copies the high-vocab half logits
-    // into d_logits[v_lo..V) so argmax_conf_f32_kernel sees bit-identical full logits (identical
-    // greedy draft token AND identical confidence probability as the unsplit path).
+    // Default: writes the low-vocab half straight into d_logits and P2P-copies the high-vocab half
+    // logits into d_logits[v_lo..V) so argmax_conf_f32_kernel sees bit-identical full logits
+    // (identical greedy draft token AND identical confidence probability).
+    // Issue #140 opt-in (--split-lm-draft-partial / STRATA_SPLIT_LM_DRAFT_PARTIAL=1): exchanges only
+    // 16-byte LmHeadPartial structs and merges the two halves on Stage 1. The argmax token is exact
+    // (same tie-breaking), but the confidence sum-exp grouping differs from the full-vocab kernel, so
+    // the default stays on the logits-copy path until early-exit/output equivalence is measured.
     bool run_split_lm_greedy_draft(std::string& err) {
         const int E = cfg.dim, V = cfg.vocab_size;
         const int v_lo = lm_split_V, v_hi = V - v_lo;
@@ -2578,6 +2600,26 @@ struct Mistral5Engine::Impl {
         M5_CUDA_CHECK(cudaMemcpyPeerAsync(d_lm_hi_x, g0, d_x, g1, (size_t)E * sizeof(float), s0));
         M5_CUDA_CHECK(cudaStreamSynchronize(s0)); // x copy visible before Stage 0 GEMV
         launch_lm_half_gemv(s0, d_lm_head_hi, d_lm_hi_x, d_lm_logits_hi, 1, v_hi);
+        if (opts.split_lm_draft_partial) {
+            kernels::lm_head_partial_conf_kernel<<<1u, 1024u, 0, s0>>>(
+                d_lm_part_hi, d_lm_logits_hi, (uint32_t)v_hi, 1u);
+            M5_CUDA_CHECK(cudaEventRecord(ev_lm_hi_done, s0));
+            M5_CUDA_CHECK(cudaSetDevice(g1));
+            launch_lm_half_gemv(s1, d_lm_head, d_x, d_logits, 1, v_lo);
+            kernels::lm_head_partial_conf_kernel<<<1u, 1024u, 0, s1>>>(
+                d_lm_part_lo, d_logits, (uint32_t)v_lo, 1u);
+            M5_CUDA_CHECK(cudaSetDevice(g0));
+            M5_CUDA_CHECK(cudaEventSynchronize(ev_lm_hi_done));
+            M5_CUDA_CHECK(cudaSetDevice(g1));
+            M5_CUDA_CHECK(cudaMemcpyPeerAsync(d_lm_part_hi_mirror, g1, d_lm_part_hi, g0,
+                                              sizeof(kernels::LmHeadPartial), s1));
+            M5_CUDA_CHECK(cudaStreamSynchronize(s1)); // lo partial + hi partial copy complete
+            kernels::lm_head_merge_conf_kernel<<<1u, 32u, 0, s1>>>(
+                d_draft_sample, d_lm_part_lo, d_lm_part_hi_mirror, (uint32_t)v_lo);
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_draft_sample_pin, d_draft_sample, sizeof(kernels::MtpDraftSample),
+                                          cudaMemcpyDeviceToHost, s1));
+            return true;
+        }
         M5_CUDA_CHECK(cudaEventRecord(ev_lm_hi_done, s0));
         M5_CUDA_CHECK(cudaSetDevice(g1));
         launch_lm_half_gemv(s1, d_lm_head, d_x, d_logits, 1, v_lo);
@@ -2686,6 +2728,69 @@ struct Mistral5Engine::Impl {
             moe_overlap_enabled = !(ov != nullptr && ov[0] == '0');
         }
         if (const char* e = std::getenv("STRATA_MOE_DOWN_VARIANT")) moe_down_variant = std::atoi(e);
+        if (const char* e = std::getenv("STRATA_SPLIT_LM_DRAFT_PARTIAL")) {
+            if (e[0] == '1') opts.split_lm_draft_partial = true;
+        }
+        if (const char* e = std::getenv("STRATA_NO_MOE_M64")) {
+            if (e[0] == '1') opts.moe_m64 = false;
+        }
+        if (const char* e = std::getenv("STRATA_MOE_M64")) {
+            if (e[0] == '0' && e[1] == '\0') opts.moe_m64 = false;
+        }
+        if (opts.verbose && !opts.moe_m64) {
+            std::fprintf(stderr, "[mistral5] MoE M64 (MG=8) tier disabled by opt-in (#166); M16/M32 only.\n");
+        }
+        // Issue #189: opt-in decode Q8 MQA mh_splitkv S override (default stays 32 at T=1, 16 otherwise;
+        // partial-sum merge order changes FP32 rounding, so default is unchanged).
+        if (opts.decode_mqa_splitkv_s == 0) {
+            int ev = 0;
+            if (!read_env_int_strict("STRATA_MQA_SPLITKV_S", 0, 512, ev, err)) return false;
+            if (ev != 0) opts.decode_mqa_splitkv_s = ev;
+        }
+        if (opts.decode_mqa_splitkv_s < 0 || opts.decode_mqa_splitkv_s > 512) {
+            err = "invalid decode MQA mh_splitkv S " + std::to_string(opts.decode_mqa_splitkv_s) +
+                  " (expected 0 for default or 1..512)";
+            return false;
+        }
+        // Issue #141: resolve d_R double-buffer mode (CLI > STRATA_DR_DOUBLE > legacy STRATA_NO_DR_DOUBLE > default).
+        {
+            int m = opts.dr_double_mode;
+            if (m < 0 || m > 3) {
+                err = "invalid dR double-buffer mode " + std::to_string(m) + " (expected 0..3)";
+                return false;
+            }
+            if (m == 0) {
+                if (const char* dv = std::getenv("STRATA_DR_DOUBLE")) {
+                    if (*dv) {
+                        const std::string s(dv);
+                        if (s == "on" || s == "1") m = 1;
+                        else if (s == "off" || s == "0") m = 2;
+                        else if (s == "auto") m = 3;
+                        else {
+                            err = std::string("invalid STRATA_DR_DOUBLE='") + dv +
+                                  "' (expected on|off|auto|1|0)";
+                            return false;
+                        }
+                    }
+                }
+            }
+            opts.dr_double_mode = m;
+        }
+        // Issue #111: opt-in 2-GPU P2P GPipe prefill chunk (default 2048 unchanged; CLI wins over env).
+        {
+            int chunk = opts.gpipe_chunk;
+            if (chunk == 0) {
+                int ev = 0;
+                if (!read_env_int_strict("STRATA_GPIPE_CHUNK", 0, 2048, ev, err)) return false;
+                chunk = (ev != 0) ? ev : 2048;
+            }
+            if (chunk < 64 || chunk > 2048 || (chunk % 64) != 0) {
+                err = "invalid 2-GPU GPipe prefill chunk " + std::to_string(chunk) +
+                      " (expected 64..2048 in multiples of 64, e.g. 512/1024/1536/2048)";
+                return false;
+            }
+            prefill_gpipe_chunk = chunk;
+        }
         if (const char* e = std::getenv("STRATA_GEMV_1R")) gemv_1r_mode = std::atoi(e);
         if (const char* e = std::getenv("STRATA_INT8_VERIFY")) verify_int8_lm = (std::atoi(e) != 0);
         auto t0 = std::chrono::steady_clock::now();
@@ -2803,8 +2908,24 @@ struct Mistral5Engine::Impl {
         ev_aux_dep = stages[0].ev_aux_dep;
         ev_aux_done = stages[0].ev_aux_done;
         cublas = stages[0].cublas;
-        dR_double = (n_stages == 2 && p2p_ok && opts.tp_size != 2 &&
-                     !(std::getenv("STRATA_NO_DR_DOUBLE") != nullptr && std::getenv("STRATA_NO_DR_DOUBLE")[0] == '1'));
+        {
+            const bool dr_base_ok = (n_stages == 2 && p2p_ok && opts.tp_size != 2);
+            dR_double = false;
+            dR_auto_pending = false;
+            if (opts.dr_double_mode == 0) {
+                const char* no_dr = std::getenv("STRATA_NO_DR_DOUBLE");
+                dR_double = dr_base_ok && !(no_dr != nullptr && no_dr[0] == '1');
+            } else if (opts.dr_double_mode == 1) {
+                dR_double = dr_base_ok;
+            } else if (opts.dr_double_mode == 2) {
+                dR_double = false;
+            } else {
+                // Issue #141 opt-in auto: keep double buffering only if both stages can hold all
+                // their experts plus a 512 MiB margin after every other allocation (decided below).
+                dR_double = dr_base_ok;
+                dR_auto_pending = dr_base_ok;
+            }
+        }
         if (dR_double) {
             M5_CUDA_CHECK(cudaSetDevice(stages[0].gpu_id));
             M5_CUDA_CHECK(cudaStreamCreate(&handoff_stream));
@@ -3196,6 +3317,23 @@ struct Mistral5Engine::Impl {
         // j < seq_len (sparse selections are only consumed when seq_len > top_k and contain written indices;
         // split-KV scratch parts with no keys write l=0 and are skipped by the reduce).
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
+        if (opts.decode_mqa_splitkv_s > 0 && cfg.n_heads == 16 && cfg.n_kv_heads == 1) {
+            const size_t splitkv_floats = 258ull * 16ull * 64ull;
+            const size_t part_cap = std::max((size_t)dsa_batch * (size_t)opts.max_ctx, splitkv_floats);
+            // The splitkv decode path only handles T<=4; validate worst-case part-buffer usage.
+            const size_t need_part_floats = 4ull * 16ull * (size_t)opts.decode_mqa_splitkv_s * 258ull;
+            if (need_part_floats > part_cap) {
+                err = "decode MQA mh_splitkv S=" + std::to_string(opts.decode_mqa_splitkv_s) +
+                      " needs " + std::to_string(need_part_floats) + " floats at T=4 but d_dsa_scores scratch holds " +
+                      std::to_string(part_cap) + " at max_ctx=" + std::to_string(opts.max_ctx);
+                return false;
+            }
+            if (opts.verbose) {
+                std::fprintf(stderr,
+                             "[mistral5] Decode Q8 MQA mh_splitkv S=%d override (opt-in #189; default 32 at T=1, 16 else).\n",
+                             opts.decode_mqa_splitkv_s);
+            }
+        }
         if (opts.kv_q8) {
             kv_k_q8.resize((size_t)cfg.n_attn_layers);
             kv_k_s.resize((size_t)cfg.n_attn_layers);
@@ -3426,12 +3564,6 @@ struct Mistral5Engine::Impl {
             cudaFuncSetAttribute(kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
-            {
-                const size_t d_r_elems = (size_t)T * WR * E;
-                dR_stride_elems = d_r_elems;
-                if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
-                stages[active_stage].d_R_base = d_R;
-            }
             const size_t splitkv_floats =
                 (size_t)258 * (size_t)cfg.n_heads *
                 ((cfg.n_heads == 16 && cfg.n_kv_heads == 1) ? 64u : 32u);
@@ -3648,8 +3780,6 @@ struct Mistral5Engine::Impl {
             }
             save_stage_state(s);
         }
-        if (!switch_stage(0, err)) return false;
-        base_ptrs = stages[0].ptrs;
 
         // 5. Strata 2-Tier MXFP4 Expert Cache: auto-size per GPU stage!
         n_moe_total = cfg.n_moe_layers + (mtp.loaded ? 1 : 0);
@@ -3667,6 +3797,48 @@ struct Mistral5Engine::Impl {
             moe_stage[(size_t)mtp.moe_idx] = n_stages - 1;
             ++stage_moe_layers[n_stages - 1];
         }
+
+        // Issue #141: allocate d_R (1x, or 2x for the GPipe async handoff) after all other per-stage
+        // workspaces. The opt-in auto mode checks both stages' remaining free VRAM before expert-cache
+        // sizing and drops the second buffer unless every stage can hold all of its MoE experts plus a
+        // 512 MiB margin; the default mode preserves the previous behavior exactly.
+        {
+            const size_t d_r_elems = (size_t)T * WR * E;
+            const size_t d_r_bytes = d_r_elems * sizeof(float);
+            dR_stride_elems = d_r_elems;
+            if (dR_auto_pending) {
+                const size_t auto_margin = 512ull << 20;
+                bool keep_double = true;
+                size_t free_b[2] = {0, 0};
+                for (int s = 0; s < n_stages; ++s) {
+                    if (!switch_stage(s, err)) return false;
+                    size_t tot_b = 0;
+                    M5_CUDA_CHECK(cudaMemGetInfo(&free_b[s], &tot_b));
+                    const size_t experts_bytes = (size_t)stage_moe_layers[s] * (size_t)NE * expert_bytes;
+                    const size_t need = experts_bytes + auto_margin;
+                    if (free_b[s] < 2u * d_r_bytes || (free_b[s] - 2u * d_r_bytes) < need) {
+                        keep_double = false;
+                        break;
+                    }
+                }
+                dR_double = keep_double;
+                dR_auto_pending = false;
+                if (opts.verbose) {
+                    std::fprintf(stderr,
+                                 "[mistral5] d_R double buffer auto: %s (Issue #141 opt-in; Stage0 free=%.2f GiB Stage1 free=%.2f GiB)\n",
+                                 dR_double ? "ON" : "OFF (VRAM tight, reclaimed second buffer)",
+                                 (double)free_b[0] / (1024.0 * 1024.0 * 1024.0),
+                                 n_stages > 1 ? (double)free_b[1] / (1024.0 * 1024.0 * 1024.0) : 0.0);
+                }
+            }
+            for (int s = 0; s < n_stages; ++s) {
+                if (!switch_stage(s, err)) return false;
+                if (!gpu_alloc(d_R, d_r_elems * (dR_double ? 2u : 1u), err)) return false;
+                stages[s].d_R_base = d_R;
+            }
+        }
+        if (!switch_stage(0, err)) return false;
+        base_ptrs = stages[0].ptrs;
 
         vram_slots = 0;
         for (int s = 0; s < n_stages; ++s) {
@@ -4774,7 +4946,7 @@ struct Mistral5Engine::Impl {
             const int64_t m16_w2_ub = (int64_t)NE * n_tiles_w2_chk;
             const int64_t m32_ub = (int64_t)(n_pairs / 32) + NE; // sum_e floor(c_e/32)+[rem>16] <= n_pairs/32+NE
             const int64_t m64_ub = (int64_t)(n_pairs / 64) + NE; // sum_e floor(c_e/64)+[rem>32] <= n_pairs/64+NE
-            bool use_m64 = (T >= 1024);
+            bool use_m64 = opts.moe_m64 && (T >= 1024); // Issue #166: opt-in A/B toggle, default enabled
             if (use_m64) {
                 const bool m64_fits = m16_w1_ub <= kMaxMoETiles && m16_w2_ub <= kMaxMoETiles &&
                     (int64_t)NE * n_tiles_w1_chk <= kMaxMoETiles / 2 &&
@@ -5623,7 +5795,7 @@ struct Mistral5Engine::Impl {
                             d_k, d_dsa_scores, d_q, kv_k_q8[(size_t)ai], kv_k_s[(size_t)ai],
                             kv_v_q8[(size_t)ai], kv_v_s[(size_t)ai], sel_ptr,
                             (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                            (uint32_t)cfg.dsa_top_k, stream);
+                            (uint32_t)cfg.dsa_top_k, stream, (uint32_t)opts.decode_mqa_splitkv_s);
                     } else {
                         dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                         kernels::attn_nope_mqa_q8_d256_kernel<<<ag, 256u, 0, stream>>>(
@@ -6656,7 +6828,7 @@ struct Mistral5Engine::Impl {
                     kernels::launch_attn_q8_decode_splitkv(
                         d_k, d_dsa_scores, d_q, mtp_kv_k_q8, mtp_kv_k_s, mtp_kv_v_q8, mtp_kv_v_s, sel_ptr,
                         (uint32_t)T, (uint32_t)start_mtp_pos, mpos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
-                        (uint32_t)cfg.dsa_top_k, stream);
+                        (uint32_t)cfg.dsa_top_k, stream, (uint32_t)opts.decode_mqa_splitkv_s);
                 } else {
                     dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                     kernels::attn_nope_mqa_q8_d256_kernel<<<ag, 256u, 0, stream>>>(
@@ -7213,8 +7385,9 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
         }
     }
 
-    // Prompt-adaptive large prefill slab (Issue #18): {1024, 4096, 8192} via Phase-Split VRAM elasticity.
-    // On 2-GPU P2P Layer-Split (#53), keep 1024-tok GPipe micro-batches so GPU 0 and GPU 1 execute concurrently!
+    // Prompt-adaptive large prefill slab (Issue #18, non-2-GPU only): {1024, 4096, 8192} via Phase-Split
+    // VRAM elasticity. 2-GPU P2P Layer-Split (#53) instead runs fixed GPipe micro-batches (default 2048 tokens,
+    // opt-in --gpipe-chunk / STRATA_GPIPE_CHUNK, Issue #111) so GPU 0 and GPU 1 execute concurrently!
     const bool use_2gpu_gpipe = (impl_->n_stages == 2 && impl_->p2p_ok);
     if (!use_2gpu_gpipe && tokens.size() > (size_t)Impl::kBaseBatchT) {
         int want_T = (tokens.size() <= 4096) ? (int)tokens.size() : std::min<int>(Impl::kMaxSlabT, (int)tokens.size());
@@ -7233,7 +7406,10 @@ bool Mistral5Engine::prefill(const std::vector<int32_t>& tokens, std::vector<flo
             ok = false;
             break;
         }
-        int chunk = (int)std::min<size_t>((size_t)impl_->max_batch_T, tokens.size() - off);
+        const int chunk_cap = use_2gpu_gpipe
+            ? std::min(impl_->max_batch_T, impl_->prefill_gpipe_chunk)
+            : impl_->max_batch_T;
+        int chunk = (int)std::min<size_t>((size_t)chunk_cap, tokens.size() - off);
         bool last = (off + (size_t)chunk == tokens.size());
         if (!impl_->forward_chunk(tokens.data() + off, chunk, last, last ? &logits_out : nullptr, err,
                                   nullptr, 0, nullptr, false, false, nullptr, do_mtp)) {
