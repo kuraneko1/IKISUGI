@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,6 +30,8 @@ class GgufReader {
     uint64_t file_size_ = 0;
     std::unordered_map<std::string, std::string> kv_str_;
     std::unordered_map<std::string, GgufTensorEntry> tensors_;
+    struct MappedRange { void* base = nullptr; size_t length = 0; };
+    std::vector<MappedRange> mapped_ranges_;
 
     static bool read_exact(int fd, uint64_t& off, void* dst, size_t n) {
         if (n > 0 && off > (uint64_t)std::numeric_limits<int64_t>::max() - n) return false;
@@ -105,6 +108,10 @@ public:
     GgufReader& operator=(const GgufReader&) = delete;
 
     void close() {
+        for (auto& m : mapped_ranges_) {
+            if (m.base && m.base != MAP_FAILED && m.length > 0) ::munmap(m.base, m.length);
+        }
+        mapped_ranges_.clear();
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
         data_offset_ = 0;
         file_size_ = 0;
@@ -274,8 +281,71 @@ public:
         return true;
     }
 
+    // Map a read-only byte range of the GGUF file (Issue #151). The returned pointer stays valid
+    // until close()/destruction; used to reference tok_embeddings directly without a host copy.
+    bool mmap_range(uint64_t file_offset, uint64_t nbytes, const uint8_t*& out, std::string& err) {
+        out = nullptr;
+        if (fd_ < 0) { err = "GGUF reader is not open"; return false; }
+        if (file_offset > file_size_ || nbytes > file_size_ - file_offset) {
+            err = "GGUF mmap range out of bounds";
+            return false;
+        }
+        if (nbytes == 0) return true;
+        const long pgsz = ::sysconf(_SC_PAGESIZE);
+        const uint64_t page = (pgsz > 0) ? (uint64_t)pgsz : 4096ull;
+        const uint64_t aligned_off = file_offset - (file_offset % page);
+        const uint64_t delta = file_offset - aligned_off;
+        if (nbytes > (uint64_t)std::numeric_limits<size_t>::max() - delta) {
+            err = "GGUF mmap range too large";
+            return false;
+        }
+        if (aligned_off > (uint64_t)std::numeric_limits<off_t>::max()) {
+            err = "GGUF mmap offset out of range";
+            return false;
+        }
+        const size_t map_len = (size_t)(delta + nbytes);
+        void* p = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd_, (off_t)aligned_off);
+        if (p == MAP_FAILED) {
+            err = std::string("mmap failed for GGUF tensor range: ") + std::strerror(errno);
+            return false;
+        }
+        try {
+            mapped_ranges_.push_back({p, map_len});
+        } catch (...) {
+            ::munmap(p, map_len);
+            err = "out of memory recording GGUF mapping";
+            return false;
+        }
+        out = static_cast<const uint8_t*>(p) + delta;
+        return true;
+    }
+
     void advise_dontneed() const {
         if (fd_ >= 0) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+    }
+
+    // Drop page cache for the GGUF file while keeping the pages covering [keep_offset,
+    // keep_offset + keep_nbytes) resident for the zero-copy tok_embeddings mapping.
+    void advise_dontneed_excluding(uint64_t keep_offset, uint64_t keep_nbytes) const {
+        if (fd_ < 0) return;
+        if (keep_nbytes == 0 || keep_offset >= file_size_) {
+            advise_dontneed();
+            return;
+        }
+        const long pgsz = ::sysconf(_SC_PAGESIZE);
+        const uint64_t page = (pgsz > 0) ? (uint64_t)pgsz : 4096ull;
+        const uint64_t keep_end = (keep_nbytes > file_size_ - keep_offset)
+                                      ? file_size_ : keep_offset + keep_nbytes;
+        const uint64_t lo = keep_offset - (keep_offset % page);
+        uint64_t hi = keep_end;
+        if (hi % page != 0) {
+            const uint64_t rem = page - (hi % page);
+            hi = (hi > std::numeric_limits<uint64_t>::max() - rem)
+                     ? std::numeric_limits<uint64_t>::max() : hi + rem;
+        }
+        if (hi > file_size_) hi = file_size_;
+        if (lo > 0) (void)::posix_fadvise(fd_, 0, (off_t)lo, POSIX_FADV_DONTNEED);
+        if (hi < file_size_) (void)::posix_fadvise(fd_, (off_t)hi, (off_t)(file_size_ - hi), POSIX_FADV_DONTNEED);
     }
 };
 
