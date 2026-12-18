@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/mistral5/engine.hpp"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -233,6 +235,41 @@ __global__ void rmsnorm_kernel(float* __restrict__ out,
     __shared__ float sh[32];
     const float* xt = x + (uint64_t)t * D;
     float* yt = out + (uint64_t)t * D;
+    // Issue #32 (voltamaxxing 2-stage FP32 RMSNorm for rows >= 256): register-cached float4 loads avoid 2nd HBM2 pass!
+    if (T >= 256u && blockDim.x == 256u && (D & 3u) == 0u && D <= 3072u) {
+        const uint32_t D4 = D >> 2;
+        const float4* xt4 = reinterpret_cast<const float4*>(xt);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4* yt4 = reinterpret_cast<float4*>(yt);
+        float4 r0 = make_float4(0, 0, 0, 0), r1 = make_float4(0, 0, 0, 0), r2 = make_float4(0, 0, 0, 0);
+        float ss = 0.0f;
+        if (threadIdx.x < D4) {
+            r0 = xt4[threadIdx.x];
+            ss = fmaf(r0.x, r0.x, fmaf(r0.y, r0.y, fmaf(r0.z, r0.z, r0.w * r0.w)));
+        }
+        if (threadIdx.x + 256u < D4) {
+            r1 = xt4[threadIdx.x + 256u];
+            ss = fmaf(r1.x, r1.x, fmaf(r1.y, r1.y, fmaf(r1.z, r1.z, fmaf(r1.w, r1.w, ss))));
+        }
+        if (threadIdx.x + 512u < D4) {
+            r2 = xt4[threadIdx.x + 512u];
+            ss = fmaf(r2.x, r2.x, fmaf(r2.y, r2.y, fmaf(r2.z, r2.z, fmaf(r2.w, r2.w, ss))));
+        }
+        const float inv = rsqrtf(block_sum(ss, sh) / (float)D + eps);
+        if (threadIdx.x < D4) {
+            const float4 gw = w4[threadIdx.x];
+            yt4[threadIdx.x] = make_float4(r0.x * inv * gw.x, r0.y * inv * gw.y, r0.z * inv * gw.z, r0.w * inv * gw.w);
+        }
+        if (threadIdx.x + 256u < D4) {
+            const float4 gw = w4[threadIdx.x + 256u];
+            yt4[threadIdx.x + 256u] = make_float4(r1.x * inv * gw.x, r1.y * inv * gw.y, r1.z * inv * gw.z, r1.w * inv * gw.w);
+        }
+        if (threadIdx.x + 512u < D4) {
+            const float4 gw = w4[threadIdx.x + 512u];
+            yt4[threadIdx.x + 512u] = make_float4(r2.x * inv * gw.x, r2.y * inv * gw.y, r2.z * inv * gw.z, r2.w * inv * gw.w);
+        }
+        return;
+    }
     float ss = 0.0f;
     for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
         float v = xt[d];
@@ -2717,7 +2754,8 @@ mxfp4_moe_grouped_wmma_kernel(
     uint64_t w_byte_offset,
     float clamp_scale,
     bool split_half,
-    bool use_soa = false)
+    bool use_soa = false,
+    const int16_t* __restrict__ row_exp_in = nullptr)
 {
     using namespace nvcuda;
     __shared__ union {
@@ -2881,6 +2919,10 @@ mxfp4_moe_grouped_wmma_kernel(
             int r = idx >> 7;
             int c = idx & 127;
             float v = smem.sC[r][c];
+            if (row_exp_in) {
+                const int shift = (int)((uint32_t)(uint16_t)row_exp_in[in_row0 + r] & 0x0fffu) - 512;
+                v = ldexpf(v, shift);
+            }
             if constexpr (IS_W1) {
                 __half* ho = static_cast<__half*>(out_ptr);
                 ho[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] =
@@ -3264,6 +3306,511 @@ __global__ void gelu_exact_kernel(float* __restrict__ x, size_t n) {
     if (i < n) {
         float v = x[i];
         x[i] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+    }
+}
+
+// ---- 12. Issue #32: voltamaxxing Techniques (Scaled FP16 Packing + FP64 Repair, 32B GPU Verify, QGEMM4-TC, Chunked Argmax) ----
+__device__ __forceinline__ int16_t encode_row_exp(int shift, bool corrupt) {
+    const uint32_t u = ((uint32_t)(shift + 512) & 0x0fffu) | (corrupt ? 0x4000u : 0u);
+    return (int16_t)u;
+}
+__device__ __forceinline__ int decode_row_shift(int16_t code) {
+    return (int)((uint32_t)(uint16_t)code & 0x0fffu) - 512;
+}
+__device__ __forceinline__ bool is_row_corrupt(int16_t code) {
+    return (((uint32_t)(uint16_t)code) & 0x4000u) != 0u;
+}
+__device__ __forceinline__ float warp_max(float v) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+__device__ __forceinline__ float block_max(float v, float* sh) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    v = warp_max(v);
+    if (lane == 0u) sh[warp] = v;
+    __syncthreads();
+    if (warp == 0u) {
+        float m = (lane < nwarps) ? sh[lane] : 0.0f;
+        m = warp_max(m);
+        if (lane == 0u) sh[0] = m;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
+// Power-of-2 row-scaled FP16 packing (optional fused clamped SqReLU when apply_sqrelu == true).
+// Maps finite row max |x| strictly into [4096, 8192) via shift = ilogbf(row_max) - 12 (zero FP16 overflow/underflow).
+// Grid: (pad_rows), blockDim = 256.
+template <bool APPLY_SQRELU>
+__global__ void pack_scaled_f16_rows_kernel(__half* __restrict__ dst,
+                                            int16_t* __restrict__ row_exp,
+                                            const float* __restrict__ src,
+                                            uint32_t rows, uint32_t cols, uint32_t pad_rows,
+                                            float clamp_scale,
+                                            Mistral5VerifyState* __restrict__ vst) {
+    const uint32_t r = blockIdx.x;
+    if (r >= pad_rows) return;
+    __half* dst_r = dst + (uint64_t)r * cols;
+    if (r >= rows) {
+        for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) dst_r[c] = __float2half_rn(0.0f);
+        if (threadIdx.x == 0u && row_exp) row_exp[r] = encode_row_exp(0, false);
+        return;
+    }
+
+    __shared__ float sh[32];
+    __shared__ uint32_t sh_bad;
+    __shared__ int sh_shift;
+    if (threadIdx.x == 0u) sh_bad = 0u;
+    __syncthreads();
+
+    const float* src_r = src + (uint64_t)r * cols;
+    float lmax = 0.0f;
+    uint32_t lbad = 0u;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = src_r[c];
+        if constexpr (APPLY_SQRELU) {
+            if (isfinite(v)) v = clamp_sqreluf(v, clamp_scale);
+        }
+        if (!isfinite(v)) {
+            ++lbad;
+        } else {
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+    }
+    if (lbad > 0u) atomicAdd(&sh_bad, lbad);
+    const float rmax = block_max(lmax, sh);
+
+    if (threadIdx.x == 0u) {
+        int shift = 0;
+        if (sh_bad == 0u && rmax > 0.0f) {
+            int e = ilogbf(rmax) - 12;
+            shift = e < -126 ? -126 : (e > 127 ? 127 : e);
+        }
+        sh_shift = shift;
+        if (vst) {
+            if (sh_bad > 0u) atomicAdd(&vst->nonfinite_count, sh_bad);
+            atomicMax(&vst->max_abs_bits, __float_as_uint(rmax));
+            if (rmax > 65504.0f) atomicAdd(&vst->overflow_rows, 1u);
+        }
+    }
+    __syncthreads();
+
+    const int shift = sh_shift;
+    const bool pre_bad = (sh_bad > 0u);
+    uint32_t rt_bad = 0u;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = src_r[c];
+        if constexpr (APPLY_SQRELU) {
+            if (isfinite(v)) v = clamp_sqreluf(v, clamp_scale);
+        }
+        if (pre_bad || !isfinite(v)) {
+            dst_r[c] = __float2half_rn(0.0f); // Prevent NaN/Inf poison in Tensor Core GEMM tile!
+        } else {
+            __half h = __float2half_rn(ldexpf(v, -shift));
+            if (!isfinite(__half2float(h))) ++rt_bad;
+            dst_r[c] = h;
+        }
+    }
+    if (rt_bad > 0u) atomicAdd(&sh_bad, rt_bad);
+    __syncthreads();
+    if (threadIdx.x == 0u && row_exp) {
+        row_exp[r] = encode_row_exp(shift, sh_bad > 0u);
+    }
+}
+
+// Gather + power-of-2 row-scaled FP16 packing for routed MoE inputs d_latent[tok_idx[i], :] -> d_moe_x_f16[i, :].
+// Grid: (n_pairs), blockDim = 256.
+__global__ void moe_gather_scaled_f16_kernel(__half* __restrict__ dst,
+                                             int16_t* __restrict__ row_exp,
+                                             const float* __restrict__ latent,
+                                             const int32_t* __restrict__ tok_idx,
+                                             uint32_t n_pairs, uint32_t LD,
+                                             Mistral5VerifyState* __restrict__ vst) {
+    const uint32_t i = blockIdx.x;
+    if (i >= n_pairs) return;
+    const int32_t t = tok_idx[i];
+    const float* src_r = latent + (uint64_t)t * LD;
+    __half* dst_r = dst + (uint64_t)i * LD;
+
+    __shared__ float sh[32];
+    __shared__ uint32_t sh_bad;
+    __shared__ int sh_shift;
+    if (threadIdx.x == 0u) sh_bad = 0u;
+    __syncthreads();
+
+    float lmax = 0.0f;
+    uint32_t lbad = 0u;
+    for (uint32_t d = threadIdx.x; d < LD; d += blockDim.x) {
+        float v = src_r[d];
+        if (!isfinite(v)) ++lbad;
+        else lmax = fmaxf(lmax, fabsf(v));
+    }
+    if (lbad > 0u) atomicAdd(&sh_bad, lbad);
+    const float rmax = block_max(lmax, sh);
+
+    if (threadIdx.x == 0u) {
+        int shift = 0;
+        if (sh_bad == 0u && rmax > 0.0f) {
+            int e = ilogbf(rmax) - 12;
+            shift = e < -126 ? -126 : (e > 127 ? 127 : e);
+        }
+        sh_shift = shift;
+        if (vst) {
+            if (sh_bad > 0u) atomicAdd(&vst->nonfinite_count, sh_bad);
+            atomicMax(&vst->max_abs_bits, __float_as_uint(rmax));
+            if (rmax > 65504.0f) atomicAdd(&vst->overflow_rows, 1u);
+        }
+    }
+    __syncthreads();
+
+    const int shift = sh_shift;
+    const bool pre_bad = (sh_bad > 0u);
+    uint32_t rt_bad = 0u;
+    for (uint32_t d = threadIdx.x; d < LD; d += blockDim.x) {
+        float v = src_r[d];
+        if (pre_bad || !isfinite(v)) {
+            dst_r[d] = __float2half_rn(0.0f);
+        } else {
+            __half h = __float2half_rn(ldexpf(v, -shift));
+            if (!isfinite(__half2float(h))) ++rt_bad;
+            dst_r[d] = h;
+        }
+    }
+    if (rt_bad > 0u) atomicAdd(&sh_bad, rt_bad);
+    __syncthreads();
+    if (threadIdx.x == 0u) row_exp[i] = encode_row_exp(shift, sh_bad > 0u);
+}
+
+// Unscale GEMM FP32 output rows [rows, out_dim] by 2^{shift[r]}; flags row_exp[r] |= 0x4000 if unscaled output overflows.
+// Grid: (ceil(out_dim / 256), rows), blockDim = 256.
+__global__ void unscale_pow2_rows_kernel(float* __restrict__ out,
+                                         int16_t* __restrict__ row_exp,
+                                         uint32_t rows, uint32_t out_dim) {
+    const uint32_t o = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = blockIdx.y;
+    if (r >= rows || o >= out_dim) return;
+    const int16_t code = row_exp[r];
+    if (is_row_corrupt(code)) return; // Will be recomputed in FP64 FMA by repair kernel
+    const int shift = decode_row_shift(code);
+    const uint64_t idx = (uint64_t)r * out_dim + o;
+    const float u = ldexpf(out[idx], shift);
+    out[idx] = u;
+    if (!isfinite(u)) {
+        uint32_t* w32 = reinterpret_cast<uint32_t*>(&row_exp[r & ~1u]);
+        atomicOr(w32, (r & 1u) ? 0x40000000u : 0x00004000u);
+    }
+}
+
+// Selective IEEE-754 FP64 FMA row repair for corrupted rows (voltamaxxing repair path).
+// Healthy rows return immediately on line 1 (~1.5 us no-op across whole batch!).
+// Grid: (rows), blockDim = 256 (8 warps).
+template <bool APPLY_SQRELU>
+__global__ void repair_corrupted_rows_f64_f16w_kernel(float* __restrict__ out,
+                                                      const int16_t* __restrict__ row_exp,
+                                                      const float* __restrict__ x_f32,
+                                                      const __half* __restrict__ W_f16,
+                                                      uint32_t rows, uint32_t out_dim, uint32_t in_dim,
+                                                      float clamp_scale,
+                                                      Mistral5VerifyState* __restrict__ vst) {
+    const uint32_t r = blockIdx.x;
+    if (r >= rows || !is_row_corrupt(row_exp[r])) return;
+    if (threadIdx.x == 0u && vst) atomicAdd(&vst->repair_rows, 1u);
+
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t nwarps = blockDim.x >> 5;
+    const float* xr = x_f32 + (uint64_t)r * in_dim;
+    float* yr = out + (uint64_t)r * out_dim;
+
+    for (uint32_t o = warp; o < out_dim; o += nwarps) {
+        const __half* wo = W_f16 + (uint64_t)o * in_dim;
+        double acc = 0.0;
+        for (uint32_t k = lane; k < in_dim; k += 32u) {
+            float xv = xr[k];
+            if constexpr (APPLY_SQRELU) {
+                if (isfinite(xv)) xv = clamp_sqreluf(xv, clamp_scale);
+            }
+            acc = fma((double)xv, (double)__half2float(wo[k]), acc);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0u) yr[o] = (float)acc;
+    }
+}
+
+// 32-Byte GPU-Resident Verify State kernels (voltamaxxing vm_step_state ABI, zero D2H sync, CUDA Graph safe).
+__global__ void verify_init_kernel(Mistral5VerifyState* __restrict__ st) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        st->token_fnv1a = 2166136261u;
+        st->nonfinite_count = 0u;
+        st->max_abs_bits = 0u;
+        st->overflow_rows = 0u;
+        st->step_count = 0u;
+        st->expert_vram_hits = 0u;
+        st->expert_ram_misses = 0u;
+        st->repair_rows = 0u;
+    }
+}
+
+// Updates rolling 32-bit FNV-1a token hash, activation max_abs & nonfinite counters, and expert hit/miss stats on-GPU.
+// Grid: (1), blockDim = 256 (fully capturable inside decode / verify / MTP CUDA Graphs!).
+__global__ void verify_inspect_and_hash_kernel(Mistral5VerifyState* __restrict__ st,
+                                               const float* __restrict__ act, uint32_t n_act,
+                                               const int32_t* __restrict__ toks, uint32_t n_toks,
+                                               const int32_t* __restrict__ top_slot, uint32_t n_slots) {
+    if (!st) return;
+    __shared__ float sh[32];
+    float lmax = 0.0f;
+    uint32_t lbad = 0u;
+    for (uint32_t i = threadIdx.x; i < n_act; i += blockDim.x) {
+        float v = act[i];
+        if (!isfinite(v)) ++lbad;
+        else lmax = fmaxf(lmax, fabsf(v));
+    }
+    if (lbad > 0u) atomicAdd(&st->nonfinite_count, lbad);
+    const float bmax = block_max(lmax, sh);
+
+    uint32_t hits = 0u, miss = 0u;
+    if (top_slot) {
+        for (uint32_t i = threadIdx.x; i < n_slots; i += blockDim.x) {
+            if (top_slot[i] >= 0) ++hits;
+            else ++miss;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            hits += __shfl_down_sync(0xffffffffu, hits, off);
+            miss += __shfl_down_sync(0xffffffffu, miss, off);
+        }
+        if ((threadIdx.x & 31u) == 0u) {
+            if (hits > 0u) atomicAdd(&st->expert_vram_hits, hits);
+            if (miss > 0u) atomicAdd(&st->expert_ram_misses, miss);
+        }
+    }
+
+    if (threadIdx.x == 0u) {
+        atomicMax(&st->max_abs_bits, __float_as_uint(bmax));
+        if (bmax > 65504.0f) atomicAdd(&st->overflow_rows, 1u);
+        if (toks && n_toks > 0u) {
+            uint32_t h = st->token_fnv1a;
+            for (uint32_t t = 0u; t < n_toks; ++t) {
+                h ^= (uint32_t)toks[t];
+                h *= 16777619u;
+            }
+            st->token_fnv1a = h;
+            st->step_count += n_toks;
+        }
+    }
+}
+
+// voltamaxxing vm_unpack4 (MXFP4 group-32 E2M1 + UE8M0) 17-byte block unpacker -> 32 FP16 elements.
+__device__ __forceinline__ void mxfp4_vm_unpack4_half16(__half* __restrict__ dst32,
+                                                        const uint8_t* __restrict__ blk17,
+                                                        int half_i,
+                                                        bool split_half) {
+    float df = ue8m0_f32(__ldg(blk17)) * 0.5f;
+    if (df > 5456.0f) df = 5456.0f;
+    const __half2 dh2 = __half2half2(__float2half_rn(df));
+    const int j0 = half_i << 3; // 0 or 8 (8 packed bytes = 16 E2M1 values)
+    if (!split_half) {
+        __half2* out2 = reinterpret_cast<__half2*>(dst32 + (j0 << 1));
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out2[j] = __hmul2(fp4_byte_to_h2(__ldg(blk17 + 1 + j0 + j)), dh2);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            __half2 hv = __hmul2(fp4_byte_to_h2(__ldg(blk17 + 1 + j0 + j)), dh2);
+            dst32[j0 + j]      = __low2half(hv);
+            dst32[j0 + j + 16] = __high2half(hv);
+        }
+    }
+}
+
+// voltamaxxing vm_qgemm4_tc-style 4-bit Tensor Core Reference Kernel (Issue #32 A/B vs mxfp4_moe_grouped_wmma_kernel):
+//   M_TILE = 64, N_TILE = 64, K_TILE = 32 (4 warps = 2x2 warps, each warp computes 32x32 via 2x2 WMMA 16x16x16),
+//   fusing MXFP4 group-32 E2M1 unpack directly from global memory into FP16 shared memory tiles sB[64][40].
+template <bool IS_W1>
+__global__ void __launch_bounds__(128, 4)
+mxfp4_qgemm4_tc_ref_kernel(
+    void* __restrict__ out_ptr,
+    const __half* __restrict__ in_ptr,
+    const uint8_t* __restrict__ blob_base,
+    const MoETile* __restrict__ tiles,
+    int n_tiles,
+    int N, int K,
+    uint32_t row_bytes,
+    uint64_t w_byte_offset,
+    float clamp_scale,
+    bool split_half,
+    const int16_t* __restrict__ row_exp_in = nullptr)
+{
+    using namespace nvcuda;
+    __shared__ union {
+        struct {
+            __half sA[64][40]; // 5.12 KiB
+            __half sB[64][40]; // 5.12 KiB
+        } ab;
+        float sC[64][64];      // 16.38 KiB
+    } smem;
+
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int wm = warp >> 1;    // 0..1 (32 M rows/warp)
+    const int wn = warp & 1;     // 0..1 (32 N cols/warp)
+    const int nb_k = K >> 5;
+
+    for (int t_idx = blockIdx.x; t_idx < n_tiles; t_idx += gridDim.x) {
+        const MoETile tl = tiles[t_idx];
+        const int n0 = tl.n_tile * 64;
+        const int m_rem = tl.cnt - tl.m_local;
+        const int m_valid = m_rem < 64 ? m_rem : 64;
+        const int in_row0 = (IS_W1 ? tl.x_off : tl.h_off) + tl.m_local;
+        const uint8_t* w_base = blob_base + tl.blob_off + w_byte_offset;
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+                wmma::fill_fragment(acc[mi][ni], 0.0f);
+
+        for (int kb = 0; kb < nb_k; ++kb) {
+            // Load sA[64][32]: 128 threads x 4 uint2 (16 halfs/thread)
+            #pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const int idx = pass * 128 + tid; // 0..511
+                const int r = idx >> 3;           // 0..63
+                const int c4 = (idx & 7) << 2;    // 0..28
+                if (r < m_valid) {
+                    const uint64_t base = (uint64_t)(in_row0 + r) * (uint64_t)K + (uint64_t)(kb << 5) + c4;
+                    *reinterpret_cast<uint2*>(&smem.ab.sA[r][c4]) =
+                        __ldg(reinterpret_cast<const uint2*>(in_ptr + base));
+                } else {
+                    *reinterpret_cast<uint2*>(&smem.ab.sA[r][c4]) = make_uint2(0, 0);
+                }
+            }
+            // Fused global MXFP4 unpack -> sB[64][32]: 128 threads = 64 rows x 2 halves
+            {
+                const int row = tid >> 1;
+                const int half_i = tid & 1;
+                if (n0 + row < N) {
+                    const uint8_t* blk = w_base + (uint64_t)(n0 + row) * (uint64_t)row_bytes + (uint64_t)kb * 17u;
+                    mxfp4_vm_unpack4_half16(smem.ab.sB[row], blk, half_i, split_half);
+                } else {
+                    __half2* z2 = reinterpret_cast<__half2*>(&smem.ab.sB[row][half_i << 4]);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) z2[j] = __floats2half2_rn(0.0f, 0.0f);
+                }
+            }
+            __syncthreads();
+
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                wmma::load_matrix_sync(fa[0], &smem.ab.sA[wm * 32 + 0][ks * 16], 40);
+                wmma::load_matrix_sync(fa[1], &smem.ab.sA[wm * 32 + 16][ks * 16], 40);
+                wmma::load_matrix_sync(fb[0], &smem.ab.sB[wn * 32 + 0][ks * 16], 40);
+                wmma::load_matrix_sync(fb[1], &smem.ab.sB[wn * 32 + 16][ks * 16], 40);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+                    #pragma unroll
+                    for (int ni = 0; ni < 2; ++ni)
+                        wmma::mma_sync(acc[mi][ni], fa[mi], fb[ni], acc[mi][ni]);
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+                wmma::store_matrix_sync(&smem.sC[wm * 32 + mi * 16][wn * 32 + ni * 16],
+                                        acc[mi][ni], 64, wmma::mem_row_major);
+        __syncthreads();
+
+        const int out_row0 = (IS_W1 ? tl.h_off : tl.x_off) + tl.m_local;
+        for (int idx = tid; idx < m_valid * 64; idx += 128) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            if (n0 + c >= N) continue;
+            float v = smem.sC[r][c];
+            if (row_exp_in) {
+                const int shift = decode_row_shift(row_exp_in[in_row0 + r]);
+                v = ldexpf(v, shift);
+            }
+            if constexpr (IS_W1) {
+                __half* ho = static_cast<__half*>(out_ptr);
+                ho[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] =
+                    __float2half_rn(clamp_f16_range(clamp_sqreluf(v, clamp_scale)));
+            } else {
+                float* yo = static_cast<float*>(out_ptr);
+                yo[(uint64_t)(out_row0 + r) * (uint64_t)N + (n0 + c)] = v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Chunked greedy argmax over [T, V_chunk] at vocabulary offset v_offset (Issue #32: shrinks d_logits residency by 8x-16x).
+// Notice: linear_fp16 stores [T, V_chunk] row-major (token t at chunk_logits + t * V_chunk).
+// Grid: (T), blockDim = 1024.
+__global__ void argmax_f32_chunk_kernel(int32_t* __restrict__ out_tok,
+                                        float* __restrict__ run_best_v,
+                                        const float* __restrict__ chunk_logits,
+                                        uint32_t T, uint32_t V_chunk, uint32_t v_offset) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const float* lt = chunk_logits + (uint64_t)t * V_chunk;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = v_offset;
+    if ((V_chunk & 3u) == 0u) {
+        const uint32_t V4 = V_chunk >> 2;
+        const float4* lt4 = reinterpret_cast<const float4*>(lt);
+        for (uint32_t i4 = tid; i4 < V4; i4 += blockDim.x) {
+            const float4 v = __ldg(lt4 + i4);
+            const uint32_t base = v_offset + (i4 << 2);
+            if (v.x > best_v || (v.x == best_v && base < best_i)) { best_v = v.x; best_i = base; }
+            if (v.y > best_v || (v.y == best_v && base + 1u < best_i)) { best_v = v.y; best_i = base + 1u; }
+            if (v.z > best_v || (v.z == best_v && base + 2u < best_i)) { best_v = v.z; best_i = base + 2u; }
+            if (v.w > best_v || (v.w == best_v && base + 3u < best_i)) { best_v = v.w; best_i = base + 3u; }
+        }
+    } else {
+        for (uint32_t i = tid; i < V_chunk; i += blockDim.x) {
+            float v = __ldg(lt + i);
+            uint32_t gi = v_offset + i;
+            if (v > best_v || (v == best_v && gi < best_i)) { best_v = v; best_i = gi; }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        uint32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sh_v[32];
+    __shared__ uint32_t sh_i[32];
+    if (lane == 0u) { sh_v[warp] = best_v; sh_i[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sh_v[0];
+        uint32_t bi = sh_i[0];
+        for (uint32_t w = 1; w < nwarps; ++w) {
+            if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) { bv = sh_v[w]; bi = sh_i[w]; }
+        }
+        if (v_offset == 0u || bv > run_best_v[t] || (bv == run_best_v[t] && (int32_t)bi < out_tok[t])) {
+            run_best_v[t] = bv;
+            out_tok[t] = (int32_t)bi;
+        }
     }
 }
 

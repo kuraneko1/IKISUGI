@@ -30,6 +30,10 @@ static void print_usage(const char* prog) {
         "  --mtp-depth <1..3>      MTP speculative draft depth (default: 3)\n"
         "  --no-cuda-graph         Disable CUDA Graph capture for T=1 decode\n"
         "  --split-half            Use GGML split-half MXFP4 nibble order instead of OCP interleaved\n"
+        "  --scaled-f16            Enable power-of-2 row-scaled FP16 packing [4096, 8192) + FP64 repair (#32)\n"
+        "  --gpu-verify            Enable 32-byte GPU-resident verify state (FNV-1a hash, NaN/max_abs) (#32)\n"
+        "  --moe-qgemm-ref         Use vm_qgemm4_tc-style 64x64x32 SMEM-dequant WMMA MoE kernel for A/B (#32)\n"
+        "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
         "  --rebalance             Rebalance V100 expert cache after warmup pass and run 2nd pass\n"
         "  --serve <port>          Launch IKISUGI WebUI & OpenAI-compatible HTTP server on <port>\n"
         "  --webui-dir <path>      Static WebUI directory (default: /home/ryu/projects/IKISUGI-mistral5/terminal/serve/web)\n",
@@ -87,6 +91,10 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-depth") gen.mtp_depth = std::atoi(need("--mtp-depth"));
         else if (a == "--no-cuda-graph") opts.use_cuda_graph = false;
         else if (a == "--split-half") opts.mxfp4_split_half = true;
+        else if (a == "--scaled-f16") opts.use_scaled_f16 = true;
+        else if (a == "--gpu-verify") opts.enable_gpu_verify = true;
+        else if (a == "--moe-qgemm-ref") opts.use_qgemm4_tc_ref = true;
+        else if (a == "--logits-chunk") opts.logits_chunk_vocab = std::atoi(need("--logits-chunk"));
         else if (a == "--rebalance") do_rebalance = true;
         else if (a == "--serve") serve_port = std::atoi(need("--serve"));
         else if (a == "--webui-dir") webui_dir = need("--webui-dir");
@@ -145,6 +153,15 @@ int main(int argc, char** argv) {
                 s.prefill_tokens, s.prefill_ms, pf_tps,
                 s.decode_tokens, s.decode_ms, dc_tps,
                 hit_pct, (unsigned long long)s.expert_hits, (unsigned long long)total_exp);
+        }
+        if (opts.enable_gpu_verify || opts.use_scaled_f16) {
+            const auto& vs = s.verify_state;
+            std::fprintf(stderr,
+                "[verify] fnv1a=0x%08x steps=%u max_abs=%.4g nonfinite=%u overflow_rows=%u repaired=%u "
+                "gpu_exp_hits=%u gpu_exp_miss=%u\n",
+                vs.token_fnv1a, vs.step_count, (double)s.verify_max_abs,
+                vs.nonfinite_count, vs.overflow_rows, vs.repair_rows,
+                vs.expert_vram_hits, vs.expert_ram_misses);
         }
         return true;
     };
