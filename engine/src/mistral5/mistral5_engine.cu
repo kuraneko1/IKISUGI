@@ -357,8 +357,8 @@ struct Mistral5Engine::Impl {
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
     static constexpr int kPpStageBufs = 3;   // 3-buffer ring eliminates MoE_Wait_StageSlot bubbles!
     static constexpr int kPpStageSlots = 32; // 32 experts/wave = 102 MiB per staging buffer
-    static constexpr int kMaxHBatchRows = 4096; // 32 MiB constant d_moe_h_f16 even at T=8192!
-    static constexpr int kMaxMoETiles = 32768;  // 1 MiB tile table for fused WMMA grouped GEMM
+    static constexpr int kMaxHBatchRows = 16384; // 128 MiB d_moe_h_f16 -> 1 single launch/layer at 1K prefill (0 sync drains!)
+    static constexpr int kMaxMoETiles = 65536;   // 2 MiB tile table for fused WMMA grouped GEMM
     uint8_t* d_pp_stage[kPpStageBufs] = {nullptr, nullptr, nullptr};
     uint8_t* h_pp_stage_pin[kPpStageBufs] = {nullptr, nullptr, nullptr};
     cudaEvent_t ev_pp_copy[kPpStageBufs] = {nullptr, nullptr, nullptr};
@@ -760,15 +760,21 @@ struct Mistral5Engine::Impl {
             return true;
         }
         // Prefill (T >= 5): V100 sm_70 FP16 Tensor Core GEMM via cuBLAS
+        // Pad N=T to multiple of 8 so cuBLAS always selects volta_s884gemm_fp16_* instead of slow Kernel2!
+        const int T_gemm = (T <= max_batch_T && d_out != d_logits) ? ((T + 7) & ~7) : T;
         if (!reuse_f16_in) {
             size_t n_in = (size_t)T * (size_t)in_dim;
             kernels::f32_to_f16_kernel<<<(uint32_t)((n_in + 255) / 256), 256, 0, stream>>>(d_x_f16, d_in, n_in);
+            if (T_gemm > T) {
+                M5_CUDA_CHECK(cudaMemsetAsync(d_x_f16 + n_in, 0,
+                    (size_t)(T_gemm - T) * (size_t)in_dim * sizeof(__half), stream));
+            }
         }
         const float alpha = 1.0f;
         const float beta = 0.0f;
         M5_CUBLAS_CHECK(cublasGemmEx(
             cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-            out_dim, T, in_dim,
+            out_dim, T_gemm, in_dim,
             &alpha,
             d_W, CUDA_R_16F, in_dim,
             d_x_f16, CUDA_R_16F, in_dim,
@@ -2217,12 +2223,12 @@ struct Mistral5Engine::Impl {
                     kernels::conv1d_silu_2d_kernel<<<dim3((uint32_t)((NH * V_DIM + 255) / 256), ty), 256, 0, stream>>>(
                         d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel);
                 } else {
-                    kernels::conv1d_silu_kernel<<<(uint32_t)((QK_DIM + 255) / 256), 256, 0, stream>>>(
-                        d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, (uint32_t)T, (uint32_t)QK_DIM, (uint32_t)cfg.gdp_conv_kernel, qh_snap);
-                    kernels::conv1d_silu_kernel<<<(uint32_t)((NH * QK_DIM + 255) / 256), 256, 0, stream>>>(
-                        d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, (uint32_t)T, (uint32_t)(NH * QK_DIM), (uint32_t)cfg.gdp_conv_kernel, kh_snap);
-                    kernels::conv1d_silu_kernel<<<(uint32_t)((NH * V_DIM + 255) / 256), 256, 0, stream>>>(
-                        d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, (uint32_t)T, (uint32_t)(NH * V_DIM), (uint32_t)cfg.gdp_conv_kernel, vh_snap);
+                    const uint32_t c_tot = (uint32_t)(QK_DIM + NH * QK_DIM + NH * V_DIM);
+                    kernels::conv1d_silu_qkv_kernel<<<(c_tot + 255u) / 256u, 256u, 0, stream>>>(
+                        d_qc, gdp_q_hist[(size_t)gi], d_q, g.q_conv, qh_snap, (uint32_t)QK_DIM,
+                        d_kc, gdp_k_hist[(size_t)gi], d_k, g.k_conv, kh_snap, (uint32_t)(NH * QK_DIM),
+                        d_vc, gdp_v_hist[(size_t)gi], d_v, g.v_conv, vh_snap, (uint32_t)(NH * V_DIM),
+                        (uint32_t)T, (uint32_t)cfg.gdp_conv_kernel);
                 }
 
                 if (!save_gdp_snap && T >= 64 && cfg.gdp_qk_head_dim == 128 && cfg.gdp_v_head_dim == 64 && NH == 3) {
@@ -2231,13 +2237,13 @@ struct Mistral5Engine::Impl {
                         d_gdp_o, gdp_S[(size_t)gi], d_qc, d_kc, d_vc, d_dec, d_beta, g.a_log, g.dt_bias,
                         (uint32_t)T, (uint32_t)cfg.gdp_qk_heads, (uint32_t)cfg.gdp_v_heads,
                         cfg.gdp_decay_lower_bound);
-                } else if (!save_gdp_snap && cfg.gdp_v_head_dim == 64) {
+                } else if (cfg.gdp_v_head_dim == 64 && cfg.gdp_qk_head_dim == 128) {
                     dim3 gdp_g((uint32_t)cfg.gdp_v_heads, 4u);
                     kernels::gdp_scan_cols_kernel<<<gdp_g, 32u, 0, stream>>>(
                         d_gdp_o, gdp_S[(size_t)gi], d_qc, d_kc, d_vc, d_dec, d_beta, g.a_log, g.dt_bias,
                         (uint32_t)T, (uint32_t)cfg.gdp_qk_heads, (uint32_t)cfg.gdp_v_heads,
                         (uint32_t)cfg.gdp_qk_head_dim, (uint32_t)cfg.gdp_v_head_dim, (uint32_t)NH,
-                        cfg.gdp_decay_lower_bound);
+                        cfg.gdp_decay_lower_bound, s_snap);
                 } else {
                     kernels::gdp_scan_kernel<<<(uint32_t)cfg.gdp_v_heads, (uint32_t)cfg.gdp_v_head_dim, 0, stream>>>(
                         d_gdp_o, gdp_S[(size_t)gi], d_qc, d_kc, d_vc, d_dec, d_beta, g.a_log, g.dt_bias,
@@ -2311,6 +2317,16 @@ struct Mistral5Engine::Impl {
                     kernels::attn_nope_mqa_fp16_wmma_prefill_kernel<<<ag, 128u, 0, stream>>>(
                         d_k, d_q, kv_k[(size_t)ai], kv_v[(size_t)ai],
                         (uint32_t)T, (uint32_t)pos, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads);
+                } else if (cfg.head_dim == 256 && T <= 4) {
+                    const uint32_t S = (T == 1) ? 16u : 8u;
+                    dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T, S);
+                    kernels::attn_nope_mqa_fp16_d256_splitkv_kernel<<<ag, 128u, 0, stream>>>(
+                        d_dsa_scores, d_q, kv_k[(size_t)ai], kv_v[(size_t)ai], sel_ptr,
+                        (uint32_t)T, (uint32_t)pos, pos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                        (uint32_t)cfg.dsa_top_k, S);
+                    dim3 rg((uint32_t)cfg.n_heads, (uint32_t)T);
+                    kernels::attn_nope_mqa_splitkv_reduce_kernel<<<rg, 256u, 0, stream>>>(
+                        d_k, d_dsa_scores, (uint32_t)T, (uint32_t)cfg.n_heads, S);
                 } else if (cfg.head_dim == 256) {
                     dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                     kernels::attn_nope_mqa_fp16_d256_kernel<<<ag, 256u, 0, stream>>>(
@@ -2451,15 +2467,21 @@ struct Mistral5Engine::Impl {
                     d_router_logits, m.router_bias,
                     (uint32_t)T, (uint32_t)NE, (uint32_t)K,
                     cfg.router_bias_logit, cfg.routed_scale);
-                if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err)) return false;
+                if (!linear_fp16(d_latent, m.down_proj, d_rx, T, LD, E, err, /*reuse_f16_in=*/true)) return false;
 
                 auto overlap_fn = [&]() -> bool {
                     if (!emit_mixer(spec, bw, d_sx, m.ffn_read, m.ffn_norm)) return false;
                     NvtxScope _nv_sh("MoE_Shared_Expert");
                     if (!linear_fp16(d_ffn_h, m.sh_w1, d_sx, T, FE, E, err)) return false;
-                    kernels::sqrelu_kernel<<<(uint32_t)(((size_t)T * FE + 255) / 256), 256, 0, stream>>>(
-                        d_ffn_h, (uint32_t)(T * FE), cfg.sqrelu_clamp_scale);
-                    if (!linear_fp16(d_u2, m.sh_w2, d_ffn_h, T, E, FE, err)) return false;
+                    const size_t n_h = (size_t)T * (size_t)FE;
+                    kernels::sqrelu_f32_to_f16_kernel<<<(uint32_t)((n_h + 255) / 256), 256, 0, stream>>>(
+                        d_x_f16, d_ffn_h, n_h, cfg.sqrelu_clamp_scale);
+                    const int T_pad = (T <= max_batch_T) ? ((T + 7) & ~7) : T;
+                    if (T_pad > T) {
+                        M5_CUDA_CHECK(cudaMemsetAsync(d_x_f16 + n_h, 0,
+                            (size_t)(T_pad - T) * (size_t)FE * sizeof(__half), stream));
+                    }
+                    if (!linear_fp16(d_u2, m.sh_w2, d_ffn_h, T, E, FE, err, /*reuse_f16_in=*/true)) return false;
                     return true;
                 };
                 if (!run_moe_prefill_tc(mi, T, overlap_fn, err)) return false;
@@ -2834,6 +2856,16 @@ struct Mistral5Engine::Impl {
                 kernels::attn_nope_mqa_fp16_wmma_prefill_kernel<<<ag, 128u, 0, stream>>>(
                     d_k, d_q, mtp_kv_k, mtp_kv_v,
                     (uint32_t)T, (uint32_t)start_mtp_pos, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads);
+            } else if (cfg.head_dim == 256 && T <= 4) {
+                const uint32_t S = (T == 1) ? 16u : 8u;
+                dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T, S);
+                kernels::attn_nope_mqa_fp16_d256_splitkv_kernel<<<ag, 128u, 0, stream>>>(
+                    d_dsa_scores, d_q, mtp_kv_k, mtp_kv_v, sel_ptr,
+                    (uint32_t)T, (uint32_t)start_mtp_pos, mpos_dev, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv_heads,
+                    (uint32_t)cfg.dsa_top_k, S);
+                dim3 rg((uint32_t)cfg.n_heads, (uint32_t)T);
+                kernels::attn_nope_mqa_splitkv_reduce_kernel<<<rg, 256u, 0, stream>>>(
+                    d_k, d_dsa_scores, (uint32_t)T, (uint32_t)cfg.n_heads, S);
             } else if (cfg.head_dim == 256) {
                 dim3 ag((uint32_t)cfg.n_heads, (uint32_t)T);
                 kernels::attn_nope_mqa_fp16_d256_kernel<<<ag, 256u, 0, stream>>>(
