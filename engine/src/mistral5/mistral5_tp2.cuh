@@ -193,7 +193,7 @@ struct Tp2Runner {
     P2PAllReduceCtx p2p;
 
     // Shared host embedding table (owned by Impl, pointer borrowed)
-    const std::vector<uint16_t>* h_tok_embd = nullptr;
+    const uint16_t* h_tok_embd = nullptr;
     bool tok_embd_is_f16 = false;
     uint16_t* h_emb_pin[2] = {nullptr, nullptr}; // pinned [kTpBatchT * E]
     uint16_t* h_mtp_emb_pin = nullptr;           // pinned [kTpBatchT * E] dedicated to MTP H2D
@@ -396,7 +396,7 @@ struct Tp2Runner {
     }
 
     bool load(GgufReader& gguf, const Mistral5Config& c, const Mistral5Options& o,
-              const std::vector<uint16_t>& emb_table, bool emb_is_f16, std::string& err) {
+              const uint16_t* emb_table, bool emb_is_f16, std::string& err) {
         destroy();
         cfg = c;
         opts = o;
@@ -413,7 +413,7 @@ struct Tp2Runner {
             std::fprintf(stderr, "[mistral5-tp2] KV cache: Q8_0%s (FP16 KV is not implemented for --tp 2)\n",
                          opts.kv_q8 ? "" : " [--kv-q8 implied]");
         }
-        h_tok_embd = &emb_table;
+        h_tok_embd = emb_table;
         tok_embd_is_f16 = emb_is_f16;
 
         E = cfg.dim;
@@ -1614,7 +1614,7 @@ struct Tp2Runner {
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
-            std::memcpy(h_emb_pin[0] + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            std::memcpy(h_emb_pin[0] + (size_t)t * E, h_tok_embd + (size_t)id * E, (size_t)E * sizeof(uint16_t));
         }
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];
@@ -2066,7 +2066,7 @@ struct Tp2Runner {
             for (int t = 0; t < tm; ++t) {
                 int32_t id = tok_m[t];
                 if (id < 0 || id >= cfg.vocab_size) id = 0;
-                std::memcpy(h_emb_pin[m] + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+                std::memcpy(h_emb_pin[m] + (size_t)t * E, h_tok_embd + (size_t)id * E, (size_t)E * sizeof(uint16_t));
             }
             for (int rk = 0; rk < 2; ++rk) {
                 auto& x = r[rk];
@@ -2429,7 +2429,7 @@ struct Tp2Runner {
         for (int t = 0; t < T; ++t) {
             int32_t id = toks[t];
             if (id < 0 || id >= cfg.vocab_size) id = 0;
-            std::memcpy(h_mtp_emb_pin + (size_t)t * E, h_tok_embd->data() + (size_t)id * E, (size_t)E * sizeof(uint16_t));
+            std::memcpy(h_mtp_emb_pin + (size_t)t * E, h_tok_embd + (size_t)id * E, (size_t)E * sizeof(uint16_t));
         }
         for (int rk = 0; rk < 2; ++rk) {
             auto& x = r[rk];

@@ -435,6 +435,25 @@ struct P2PAllReduceCtx {
 #include "mistral5_tp2.cuh"
 namespace strata::mistral5 {
 
+// Host-side buffer that allocates without value-initializing (zeroing) on growth.
+// Only use when every element that will be read is written before the first read.
+template <typename T>
+struct UninitHostBuffer {
+    std::unique_ptr<T[]> p_;
+    size_t n_ = 0;
+    void ensure(size_t n) {
+        if (n <= n_) return;
+        p_ = std::make_unique_for_overwrite<T[]>(n);
+        n_ = n;
+    }
+    T* data() { return p_.get(); }
+    const T* data() const { return p_.get(); }
+    T& operator[](size_t i) { return p_[i]; }
+    const T& operator[](size_t i) const { return p_[i]; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+};
+
 struct Mistral5Engine::Impl {
     std::unique_ptr<Tp2Runner> tp2; // Active when opts.tp_size == 2 (#66-#70)
     Mistral5Config cfg;
@@ -489,7 +508,7 @@ struct Mistral5Engine::Impl {
     std::vector<void*> pinned_allocs;
 
     // Host-resident tok_embeddings [vocab_size, dim] in BF16 (safetensors) or FP16 (GGUF)
-    std::vector<uint16_t> h_tok_embd_bf16;
+    UninitHostBuffer<uint16_t> h_tok_embd_bf16;
     bool tok_embd_is_f16 = false;
     GgufReader gguf_reader;
     bool use_gguf = false;
@@ -584,7 +603,7 @@ struct Mistral5Engine::Impl {
     int n_moe_total = 0;     // 28 (or 29 with MTP)
     int vram_slots = 0;
     uint8_t* d_expert_cache = nullptr;      // [vram_slots * expert_bytes] on V100 VRAM
-    std::vector<uint8_t> h_ram_experts;     // contiguous Host RAM arena for non-VRAM experts
+    UninitHostBuffer<uint8_t> h_ram_experts;     // contiguous Host RAM arena for non-VRAM experts
     int ram_slots = 0;
 
     // Residency maps:
@@ -1077,7 +1096,7 @@ struct Mistral5Engine::Impl {
     int32_t* h_argmax_pin = nullptr;        // [mtp_max_verify]
     kernels::MtpDraftSample* h_draft_sample_pin = nullptr;   // [1]
     kernels::MtpVerifyResult* h_mtp_verify_res_pin = nullptr; // [1]
-    std::vector<float> h_cpu_job_outs;      // [T * 10 * 768]
+    UninitHostBuffer<float> h_cpu_job_outs;      // [T * 10 * 768]
     std::vector<Mxfp4CpuPool::Job> cpu_jobs;
 
     // Issue #37: On-demand Pixtral Vision slab in pinned Host RAM + hysteresis VRAM cache
@@ -1256,7 +1275,8 @@ struct Mistral5Engine::Impl {
 
     bool upload_f32_tensor(const SafetensorsStore& st, const std::string& key,
                            float*& d_ptr, size_t expected_elems, std::string& err) {
-        std::vector<float> tmp(expected_elems);
+        UninitHostBuffer<float> tmp;
+        tmp.ensure(expected_elems);
         if (use_gguf) {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
@@ -1271,7 +1291,8 @@ struct Mistral5Engine::Impl {
                     err = "GGUF tensor size mismatch for " + key;
                     return false;
                 }
-                std::vector<uint16_t> h16(expected_elems);
+                UninitHostBuffer<uint16_t> h16;
+                h16.ensure(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) tmp[i] = f16_bits_to_f32(h16[i]);
             } else if (ge->ggml_type == 30) {
@@ -1279,7 +1300,8 @@ struct Mistral5Engine::Impl {
                     err = "GGUF tensor size mismatch for " + key;
                     return false;
                 }
-                std::vector<uint16_t> h16(expected_elems);
+                UninitHostBuffer<uint16_t> h16;
+                h16.ensure(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, h16.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) tmp[i] = bf16_to_f32(h16[i]);
             } else {
@@ -1313,8 +1335,8 @@ struct Mistral5Engine::Impl {
 
     bool upload_f16_matrix(const SafetensorsStore& st, const std::string& key,
                            __half*& d_ptr, size_t expected_elems,
-                           std::vector<uint16_t>& host_scratch, std::string& err) {
-        if (host_scratch.size() < expected_elems) host_scratch.resize(expected_elems);
+                           UninitHostBuffer<uint16_t>& host_scratch, std::string& err) {
+        host_scratch.ensure(expected_elems);
         if (use_gguf) {
             const GgufTensorEntry* ge = gguf_reader.find(key);
             if (!ge) { err = "missing GGUF tensor: " + key; return false; }
@@ -1329,7 +1351,8 @@ struct Mistral5Engine::Impl {
                     err = "GGUF tensor size mismatch for " + key;
                     return false;
                 }
-                std::vector<float> tmp(expected_elems);
+                UninitHostBuffer<float> tmp;
+                tmp.ensure(expected_elems);
                 if (!gguf_reader.read_tensor(*ge, tmp.data())) { err = "failed reading GGUF tensor: " + key; return false; }
                 for (size_t i = 0; i < expected_elems; ++i) host_scratch[i] = f32_to_f16(tmp[i]);
             } else if (ge->ggml_type == 30) {
@@ -2179,7 +2202,7 @@ struct Mistral5Engine::Impl {
         // 1. Copy tok_embeddings to Host RAM (1.5 GiB BF16 or FP16) so VRAM stays free for experts.
         {
             size_t elems = (size_t)cfg.vocab_size * (size_t)E;
-            h_tok_embd_bf16.resize(elems);
+            h_tok_embd_bf16.ensure(elems);
             if (use_gguf) {
                 const GgufTensorEntry* ge = gguf_reader.find("tok_embeddings.weight");
                 if (!ge) { err = "tok_embeddings.weight missing in GGUF"; return false; }
@@ -2207,7 +2230,7 @@ struct Mistral5Engine::Impl {
             if (opts.gpu2_id < 0) { err = "--tp 2 requires --gpus <id0,id1> (or --gpu2)"; return false; }
             if (!use_gguf) { err = "--tp 2 currently requires native GGUF model"; return false; }
             tp2 = std::make_unique<Tp2Runner>();
-            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16, tok_embd_is_f16, err)) {
+            if (!tp2->load(gguf_reader, cfg, opts, h_tok_embd_bf16.data(), tok_embd_is_f16, err)) {
                 tp2.reset();
                 return false;
             }
@@ -2221,7 +2244,7 @@ struct Mistral5Engine::Impl {
         }
 
         // 2. Upload top-level + per-block Dense weights to Stage 0 / Stage 1 in FP16/FP32.
-        std::vector<uint16_t> f16_scratch;
+        UninitHostBuffer<uint16_t> f16_scratch;
         if (!switch_stage(n_stages - 1, err)) return false;
         if (!upload_f32_tensor(st, "wide_residual_readout.read_logit", d_wr_readout, (size_t)WR, err)) return false;
         if (!upload_f32_tensor(st, "norm.weight", d_out_norm, (size_t)E, err)) return false;
@@ -2430,9 +2453,6 @@ struct Mistral5Engine::Impl {
                 vision_in_vram = true;
             }
         }
-        f16_scratch.clear();
-        f16_scratch.shrink_to_fit();
-
         // 3. Allocate FP16 or Q8_0 KV Cache + DSA Indexer K Cache + GDP states on their owning stage.
         dsa_batch = (opts.max_ctx > 262144) ? 8 : kDsaBatch;
         if (opts.kv_q8) {
@@ -2596,7 +2616,7 @@ struct Mistral5Engine::Impl {
         if (n_stages == 2 && !p2p_ok) {
             if (!pin_alloc(h_handoff_R_pin, (size_t)kMaxSlabT * WR * E, err)) return false;
         }
-        h_cpu_job_outs.resize((size_t)T * cfg.top_k * LD);
+        h_cpu_job_outs.ensure((size_t)T * cfg.top_k * LD);
         cpu_jobs.reserve((size_t)T * cfg.top_k);
 
         const int n_pp_bufs_stage = (n_stages == 2) ? 2 : kPpStageBufs;
@@ -3010,7 +3030,7 @@ struct Mistral5Engine::Impl {
         // Phase-Split tail backup only needed in single-GPU mode when experts overflow to Host RAM
         phase_backup_cap = (n_stages == 1 && ram_slots > 0) ? std::min(vram_slots / 3, 1200) : 0;
         phase_tail_owner.assign((size_t)phase_backup_cap, {-1, -1});
-        h_ram_experts.resize((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
+        h_ram_experts.ensure((size_t)(ram_slots + phase_backup_cap) * expert_bytes);
         h_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
         h_ram_slot_of.assign((size_t)n_moe_total, std::vector<int32_t>((size_t)NE, -1));
 
