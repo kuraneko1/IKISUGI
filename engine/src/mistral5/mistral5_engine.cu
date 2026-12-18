@@ -1089,6 +1089,8 @@ struct Mistral5Engine::Impl {
     bool vision_in_vram = false;
     std::chrono::steady_clock::time_point vision_last_used{};
     double last_vision_dma_ms = 0.0;
+    int vision_load_failures = 0;
+    std::chrono::steady_clock::time_point vision_load_retry_after{};
     // Issue #87/#102: reusable, capacity-variable temporary GPU workspace (lifetime-aliased inside encode_image).
     void* vision_ws = nullptr;
     size_t vision_ws_bytes = 0;
@@ -1172,31 +1174,61 @@ struct Mistral5Engine::Impl {
             return true;
         }
         if (!switch_stage(0, err)) return false;
-        auto t0 = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (vision_load_failures > 0 && now < vision_load_retry_after) {
+            // Issue #110: OOM retry backoff — stay on pinned-RAM streaming instead of retrying the
+            // 3.08 GiB slab allocation on every image request.
+            point_vision_to_pinned();
+            vision_last_used = now;
+            return true;
+        }
+        // Release any cached temporary workspace first so the on-demand slab can fit under VRAM pressure.
+        release_vision_workspace("vision slab load");
+        auto t0 = now;
         void* raw = nullptr;
         cudaError_t ce = cudaMalloc(&raw, vision_slab_bytes);
         if (ce != cudaSuccess) {
-            // Clear sticky OOM error and fall back to zero-VRAM-pressure pinned-RAM streaming (~67 MiB temp buffer)!
+            // Clear sticky OOM error and fall back to zero-VRAM-pressure pinned-RAM streaming.
+            const std::string ce_msg = cudaGetErrorString(ce);
             cudaGetLastError();
-            for (const auto& sl : vision_slab_slots) {
-                *sl.ptr_field = static_cast<void*>(h_vision_blob_pin + sl.offset);
-            }
+            point_vision_to_pinned();
             vision_in_vram = false;
+            ++vision_load_failures;
+            const int shift = std::min(vision_load_failures - 1, 5);
+            const int delay_sec = std::min(60, 2 << shift);
+            vision_load_retry_after = now + std::chrono::seconds(delay_sec);
             if (opts.verbose) {
-                std::fprintf(stderr, "[mistral5] On-demand Vision: GPU 0 VRAM full -> streaming %.2f GiB from pinned RAM (~67 MiB temp buf)\n",
-                             (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0));
+                std::fprintf(stderr, "[mistral5] On-demand Vision: GPU 0 VRAM full (%s) -> streaming %.2f GiB from pinned RAM (retry in %ds)\n",
+                             ce_msg.c_str(), (double)vision_slab_bytes / (1024.0 * 1024.0 * 1024.0), delay_sec);
             }
+            vision_last_used = now;
             return true;
         }
         d_vision_blob = static_cast<uint8_t*>(raw);
-        M5_CUDA_CHECK(cudaMemcpyAsync(d_vision_blob, h_vision_blob_pin, vision_slab_bytes,
-                                      cudaMemcpyHostToDevice, stream));
-        M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+        cudaError_t cpy = cudaMemcpyAsync(d_vision_blob, h_vision_blob_pin, vision_slab_bytes,
+                                          cudaMemcpyHostToDevice, stream);
+        if (cpy == cudaSuccess) cpy = cudaStreamSynchronize(stream);
+        if (cpy != cudaSuccess) {
+            const std::string cpy_msg = cudaGetErrorString(cpy);
+            cudaGetLastError();
+            cudaFree(d_vision_blob);
+            d_vision_blob = nullptr;
+            point_vision_to_pinned();
+            vision_in_vram = false;
+            ++vision_load_failures;
+            const int shift = std::min(vision_load_failures - 1, 5);
+            const int delay_sec = std::min(60, 2 << shift);
+            vision_load_retry_after = now + std::chrono::seconds(delay_sec);
+            err = "on-demand vision slab upload failed: " + cpy_msg;
+            return false;
+        }
         for (const auto& sl : vision_slab_slots) {
             *sl.ptr_field = static_cast<void*>(d_vision_blob + sl.offset);
         }
         vision_in_vram = true;
-        vision_last_used = std::chrono::steady_clock::now();
+        vision_load_failures = 0;
+        vision_load_retry_after = std::chrono::steady_clock::time_point{};
+        vision_last_used = now;
         last_vision_dma_ms = std::chrono::duration<double, std::milli>(vision_last_used - t0).count();
         if (opts.verbose) {
             std::fprintf(stderr, "[mistral5] On-demand Vision loaded to GPU 0: %.2f GiB in %.1f ms (%.2f GB/s)\n",
