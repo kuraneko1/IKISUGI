@@ -748,10 +748,11 @@ inline int run_http_server(Mistral5Engine& engine,
 
     std::mutex eng_mu;
     std::mutex settings_mu;
+    std::mutex image_decode_mu;
     std::string saved_settings = "{}";
     std::atomic<bool> is_generating{false};
     std::atomic<int> active_conns{0};
-    constexpr int kMaxConns = 64;
+    constexpr int kMaxConns = 16;
     constexpr size_t kMaxHeader = 64u * 1024u;
     constexpr size_t kMaxBody = 32u * 1024u * 1024u;
     constexpr size_t kMaxJsonNodes = 262144u;
@@ -860,6 +861,7 @@ inline int run_http_server(Mistral5Engine& engine,
         auto qpos = path.find('?');
         if (qpos != std::string::npos) path = path.substr(0, qpos);
         std::string body = req.substr(header_end + 4, content_len);
+        std::string().swap(req); // release the raw request buffer before parsing/generation
         const long long created = (long long)std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
         if (method == "OPTIONS") {
@@ -1019,8 +1021,11 @@ inline int run_http_server(Mistral5Engine& engine,
             int img_count = 0;
             const JsonVal* tools_ptr = j.has("tools") ? &j["tools"] : nullptr;
             const JsonVal* tool_choice_ptr = j.has("tool_choice") ? &j["tool_choice"] : nullptr;
+            const int tools_count = (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0;
             std::string prompt = format_mistral_chat_prompt(
                 j["messages"], reasoning_effort, strip_hist_think, img_uri, &img_count, tools_ptr, tool_choice_ptr);
+            j = JsonVal{};
+            std::string().swap(body);
             if (img_count > 1) {
                 send_http_response(fd, 400, "Bad Request", "application/json",
                     "{\"error\":{\"message\":\"only one image per request is supported\"}}");
@@ -1036,7 +1041,14 @@ inline int run_http_server(Mistral5Engine& engine,
             std::string img_tmp_path;
             bool has_img = false;
             if (!img_uri.empty()) {
-                if (!save_data_uri_to_tmp(img_uri, img_tmp_path)) {
+                bool saved = false;
+                {
+                    // Serialize base64 decode + temp file write to cap peak host RAM.
+                    std::lock_guard<std::mutex> ilk(image_decode_mu);
+                    saved = save_data_uri_to_tmp(img_uri, img_tmp_path);
+                }
+                std::string().swap(img_uri);
+                if (!saved) {
                     send_http_response(fd, 400, "Bad Request", "application/json",
                         "{\"error\":{\"message\":\"invalid or unsupported image data URI\"}}");
                     close_fd();
@@ -1047,12 +1059,17 @@ inline int run_http_server(Mistral5Engine& engine,
             auto cleanup_img = [&]() {
                 if (!img_tmp_path.empty()) { ::unlink(img_tmp_path.c_str()); img_tmp_path.clear(); }
             };
-            const std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
+            std::vector<int32_t> prompt_ids = engine.encode(prompt, true);
             const int prompt_tokens = (int)prompt_ids.size();
+            if (has_img) {
+                // generate_with_image tokenizes the prompt internally; drop the duplicate id list.
+                std::vector<int32_t>().swap(prompt_ids);
+            } else {
+                std::string().swap(prompt);
+            }
             std::fprintf(stderr, "[mistral5] REQ stream=%d prompt_toks=%d max_toks=%d temp=%.2f tools=%d img=%d pos=%d\n",
                          stream ? 1 : 0, prompt_tokens, gp.max_tokens, gp.temperature,
-                         (tools_ptr && tools_ptr->type == JsonVal::J_ARR) ? (int)tools_ptr->arr.size() : 0,
-                         has_img ? 1 : 0, engine.current_pos());
+                         tools_count, has_img ? 1 : 0, engine.current_pos());
 
             std::lock_guard<std::mutex> lk(eng_mu);
             if (has_img) engine.reset();
