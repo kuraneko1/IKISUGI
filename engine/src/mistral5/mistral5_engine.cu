@@ -1996,6 +1996,15 @@ struct Mistral5Engine::Impl {
         SafetensorsStore st;
         if (use_gguf) {
             if (!gguf_reader.open(model_dir, err)) return false;
+            const std::string* arch = gguf_reader.kv_str("general.architecture");
+            if (!arch) {
+                err = "GGUF missing general.architecture (expected 'mistral5')";
+                return false;
+            }
+            if (*arch != "mistral5") {
+                err = "GGUF general.architecture mismatch: expected 'mistral5', got '" + *arch + "'";
+                return false;
+            }
             const std::string* pj = gguf_reader.kv_str("mistral5.params_json");
             const std::string* tj = gguf_reader.kv_str("mistral5.tekken_json");
             if (!pj || !tj) { err = "GGUF missing mistral5.params_json or mistral5.tekken_json"; return false; }
