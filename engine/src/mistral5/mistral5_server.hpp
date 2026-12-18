@@ -518,25 +518,51 @@ struct ThinkStreamSplitter {
     std::string tool_buf;
     int tool_call_index = 0;
 
+    // Returns 1..4 for a complete valid UTF-8 sequence starting at i,
+    // 0 for an incomplete but still-valid prefix at the end of s, and -1 for invalid bytes.
+    static int utf8_seq_status(const std::string& s, size_t i) {
+        const size_t n = s.size();
+        const unsigned char c = (unsigned char)s[i];
+        auto cont = [&](size_t k) {
+            return k < n && ((unsigned char)s[k] & 0xC0) == 0x80;
+        };
+        if (c < 0x80) return 1;
+        if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n) return 0;
+            return cont(i + 1) ? 2 : -1;
+        }
+        if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 1 >= n) return 0;
+            const unsigned char b1 = (unsigned char)s[i + 1];
+            if (c == 0xE0) { if (b1 < 0xA0 || b1 > 0xBF) return -1; }        // no 3-byte overlong
+            else if (c == 0xED) { if (b1 < 0x80 || b1 > 0x9F) return -1; }   // no UTF-16 surrogates
+            else if (b1 < 0x80 || b1 > 0xBF) return -1;
+            if (i + 2 >= n) return 0;
+            return cont(i + 2) ? 3 : -1;
+        }
+        if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 1 >= n) return 0;
+            const unsigned char b1 = (unsigned char)s[i + 1];
+            if (c == 0xF0) { if (b1 < 0x90 || b1 > 0xBF) return -1; }        // no 4-byte overlong
+            else if (c == 0xF4) { if (b1 < 0x80 || b1 > 0x8F) return -1; }   // no > U+10FFFF
+            else if (b1 < 0x80 || b1 > 0xBF) return -1;
+            if (i + 2 >= n) return 0;
+            if (!cont(i + 2)) return -1;
+            if (i + 3 >= n) return 0;
+            return cont(i + 3) ? 4 : -1;
+        }
+        return -1;
+    }
+
     // Length of the prefix of s that is not a truncated trailing UTF-8 sequence.
     static size_t complete_utf8_len(const std::string& s) {
         size_t i = 0, last = 0;
         const size_t n = s.size();
         while (i < n) {
-            unsigned char c = (unsigned char)s[i];
-            if (c < 0x80) { ++i; last = i; continue; }
-            int need = 0;
-            if ((c & 0xE0) == 0xC0) need = 2;
-            else if ((c & 0xF0) == 0xE0) need = 3;
-            else if ((c & 0xF8) == 0xF0) need = 4;
-            else { ++i; last = i; continue; } // invalid lead; sanitize later
-            if (i + (size_t)need > n) break;
-            bool ok = true;
-            for (int k = 1; k < need; ++k) {
-                if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
-            }
-            if (!ok) { ++i; last = i; continue; }
-            i += (size_t)need;
+            int st = utf8_seq_status(s, i);
+            if (st < 0) { ++i; last = i; continue; } // invalid byte; sanitize later
+            if (st == 0) break;                      // truncated valid prefix; hold
+            i += (size_t)st;
             last = i;
         }
         return last;
@@ -549,20 +575,8 @@ struct ThinkStreamSplitter {
         size_t i = 0;
         const size_t n = s.size();
         while (i < n) {
-            unsigned char c = (unsigned char)s[i];
-            if (c < 0x80) { out.push_back((char)c); ++i; continue; }
-            int need = 0;
-            if ((c & 0xE0) == 0xC0) need = 2;
-            else if ((c & 0xF0) == 0xE0) need = 3;
-            else if ((c & 0xF8) == 0xF0) need = 4;
-            bool ok = need > 0 && i + (size_t)need <= n;
-            if (ok) {
-                for (int k = 1; k < need; ++k) {
-                    if (((unsigned char)s[i + k] & 0xC0) != 0x80) { ok = false; break; }
-                }
-            }
-            if (ok && need == 2 && c < 0xC2) ok = false; // overlong
-            if (ok) { out.append(s, i, (size_t)need); i += (size_t)need; }
+            int st = utf8_seq_status(s, i);
+            if (st > 0) { out.append(s, i, (size_t)st); i += (size_t)st; }
             else { out += "\xEF\xBF\xBD"; ++i; }
         }
         return out;
