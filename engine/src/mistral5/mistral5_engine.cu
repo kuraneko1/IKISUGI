@@ -4237,6 +4237,7 @@ struct Mistral5Engine::Impl {
         // One float4 per thread covers E <= 4096; round to a full warp so block_sum keeps the
         // same warp reduction tree (extra lanes contribute +0) and avoid idle warps at E=3072.
         const uint32_t wr_tpb = std::min<uint32_t>(1024u, std::max<uint32_t>(32u, (((uint32_t)(E >> 2) + 31u) & ~31u)));
+        const uint32_t router_tpb = (NE == 512 && K <= 16) ? 32u : 256u;
         // Issue #126: norm kernels can write the FP16 staging consumed by the next linear_fp16
         // directly, skipping the f32_to_f16 re-read. Disabled for opt-in scaled-FP16 packing paths.
         const bool norm_f16_ready = (T >= 5) && !(opts.use_scaled_f16 && d_row_exp != nullptr);
@@ -4836,7 +4837,7 @@ struct Mistral5Engine::Impl {
                                               ev_aux_done != nullptr && d_sx != nullptr && d_R != nullptr &&
                                               d_k != nullptr && (alias_2gpu_active || d_q != nullptr));
                 if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/rx_f16 != nullptr)) return false;
-                kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                kernels::moe_router_split_kernel<<<(uint32_t)T, router_tpb, 0, stream>>>(
                     d_top_idx, d_top_slot, d_top_w,
                     d_hits + (size_t)mi * NE,
                     d_slot_of + (size_t)mi * NE,
@@ -4943,7 +4944,7 @@ struct Mistral5Engine::Impl {
                         sp.W[0] = m.gate; sp.out[0] = d_router_logits; sp.out_dim[0] = (uint32_t)NE; sp.blk_end[0] = ((uint32_t)NE + 7u) / 8u;
                         sp.W[1] = m.down_proj; sp.out[1] = d_latent; sp.out_dim[1] = (uint32_t)LD; sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)LD + 7u) / 8u;
                         linear_fp16_fused(sp, d_rx, T, E);
-                        kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                        kernels::moe_router_split_kernel<<<(uint32_t)T, router_tpb, 0, stream>>>(
                             d_top_idx, d_top_slot, d_top_w,
                             d_hits + (size_t)mi * NE,
                             d_slot_of + (size_t)mi * NE,
@@ -4956,7 +4957,7 @@ struct Mistral5Engine::Impl {
                         }
                     } else {
                         if (!linear_fp16(d_router_logits, m.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/rx_f16 != nullptr)) return false;
-                        kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                        kernels::moe_router_split_kernel<<<(uint32_t)T, router_tpb, 0, stream>>>(
                             d_top_idx, d_top_slot, d_top_w,
                             d_hits + (size_t)mi * NE,
                             d_slot_of + (size_t)mi * NE,
@@ -5299,6 +5300,7 @@ struct Mistral5Engine::Impl {
         const int IH = cfg.dsa_n_heads;
         const int ID = cfg.dsa_head_dim;
         const int mi = mtp.moe_idx;
+        const uint32_t router_tpb = (NE == 512 && K <= 16) ? 32u : 256u;
         const bool norm_f16_ready = (T >= 5) && !(opts.use_scaled_f16 && d_row_exp != nullptr);
         auto norm_f16_out = [&](__half* dst) -> __half* {
             return (norm_f16_ready && dst != nullptr) ? dst : nullptr;
@@ -5500,7 +5502,7 @@ struct Mistral5Engine::Impl {
                 sp.W[1] = mtp.down_proj; sp.out[1] = d_latent; sp.out_dim[1] = (uint32_t)LD;
                 sp.blk_end[1] = sp.blk_end[0] + ((uint32_t)LD + 7u) / 8u;
                 linear_fp16_fused(sp, d_rx, T, E);
-                kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                kernels::moe_router_split_kernel<<<(uint32_t)T, router_tpb, 0, stream>>>(
                     d_top_idx, d_top_slot, d_top_w,
                     d_hits + (size_t)mi * NE,
                     d_slot_of + (size_t)mi * NE,
@@ -5509,7 +5511,7 @@ struct Mistral5Engine::Impl {
                     cfg.router_bias_logit, cfg.routed_scale);
             } else {
                 if (!linear_fp16(d_router_logits, mtp.gate, d_rx, T, NE, E, err, /*reuse_f16_in=*/sc_f16 != nullptr)) return false;
-                kernels::moe_router_split_kernel<<<(uint32_t)T, 256, 0, stream>>>(
+                kernels::moe_router_split_kernel<<<(uint32_t)T, router_tpb, 0, stream>>>(
                     d_top_idx, d_top_slot, d_top_w,
                     d_hits + (size_t)mi * NE,
                     d_slot_of + (size_t)mi * NE,

@@ -2934,11 +2934,13 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
             sc[i] = isfinite(s) ? s : -INFINITY;
         }
         uint32_t picked[16];
+        uint32_t used = 0u;
         for (uint32_t k = 0; k < K; ++k) {
             float best = -INFINITY;
             uint32_t best_e = 0xffffffffu;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
+                if (used & (1u << i)) continue;
                 uint32_t e = lane + (uint32_t)(i << 5);
                 if (sc[i] > best || (sc[i] == best && e < best_e)) { best = sc[i]; best_e = e; }
             }
@@ -2950,7 +2952,7 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
             }
             if (best_e >= NE) best_e = k % NE;
             picked[k] = best_e;
-            if ((best_e & 31u) == lane) sc[best_e >> 5] = -INFINITY;
+            if ((best_e & 31u) == lane) used |= (1u << (best_e >> 5));
         }
         if (lane == 0u) {
             float ls[16];
@@ -2969,9 +2971,9 @@ __global__ void moe_router_split_kernel(int32_t* __restrict__ top_idx,
                 const uint32_t e = picked[k];
                 const uint64_t out_i = (uint64_t)t * K + k;
                 top_idx[out_i] = (int32_t)e;
-                top_slot[out_i] = slot_of[e];
+                top_slot[out_i] = slot_of ? slot_of[e] : -1;
                 top_w[out_i] = ls[k] * inv;
-                atomicAdd(&d_hits[e], 1u);
+                if (d_hits) atomicAdd(&d_hits[e], 1u);
             }
         }
         return;
