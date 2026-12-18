@@ -89,9 +89,21 @@ KV+DSA+GDP state and expert-cache bytes.
 
 ## Opt-in A/B controls
 
-These controls are opt-in for measurement; defaults keep the existing behavior and output.
-They have not been benchmarked yet, so none changes the default path.
+These controls select alternative behavior for measurement. Unless noted, they are opt-in;
+defaults keep the existing path.
 
+- **MoE W2 fused weighted scatter epilogue** (`STRATA_MOE_FUSED_W2=0`): default on. The W2
+  grouped MXFP4 GEMMs multiply each pair's output by its router weight and add it straight
+  into `d_routed_lat` with `atomicAdd`, removing the `d_moe_y_f32` staging buffer and the
+  separate `moe_scatter_accum_kernel`. `=0` restores the legacy staging buffer and scatter
+  for A/B. On 2x V100 (V100-PCIE-32GB + PG500-216), prompt_9k (9,801 tokens, max-tokens 64):
+  prefill 2,512.4 -> 2,490.2 ms (3,901 -> 3,936 tok/s), greedy output byte-identical to
+  `baseline_9k.out`. On prompt_real_9k, warm median of 3 runs: 2,691.1 -> 2,678.3 ms,
+  3 of 4 runs byte-identical to `baseline_phase1_9k.out` (the remaining run differs in the
+  last token from the existing atomic-order nondeterminism). Free VRAM after expert cache
+  increases by 54 MiB per GPU on the 2-GPU layer-split path (LMHead free 496 -> 550 MiB;
+  Stage0/Stage1 Workspace 0.67/0.69 -> 0.62/0.64 GiB). The 1-GPU prefill slab also drops
+  its 60/120/240 MiB `moe_y_f32` reservation at T=2048/4096/8192 (static).
 - **2-GPU GPipe prefill chunk** (`--gpipe-chunk N` or `STRATA_GPIPE_CHUNK=N`): default 2048.
   Valid values are multiples of 64 in 64..2048 (for example 512/1024/1536/2048); invalid
   values fail at startup. Smaller chunks change cuBLAS GEMM shapes and may not be bit-identical.

@@ -1003,6 +1003,7 @@ struct Mistral5Engine::Impl {
     // Activation & prefill workspaces (base = 2048 for 2-GPU 6K prefill push, prompt-adaptive up to 8192)
     int max_batch_T = 2048;
     int prefill_gpipe_chunk = 2048; // Issue #111: opt-in 2-GPU P2P GPipe chunk (default 2048)
+    bool moe_w2_fused = true;        // Issue #142: W2 grouped epilogue -> weighted atomicAdd (no d_moe_y_f32/scatter)
     static constexpr int kBaseBatchT = 2048;
     static constexpr int kMaxSlabT = 8192;
     static constexpr int kDsaBatch = 64;     // Sub-batch DSA scoring to keep d_dsa_scores at 16 MiB
@@ -1026,7 +1027,7 @@ struct Mistral5Engine::Impl {
     kernels::MoETile* h_moe_tiles_pin[kPpStageBufs + 1] = {nullptr, nullptr, nullptr, nullptr};
     __half* d_moe_x_f16 = nullptr;          // [T * K, LD] gathered FP16 latent inputs
     __half* d_moe_h_f16 = nullptr;          // [moe_h_cap_rows, FE] FP16 intermediate after fused W1+SqReLU
-    float* d_moe_y_f32 = nullptr;           // [T * K, LD] FP32 W2 outputs before weighted scatter
+    float* d_moe_y_f32 = nullptr;           // legacy [T * K, LD] W2 staging (nullptr with fused epilogue, #142)
     int32_t* d_moe_tok_idx = nullptr;       // [T * K]
     float* d_moe_tok_w = nullptr;           // [T * K]
     int32_t* d_gpu_moe_cursors = nullptr;   // [NE] GPU-resident tile builder cursors (#52)
@@ -2752,6 +2753,14 @@ struct Mistral5Engine::Impl {
         if (opts.verbose && !opts.moe_m64) {
             std::fprintf(stderr, "[mistral5] MoE M64 (MG=8) tier disabled by opt-in (#166); M16/M32 only.\n");
         }
+        moe_w2_fused = true;
+        if (const char* e = std::getenv("STRATA_MOE_FUSED_W2")) {
+            if (e[0] == '0' && e[1] == '\0') moe_w2_fused = false;
+            else if (e[0] == '1' && e[1] == '\0') moe_w2_fused = true;
+        }
+        if (opts.verbose && !moe_w2_fused) {
+            std::fprintf(stderr, "[mistral5] MoE W2 fused epilogue disabled (STRATA_MOE_FUSED_W2=0); legacy d_moe_y_f32 + scatter.\n");
+        }
         // Issue #189: opt-in decode Q8 MQA mh_splitkv S override (default stays 32 at T=1, 16 otherwise;
         // partial-sum merge order changes FP32 rounding, so default is unchanged).
         if (opts.decode_mqa_splitkv_s == 0) {
@@ -3693,7 +3702,7 @@ struct Mistral5Engine::Impl {
             if (!gpu_alloc(d_latent, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_routed_lat, (size_t)T * LD, err)) return false;
             if (!gpu_alloc(d_routed_lat_n, (size_t)T * LD, err)) return false;
-            if (!ws_alias && !alias_layers) { if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false; }
+            if (!ws_alias && (!alias_layers || moe_w2_fused)) { if (!gpu_alloc(d_cpu_lat_sum, (size_t)T * LD, err)) return false; }
             // Issue #55: Allocate 96 MiB d_moe_h_f16 first; on 2-GPU (fixed T <= 1024, no Phase-Split slab),
             // alias strictly disjoint buffers (d_ffn_h [0..48 MiB], d_dsa_scores [0..48 MiB], d_moe_h [0..16 MiB],
             // d_x_f16 [48..72 MiB]) onto d_moe_h_f16 to reclaim 120 MiB/GPU!
@@ -3736,7 +3745,11 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_moe_tiles[ts], (size_t)kMaxMoETiles, err)) return false;
             }
             if (!ws_alias) { if (!gpu_alloc(d_moe_x_f16, (size_t)T * cfg.top_k * LD, err)) return false; }
-            if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
+            if (!moe_w2_fused) {
+                if (!gpu_alloc(d_moe_y_f32, (size_t)T * cfg.top_k * LD, err)) return false;
+            } else {
+                d_moe_y_f32 = nullptr; // Issue #142: fused W2 epilogue accumulates directly into routed_out
+            }
             if (alias_layers) {
                 // Disjoint aux-stream-safe aliasing (2-GPU default, 1-GPU opt-in via STRATA_1GPU_ALIAS=1):
                 // d_k (72 MiB) is the private aux_stream scratchpad (NEVER touches d_moe_h_f16 / d_moe_y_f32!).
@@ -3749,7 +3762,7 @@ struct Mistral5Engine::Impl {
                 d_qc     = d_k + (size_t)T * (NH * QK_DIM - QK_DIM);        // d_k[48..72 MiB) (GDP-only, disjoint from d_k[0..36.75 MiB) qgdb & d_gdp_o/on!)
                 d_gdp_o  = d_k;                                             // d_k[0..12 MiB) (GDP-only, after conv1d)
                 d_gdp_on = d_k + (size_t)T * V_DIM;                         // d_k[12..24 MiB) (GDP-only, after conv1d)
-                d_cpu_lat_sum = d_moe_y_f32;                                // unused when 100% VRAM resident
+                if (!moe_w2_fused) d_cpu_lat_sum = d_moe_y_f32;              // legacy alias; fused path allocated it above
                 // MQA-only buffers [48 MiB total] aliased onto GDP-only d_kc (72 MiB), leaving [48..72 MiB) for d_mtp_h!
                 d_idx_qn  = d_kc;                                           // [0..24 MiB)
                 d_dsa_sel = reinterpret_cast<int32_t*>(d_kc + (size_t)T * E); // [24..40 MiB)
@@ -4588,7 +4601,7 @@ struct Mistral5Engine::Impl {
             add((size_t)T * LD * 4 * 4);    // latent, routed_lat, routed_lat_n, cpu_lat_sum
             add((size_t)T * FD * 2);        // x_f16
             add((size_t)T * K * LD * 2);    // moe_x_f16
-            add((size_t)T * K * LD * 4);    // moe_y_f32
+            if (!moe_w2_fused) add((size_t)T * K * LD * 4); // moe_y_f32 (Issue #142: omitted when W2 fusion is on)
             add((size_t)T * K * 4 * 2);     // moe_tok_idx, moe_tok_w
             if (mtp.loaded) add((size_t)T * E * (4 + 2 + 4)); // mtp_h (f32), emb (u16), res (f32)
             return b + 4096;
@@ -4672,7 +4685,8 @@ struct Mistral5Engine::Impl {
         bump(d_cpu_lat_sum, (size_t)T * LD);
         bump(d_x_f16, (size_t)T * FD);
         bump(d_moe_x_f16, (size_t)T * K * LD);
-        bump(d_moe_y_f32, (size_t)T * K * LD);
+        if (!moe_w2_fused) bump(d_moe_y_f32, (size_t)T * K * LD);
+        else d_moe_y_f32 = nullptr;
         bump(d_moe_tok_idx, (size_t)T * K);
         bump(d_moe_tok_w, (size_t)T * K);
         if (mtp.loaded) {
@@ -5020,6 +5034,15 @@ struct Mistral5Engine::Impl {
         const uint32_t grid_m32 = (uint32_t)(sms * 4);
         const uint32_t grid_m16 = (uint32_t)(sms * 7);
         const int grid_gen = sms * 3;
+        // Issue #142: fused W2 epilogue writes weighted atomicAdd straight into routed_out,
+        // eliminating the d_moe_y_f32 staging buffer and the separate scatter kernel.
+        const bool w2_fused = moe_w2_fused;
+        float* const w2_out = w2_fused ? routed_out : d_moe_y_f32;
+        const int32_t* const w2_tok_idx = w2_fused ? d_moe_tok_idx : nullptr;
+        const float* const w2_tok_w = w2_fused ? d_moe_tok_w : nullptr;
+        if (w2_fused) {
+            M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
+        }
 
         // Fast path (#52): 100% GPU-resident MoE tile building (ZERO D2H, ZERO host sync, ZERO H2D!)
         // Active whenever all experts in layer `mi` are VRAM-resident and SOA m8n8k4 path is enabled.
@@ -5096,20 +5119,25 @@ struct Mistral5Engine::Impl {
                         FE, LD, 0ull, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 4);
                 }
                 kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<grid_m16, 128u, 0, stream>>>(
-                    d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[2], 0,
-                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 2);
+                    w2_out, d_moe_h_f16, d_expert_cache, d_moe_tiles[2], 0,
+                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 2,
+                    w2_tok_idx, w2_tok_w);
                 kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<grid_m32, 128u, 0, stream>>>(
-                    d_moe_y_f32, d_moe_h_f16, d_expert_cache, d_moe_tiles[3], 0,
-                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 3);
+                    w2_out, d_moe_h_f16, d_expert_cache, d_moe_tiles[3], 0,
+                    LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 3,
+                    w2_tok_idx, w2_tok_w);
                 if (use_m64) {
                     kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false, 8><<<grid_m64, 128u, 0, stream>>>(
-                        d_moe_y_f32, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
-                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5);
+                        w2_out, d_moe_h_f16, d_expert_cache, tl_w2_64, 0,
+                        LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, d_gpu_moe_tile_cnts + 5,
+                        w2_tok_idx, w2_tok_w);
                 }
-                M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
-                dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
-                kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(
-                    routed_out, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                if (!w2_fused) {
+                    M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
+                    dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
+                    kernels::moe_scatter_accum_kernel<<<sg, 256, 0, stream>>>(
+                        routed_out, d_moe_y_f32, d_moe_tok_idx, d_moe_tok_w, (uint32_t)n_pairs, (uint32_t)LD);
+                }
                 return true;
             }
         }
@@ -5312,8 +5340,9 @@ struct Mistral5Engine::Impl {
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, exp_x_ptr);
                     repair_corrupt_w1(64, 64);
                     kernels::mxfp4_qgemm4_tc_ref_kernel<false><<<(uint32_t)grid2, 128u, 0, stream>>>(
-                        d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
-                        LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half);
+                        w2_out, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
+                        LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half,
+                        nullptr, w2_tok_idx, w2_tok_w);
                 } else if (use_m8n8k4) {
                     auto grid8b = [](int max_res, int tiles) -> uint32_t {
                         if (tiles <= 0) return 0u;
@@ -5339,14 +5368,16 @@ struct Mistral5Engine::Impl {
                     if (t2_16 > 0) {
                         uint32_t g2 = grid8b((int)grid_m16, t2_16);
                         kernels::mxfp4_moe_grouped_m8n8k4_m16_kernel<false><<<g2, 128u, 0, stream>>>(
-                            d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_16,
-                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                            w2_out, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_16,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale,
+                            nullptr, w2_tok_idx, w2_tok_w);
                     }
                     if (t2_32 > 0) {
                         uint32_t g2 = grid8b((int)grid_m32, t2_32);
                         kernels::mxfp4_moe_grouped_m8n8k4_4w8b_kernel<false><<<g2, 128u, 0, stream>>>(
-                            d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt + t2_16, t2_32,
-                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale);
+                            w2_out, d_moe_h_f16, blob_base, d_tl + t1_cnt + t2_16, t2_32,
+                            LD, FE, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale,
+                            nullptr, w2_tok_idx, w2_tok_w);
                     }
                 } else {
                     int grid1 = std::min(grid_gen, t1_cnt);
@@ -5356,8 +5387,9 @@ struct Mistral5Engine::Impl {
                         FE, LD, (uint32_t)w1_row_bytes, 0ull, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, exp_x_ptr);
                     repair_corrupt_w1(128, 32);
                     kernels::mxfp4_moe_grouped_wmma_kernel<false><<<(uint32_t)grid2, 256u, 0, stream>>>(
-                        d_moe_y_f32, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
-                        LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, nullptr);
+                        w2_out, d_moe_h_f16, blob_base, d_tl + t1_cnt, t2_cnt,
+                        LD, FE, (uint32_t)w2_row_bytes, (uint64_t)w1_bytes, cfg.sqrelu_clamp_scale, opts.mxfp4_split_half, use_soa_now, nullptr,
+                        w2_tok_idx, w2_tok_w);
                 }
                 if (gi < n_grps) M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
@@ -5393,7 +5425,7 @@ struct Mistral5Engine::Impl {
             }
         }
 
-        {
+        if (!w2_fused) {
             NvtxScope _nv_sc("MoE_Scatter");
             M5_CUDA_CHECK(cudaMemsetAsync(routed_out, 0, (size_t)T * LD * sizeof(float), stream));
             dim3 sg((uint32_t)((LD + 255) / 256), (uint32_t)n_pairs);
