@@ -97,10 +97,8 @@ struct Tp2Rank {
     float* d_attn_o_loc = nullptr;      // [T, 16, 256]
     float* d_attn_m_loc = nullptr;      // [T, 16]
     float* d_attn_l_loc = nullptr;      // [T, 16]
-    float* d_attn_o_peer = nullptr;     // [T, 8, 256]
-    float* d_attn_m_peer = nullptr;     // [T, 8]
-    float* d_attn_l_peer = nullptr;     // [T, 8]
-    float* d_attn_o_merged = nullptr;   // [T, 8, 256]
+    float* d_attn_peer = nullptr;       // contiguous peer pack [O: T*8*256][m: T*8][l: T*8]
+    float* d_attn_o_merged = nullptr;   // [4, 8, 256] FP32 merge for T<=4 GEMV paths only
 
     // MoE + Dense FFN buffers
     float* d_ffn_h = nullptr;           // [T, max(FFN_H_loc, FE_loc)]
@@ -691,10 +689,8 @@ struct Tp2Runner {
             if (!x.alloc(x.d_attn_o_loc, (size_t)T * 16 * 256, err)) return false;
             if (!x.alloc(x.d_attn_m_loc, (size_t)T * 16, err)) return false;
             if (!x.alloc(x.d_attn_l_loc, (size_t)T * 16, err)) return false;
-            if (!x.alloc(x.d_attn_o_peer, (size_t)T * 8 * 256, err)) return false;
-            if (!x.alloc(x.d_attn_m_peer, (size_t)T * 8, err)) return false;
-            if (!x.alloc(x.d_attn_l_peer, (size_t)T * 8, err)) return false;
-            if (!x.alloc(x.d_attn_o_merged, (size_t)T * 8 * 256, err)) return false;
+            if (!x.alloc(x.d_attn_peer, (size_t)T * 8 * (256 + 2), err)) return false;
+            if (!x.alloc(x.d_attn_o_merged, (size_t)4 * 8 * 256, err)) return false;
             if (!x.alloc(x.d_ffn_h, (size_t)T * std::max(FD_loc, FE_loc), err)) return false;
             if (!x.alloc(x.d_router_logits, (size_t)T * NE, err)) return false;
             if (!x.alloc(x.d_top_idx, (size_t)T * K, err)) return false;
@@ -929,6 +925,29 @@ struct Tp2Runner {
         return true;
     }
 
+    // cuBLAS GEMM from the already-FP16 activation in d_x_f16 (fused LSE merge output, #132).
+    bool linear_rank_from_f16(int rk, float* dst, const __half* W, int T, int out_d, int in_d,
+                              std::string& err) {
+        auto& x = r[rk];
+        cudaSetDevice(x.gpu_id);
+        const int T_gemm = (T > 4 && T <= kTpBatchT && dst != x.d_logits) ? ((T + 7) & ~7) : T;
+        const float alpha = 1.0f, beta = 0.0f;
+        cublasStatus_t st = cublasGemmEx(
+            x.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            out_d, T_gemm, in_d,
+            &alpha,
+            W, CUDA_R_16F, in_d,
+            x.d_x_f16, CUDA_R_16F, in_d,
+            &beta,
+            dst, CUDA_R_32F, out_d,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            err = "TP2 cublasGemmEx failed status=" + std::to_string((int)st);
+            return false;
+        }
+        return true;
+    }
+
     template <int NM>
     void linear_fused_rank(int rk, const kernels::FusedGemvSpec<NM>& spec, const float* src, int T, int in_d) {
         auto& x = r[rk];
@@ -1140,6 +1159,9 @@ struct Tp2Runner {
         // 4. Exact LSE Reduce-Scatter: GPU 0 receives heads 0..7 from GPU 1; GPU 1 receives heads 8..15 from GPU 0
         const size_t o_h_bytes = (size_t)8 * 256 * sizeof(float);
         const size_t ml_h_bytes = (size_t)8 * sizeof(float);
+        const size_t o_pack_floats = (size_t)T * 8 * 256;
+        const size_t ml_pack_floats = (size_t)T * 8;
+        const bool merge_f16 = (T > 4);
         if (use_spin) {
             // CUDA-Graph-safe single-stream P2P exchange (zero copy_stream fork!)
             for (int rk = rk_begin; rk < rk_end; ++rk) {
@@ -1147,64 +1169,35 @@ struct Tp2Runner {
                 const int dst_rk = rk ^ 1;
                 const int h_off = dst_rk * 8;
                 cudaSetDevice(x.gpu_id);
-                if (T == 1) {
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(x.d_attn_o_loc + (size_t)h_off * 256),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_o_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)(o_h_bytes >> 2), 1);
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(x.d_attn_m_loc + h_off),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_m_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)(ml_h_bytes >> 2), 2);
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(x.d_attn_l_loc + h_off),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_l_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)(ml_h_bytes >> 2), 3);
-                    const int h_loc0 = rk * 8;
-                    kernels::p2p_lse_merge_kernel<<<8u, 256u, 0, x.stream>>>(
+                // One packed O+m+l exchange (#113) reading strided local heads directly (#132).
+                kernels::p2p_lse_exchange_pack_kernel<<<1u, 256u, 0, x.stream>>>(
+                    x.d_attn_o_loc, x.d_attn_m_loc, x.d_attn_l_loc,
+                    r[dst_rk].d_attn_peer,
+                    p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
+                    p2p.d_done[rk], T, 8, 256, h_off, 16, 1);
+                const int h_loc0 = rk * 8;
+                const float* peer_o = x.d_attn_peer;
+                const float* peer_m = x.d_attn_peer + o_pack_floats;
+                const float* peer_l = peer_m + ml_pack_floats;
+                if (!merge_f16) {
+                    kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
                         x.d_attn_o_merged,
                         x.d_attn_o_loc + (size_t)h_loc0 * 256, x.d_attn_m_loc + h_loc0, x.d_attn_l_loc + h_loc0,
-                        x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, 1, 8, 256);
-                    p2p.launch_signal_done(rk, x.stream);
+                        16 * 256, 16,
+                        peer_o, peer_m, peer_l, 8 * 256, 8, T, 8, 256);
                 } else {
-                    // Pack remote 8 heads contiguously into d_ffn_h (free during MQA) & local 8 heads into d_q/d_k/d_v
-                    float* send_o = x.d_ffn_h;
-                    float* send_m = x.d_ffn_h + (size_t)T * 8 * 256;
-                    float* send_l = send_m + (size_t)T * 8;
-                    cudaMemcpy2DAsync(send_o, o_h_bytes, x.d_attn_o_loc + (size_t)h_off * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    cudaMemcpy2DAsync(send_m, ml_h_bytes, x.d_attn_m_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    cudaMemcpy2DAsync(send_l, ml_h_bytes, x.d_attn_l_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(send_o),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_o_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)((T * o_h_bytes) >> 2), 1);
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(send_m),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_m_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)((T * ml_h_bytes) >> 2), 2);
-                    kernels::p2p_exchange_u32_kernel<<<1u, 256u, 0, x.stream>>>(
-                        reinterpret_cast<const uint32_t*>(send_l),
-                        reinterpret_cast<uint32_t*>(r[dst_rk].d_attn_l_peer),
-                        p2p.d_flag[rk], p2p.d_flag[dst_rk], p2p.d_seq[rk],
-                        p2p.d_done[rk], (int)((T * ml_h_bytes) >> 2), 3);
-                    const int h_loc0 = rk * 8;
-                    float* loc_o = x.d_q;
-                    float* loc_m = x.d_k;
-                    float* loc_l = x.d_v;
-                    cudaMemcpy2DAsync(loc_o, o_h_bytes, x.d_attn_o_loc + (size_t)h_loc0 * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    cudaMemcpy2DAsync(loc_m, ml_h_bytes, x.d_attn_m_loc + h_loc0, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    cudaMemcpy2DAsync(loc_l, ml_h_bytes, x.d_attn_l_loc + h_loc0, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-                    kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
-                        x.d_attn_o_merged, loc_o, loc_m, loc_l,
-                        x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, T, 8, 256);
-                    p2p.launch_signal_done(rk, x.stream);
+                    kernels::p2p_lse_merge_f16_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
+                        x.d_x_f16,
+                        x.d_attn_o_loc + (size_t)h_loc0 * 256, x.d_attn_m_loc + h_loc0, x.d_attn_l_loc + h_loc0,
+                        16 * 256, 16,
+                        peer_o, peer_m, peer_l, 8 * 256, 8, T, 8, 256);
                 }
-                if (!linear_rank(rk, x.d_u, aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
+                p2p.launch_signal_done(rk, x.stream);
+                if (!merge_f16) {
+                    if (!linear_rank(rk, x.d_u, aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
+                } else {
+                    if (!linear_rank_from_f16(rk, x.d_u, aw[rk]->wo, T, E, Q_DIM / 2, err)) return false;
+                }
                 cudaSetDevice(x.gpu_id);
                 p2p.launch_spin_wait(rk, x.d_u, T * E, x.stream, 0);
             }
@@ -1217,9 +1210,10 @@ struct Tp2Runner {
             cudaSetDevice(r[rk].gpu_id);
             cudaEventRecord(r[rk].ev_mqa_ready, r[rk].stream);
             cudaStreamWaitEvent(r[rk].copy_stream, r[rk].ev_mqa_ready, 0);
-            cudaMemcpy2DAsync(r[dst_rk].d_attn_o_peer, o_h_bytes, r[rk].d_attn_o_loc + (size_t)h_off * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
-            cudaMemcpy2DAsync(r[dst_rk].d_attn_m_peer, ml_h_bytes, r[rk].d_attn_m_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
-            cudaMemcpy2DAsync(r[dst_rk].d_attn_l_peer, ml_h_bytes, r[rk].d_attn_l_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
+            float* dst_peer = r[dst_rk].d_attn_peer;
+            cudaMemcpy2DAsync(dst_peer, o_h_bytes, r[rk].d_attn_o_loc + (size_t)h_off * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
+            cudaMemcpy2DAsync(dst_peer + o_pack_floats, ml_h_bytes, r[rk].d_attn_m_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
+            cudaMemcpy2DAsync(dst_peer + o_pack_floats + ml_pack_floats, ml_h_bytes, r[rk].d_attn_l_loc + h_off, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, r[rk].copy_stream);
             cudaEventRecord(r[rk].ev_mqa_copied, r[rk].copy_stream);
         }
 
@@ -1230,16 +1224,24 @@ struct Tp2Runner {
             cudaStreamWaitEvent(x.stream, r[rk ^ 1].ev_mqa_copied, 0);
             cudaStreamWaitEvent(x.stream, r[rk].ev_mqa_copied, 0);
             const int h_loc0 = rk * 8;
-            float* loc_o = x.d_q;
-            float* loc_m = x.d_k;
-            float* loc_l = x.d_v;
-            cudaMemcpy2DAsync(loc_o, o_h_bytes, x.d_attn_o_loc + (size_t)h_loc0 * 256, 2 * o_h_bytes, o_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-            cudaMemcpy2DAsync(loc_m, ml_h_bytes, x.d_attn_m_loc + h_loc0, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-            cudaMemcpy2DAsync(loc_l, ml_h_bytes, x.d_attn_l_loc + h_loc0, 2 * ml_h_bytes, ml_h_bytes, (size_t)T, cudaMemcpyDeviceToDevice, x.stream);
-            kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
-                x.d_attn_o_merged, loc_o, loc_m, loc_l,
-                x.d_attn_o_peer, x.d_attn_m_peer, x.d_attn_l_peer, T, 8, 256);
-            if (!linear_rank(rk, x.d_u_mb[mb_idx], aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
+            const float* peer_o = x.d_attn_peer;
+            const float* peer_m = x.d_attn_peer + o_pack_floats;
+            const float* peer_l = peer_m + ml_pack_floats;
+            if (!merge_f16) {
+                kernels::p2p_lse_merge_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
+                    x.d_attn_o_merged,
+                    x.d_attn_o_loc + (size_t)h_loc0 * 256, x.d_attn_m_loc + h_loc0, x.d_attn_l_loc + h_loc0,
+                    16 * 256, 16,
+                    peer_o, peer_m, peer_l, 8 * 256, 8, T, 8, 256);
+                if (!linear_rank(rk, x.d_u_mb[mb_idx], aw[rk]->wo, x.d_attn_o_merged, T, E, Q_DIM / 2, err)) return false;
+            } else {
+                kernels::p2p_lse_merge_f16_kernel<<<(uint32_t)(T * 8), 256u, 0, x.stream>>>(
+                    x.d_x_f16,
+                    x.d_attn_o_loc + (size_t)h_loc0 * 256, x.d_attn_m_loc + h_loc0, x.d_attn_l_loc + h_loc0,
+                    16 * 256, 16,
+                    peer_o, peer_m, peer_l, 8 * 256, 8, T, 8, 256);
+                if (!linear_rank_from_f16(rk, x.d_u_mb[mb_idx], aw[rk]->wo, T, E, Q_DIM / 2, err)) return false;
+            }
         }
         if (defer_allreduce) return true;
         return allreduce_fp32(r[0].d_u_mb[mb_idx], r[1].d_u_mb[mb_idx], T * E, false, mb_idx, err);

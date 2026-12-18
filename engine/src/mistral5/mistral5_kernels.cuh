@@ -7881,26 +7881,67 @@ __global__ void p2p_add_fp32_kernel(float* __restrict__ a, const float* __restri
 }
 
 // Exact FlashDecoding online-softmax LSE merge for Split-KV MQA (TP=2, zero accuracy loss).
-// Merges local (O0 [T, H_loc, D], m0 [T, H_loc], l0 [T, H_loc]) with peer (O1, m1, l1) -> out [T, H_loc, D].
+// Reads strided local heads directly (no head-packing copy) and a contiguous peer buffer.
+// o0/m0/l0 base pointers already point at the local 8-head slice; row strides are per-token.
 __global__ void p2p_lse_merge_kernel(
     float* __restrict__ out,
     const float* __restrict__ o0, const float* __restrict__ m0, const float* __restrict__ l0,
+    int o0_row_stride, int m0_row_stride,
     const float* __restrict__ o1, const float* __restrict__ m1, const float* __restrict__ l1,
+    int o1_row_stride, int m1_row_stride,
     int T, int H_loc, int D)
 {
     const int th = (int)blockIdx.x;
     if (th >= T * H_loc) return;
-    const float ma = m0[th], la = l0[th];
-    const float mb = m1[th], lb = l1[th];
+    const int t = th / H_loc;
+    const int h = th - t * H_loc;
+    const int idx0 = t * m0_row_stride + h;
+    const int idx1 = t * m1_row_stride + h;
+    const float ma = m0[idx0], la = l0[idx0];
+    const float mb = m1[idx1], lb = l1[idx1];
     const float m_max = fmaxf(ma, mb);
     const float wa = (la > 0.0f) ? (la * expf(ma - m_max)) : 0.0f;
     const float wb = (lb > 0.0f) ? (lb * expf(mb - m_max)) : 0.0f;
     const float inv_l = (wa + wb > 0.0f) ? (1.0f / (wa + wb)) : 0.0f;
     const float sa = wa * inv_l;
     const float sb = wb * inv_l;
+    const uint64_t base0 = (uint64_t)t * (uint64_t)o0_row_stride + (uint64_t)h * (uint64_t)D;
+    const uint64_t base1 = (uint64_t)t * (uint64_t)o1_row_stride + (uint64_t)h * (uint64_t)D;
     const uint64_t base = (uint64_t)th * (uint64_t)D;
     for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
-        out[base + d] = sa * o0[base + d] + sb * o1[base + d];
+        out[base + d] = sa * o0[base0 + d] + sb * o1[base1 + d];
+    }
+}
+
+// Same exact LSE merge fused with the FP32->FP16 clamp+RN used by linear_rank's f32_to_f16 path
+// (bit-identical to an FP32 merge into d_attn_o_merged followed by f32_to_f16_kernel).
+__global__ void p2p_lse_merge_f16_kernel(
+    __half* __restrict__ out,
+    const float* __restrict__ o0, const float* __restrict__ m0, const float* __restrict__ l0,
+    int o0_row_stride, int m0_row_stride,
+    const float* __restrict__ o1, const float* __restrict__ m1, const float* __restrict__ l1,
+    int o1_row_stride, int m1_row_stride,
+    int T, int H_loc, int D)
+{
+    const int th = (int)blockIdx.x;
+    if (th >= T * H_loc) return;
+    const int t = th / H_loc;
+    const int h = th - t * H_loc;
+    const int idx0 = t * m0_row_stride + h;
+    const int idx1 = t * m1_row_stride + h;
+    const float ma = m0[idx0], la = l0[idx0];
+    const float mb = m1[idx1], lb = l1[idx1];
+    const float m_max = fmaxf(ma, mb);
+    const float wa = (la > 0.0f) ? (la * expf(ma - m_max)) : 0.0f;
+    const float wb = (lb > 0.0f) ? (lb * expf(mb - m_max)) : 0.0f;
+    const float inv_l = (wa + wb > 0.0f) ? (1.0f / (wa + wb)) : 0.0f;
+    const float sa = wa * inv_l;
+    const float sb = wb * inv_l;
+    const uint64_t base0 = (uint64_t)t * (uint64_t)o0_row_stride + (uint64_t)h * (uint64_t)D;
+    const uint64_t base1 = (uint64_t)t * (uint64_t)o1_row_stride + (uint64_t)h * (uint64_t)D;
+    const uint64_t base = (uint64_t)th * (uint64_t)D;
+    for (int d = (int)threadIdx.x; d < D; d += (int)blockDim.x) {
+        out[base + d] = __float2half_rn(clamp_f16_range(sa * o0[base0 + d] + sb * o1[base1 + d]));
     }
 }
 
@@ -8351,6 +8392,64 @@ __global__ void p2p_exchange_u32_kernel(
     uint4* d4 = reinterpret_cast<uint4*>(dst_peer);
     for (int i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
     for (int i = (n4 << 2) + tid; i < n_u32; i += blockDim.x) dst_peer[i] = src_local[i];
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        p2p_st_rel_sys_u32(peer_flag, seq);
+        while (p2p_ld_acq_sys_u32(my_flag) < seq) {}
+        __threadfence_system();
+    }
+    __syncthreads();
+}
+
+// Issue #113: Single CUDA-Graph-safe P2P exchange for the Split-KV LSE reduce-scatter.
+// Reads strided local heads directly (O [T,H_src,D], m/l [T,H_src] at head_src_off..+H_loc-1)
+// and writes the peer's contiguous pack [O T*H_loc*D][m T*H_loc][l T*H_loc] with ONE flag/seq handshake.
+__global__ void p2p_lse_exchange_pack_kernel(
+    const float* __restrict__ src_o,
+    const float* __restrict__ src_m,
+    const float* __restrict__ src_l,
+    float* __restrict__ dst_peer,
+    uint32_t* __restrict__ my_flag,
+    uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ seq_ptr,
+    uint32_t* __restrict__ local_done,
+    int T, int H_loc, int D, int head_src_off, int H_src, int wait_behind)
+{
+    const int tid = (int)threadIdx.x;
+    uint32_t seq = 0u;
+    if (tid == 0) {
+        seq = (*seq_ptr) + 1u;
+        const uint32_t wb = (wait_behind > 0) ? (uint32_t)wait_behind : 1u;
+        const uint32_t need = (seq > wb) ? (seq - wb) : 0u;
+        while (p2p_ld_acq_sys_u32(local_done) < need) {
+            // wait until peer finished consuming the previous data written here
+        }
+        *seq_ptr = seq;
+    }
+    __syncthreads();
+    const uint64_t o_elems = (uint64_t)T * (uint64_t)H_loc * (uint64_t)D;
+    const int o4 = (int)(o_elems >> 2);
+    float4* d4 = reinterpret_cast<float4*>(dst_peer);
+    for (int i = tid; i < o4; i += (int)blockDim.x) {
+        const uint64_t elem = (uint64_t)i * 4ull;
+        const int th = (int)(elem / (uint64_t)D);
+        const int d = (int)(elem - (uint64_t)th * (uint64_t)D);
+        const int t = th / H_loc;
+        const int h = th - t * H_loc;
+        const float* sp = src_o + (((uint64_t)t * (uint64_t)H_src + (uint64_t)head_src_off + (uint64_t)h) * (uint64_t)D + (uint64_t)d);
+        d4[i] = *reinterpret_cast<const float4*>(sp);
+    }
+    const int ml_elems = T * H_loc;
+    float* dst_m = dst_peer + o_elems;
+    float* dst_l = dst_m + ml_elems;
+    for (int i = tid; i < ml_elems; i += (int)blockDim.x) {
+        const int t = i / H_loc;
+        const int h = i - t * H_loc;
+        const int s = t * H_src + head_src_off + h;
+        dst_m[i] = src_m[s];
+        dst_l[i] = src_l[s];
+    }
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
