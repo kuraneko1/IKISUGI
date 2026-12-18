@@ -58,7 +58,7 @@ class GgufReader {
     }
 
     static bool skip_kv_val(int fd, uint64_t& off, uint32_t vtype, std::string* str_out,
-                            uint64_t file_size, int depth = 0) {
+                            uint64_t file_size, int depth = 0, uint32_t* u32_out = nullptr) {
         if (depth > 8 || off > file_size) return false;
         switch (vtype) {
             case 0: case 1: case 7:
@@ -69,6 +69,12 @@ class GgufReader {
                 off += 2; return true;
             case 4: case 5: case 6:
                 if (file_size - off < 4) return false;
+                if (vtype == 4 && u32_out) {
+                    uint32_t v = 0;
+                    if (!read_exact(fd, off, &v, 4)) return false;
+                    *u32_out = v;
+                    return true;
+                }
                 off += 4; return true;
             case 10: case 11: case 12:
                 if (file_size - off < 8) return false;
@@ -139,6 +145,7 @@ public:
             err = "invalid GGUF counts";
             return false;
         }
+        uint64_t alignment = 32;
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k;
             uint32_t vt = 0;
@@ -146,13 +153,27 @@ public:
                 err = "truncated GGUF KV";
                 return false;
             }
+            const bool is_alignment = (k == "general.alignment");
+            if (is_alignment && vt != 4) {
+                err = "invalid general.alignment type in GGUF metadata";
+                return false;
+            }
             std::string sv;
-            if (!skip_kv_val(fd_, off, vt, (vt == 8) ? &sv : nullptr, file_size_)) {
+            uint32_t u32v = 0;
+            if (!skip_kv_val(fd_, off, vt, (vt == 8) ? &sv : nullptr, file_size_, 0,
+                             is_alignment ? &u32v : nullptr)) {
                 err = "unsupported GGUF KV type";
                 return false;
             }
             if (off > file_size_) { err = "truncated GGUF KV"; return false; }
             if (vt == 8) kv_str_.emplace(std::move(k), std::move(sv));
+            if (is_alignment) {
+                if (u32v == 0 || (u32v & (u32v - 1u)) != 0 || u32v > (1u << 30)) {
+                    err = "invalid general.alignment in GGUF: " + std::to_string(u32v);
+                    return false;
+                }
+                alignment = u32v;
+            }
         }
 
         if (n_tensors > 10000000ull) { err = "too many GGUF tensors"; return false; }
@@ -198,7 +219,11 @@ public:
             list.push_back(std::move(e));
         }
         if (off > file_size_) { err = "truncated GGUF header"; return false; }
-        data_offset_ = (off + 31ull) & ~31ull;
+        if (off > std::numeric_limits<uint64_t>::max() - (alignment - 1)) {
+            err = "truncated GGUF data section";
+            return false;
+        }
+        data_offset_ = (off + (alignment - 1)) & ~(alignment - 1);
         if (data_offset_ > file_size_) { err = "truncated GGUF data section"; return false; }
         for (auto& e : list) {
             if (e.file_offset > file_size_ - data_offset_) {
