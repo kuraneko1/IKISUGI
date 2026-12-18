@@ -82,6 +82,34 @@ GPUs, so `--vram-cache-gb` is rejected and `--vram-headroom-gb` is ignored with 
 With `--tp 2` the verbose Memory plan and `Mistral5Stats` report the per-GPU dense+workspace,
 KV+DSA+GDP state and expert-cache bytes.
 
+## Opt-in A/B controls
+
+These controls are opt-in for measurement; defaults keep the existing behavior and output.
+They have not been benchmarked yet, so none changes the default path.
+
+- **2-GPU GPipe prefill chunk** (`--gpipe-chunk N` or `STRATA_GPIPE_CHUNK=N`): default 2048.
+  Valid values are multiples of 64 in 64..2048 (for example 512/1024/1536/2048); invalid
+  values fail at startup. Smaller chunks change cuBLAS GEMM shapes and may not be bit-identical.
+- **2-GPU `d_R` double buffer** (`--dr-double on|off|auto` or `STRATA_DR_DOUBLE=on|off|auto`):
+  default `on` for 2-GPU P2P (the existing behavior; legacy `STRATA_NO_DR_DOUBLE=1` still
+  disables it when no explicit mode is given). `auto` is free-VRAM aware: it keeps the second
+  buffer only if both stages can still fit all their MoE experts plus a 512 MiB margin after
+  every other allocation, otherwise it drops it to reclaim ~72 MiB per GPU.
+- **M64 (MG=8) MoE tier** (`--no-moe-m64` or `STRATA_NO_MOE_M64=1`): default enabled at
+  T>=1024 when the tile plan fits. Disabling it selects the M16/M32-only planner for A/B;
+  per-row numerical paths are unchanged.
+- **2-GPU draft split LM-head partial merge** (`--split-lm-draft-partial` or
+  `STRATA_SPLIT_LM_DRAFT_PARTIAL=1`): default off, using the existing high-vocab logits P2P
+  copy. The opt-in exchanges only 16-byte partial max/sum-exp structs. The draft argmax token
+  is exact (same tie-breaking), but confidence `sum_exp` grouping differs from the full-vocab
+  kernel, so early-exit decisions near the threshold can differ; the default stays on the
+  full-logits path.
+- **Decode Q8 MQA `mh_splitkv` split count** (`--decode-mqa-s S` or
+  `STRATA_MQA_SPLITKV_S=S`): default 32 for T=1 and 16 otherwise. The override applies to the
+  16-head/1-KV-head path for T<=4 and is validated against the `d_dsa_scores` scratch capacity
+  for worst-case T=4 (1..512). Changing S changes partial-sum merge order and FP32 rounding,
+  so the default is unchanged.
+
 Server endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`,
 `GET /metrics`, `GET /api/stats`, `POST /api/stop`, `POST /api/rebalance`, `GET/POST /settings`,
 and static files from `--webui-dir`.
