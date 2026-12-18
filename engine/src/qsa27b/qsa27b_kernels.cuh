@@ -14,8 +14,47 @@ static constexpr int kQsaIdxDim = 128;
 static constexpr int kQsaIdxHeads = 4;
 static constexpr int kQsaTopBlocks = 512;   // 512 * 4 = 2048 tokens
 static constexpr int kQsaAttnSplits = 8;    // Split-K partitions for sparse attention
+static constexpr int kQsaTopkParts = 32;    // 32-CTA parallel Top-K partitions for long-context decode/verify
 static constexpr int kDfly2Gamma = 5;
 static constexpr int kDfly2BlockLen = 6;    // 1 anchor + 5 draft slots
+static constexpr int kQsaNativeMaxCtx = 262144;
+
+struct YarnParams {
+    float scale = 1.0f;       // <= 1.0f: disabled (100% bit-identical to native RoPE)
+    float orig_ctx = 262144.0f;
+    float alpha = 1.0f;
+    float beta = 32.0f;
+    float mscale = 1.0f;
+};
+
+inline YarnParams make_yarn_params(float scale, int orig_ctx = kQsaNativeMaxCtx,
+                                   float alpha = 1.0f, float beta = 32.0f) {
+    YarnParams y{};
+    if (scale > 1.0f) {
+        y.scale = scale;
+        y.orig_ctx = (float) orig_ctx;
+        y.alpha = alpha;
+        y.beta = beta;
+        y.mscale = 0.1f * logf(scale) + 1.0f;
+    }
+    return y;
+}
+
+__device__ __forceinline__ float qsa_yarn_theta(int pos, int p, int n_rot, float base, const YarnParams& yarn) {
+    const float base_inv = powf(base, -2.0f * (float) p / (float) n_rot);
+    const float wavelen = 6.283185307179586f / base_inv;
+    const float ratio = yarn.orig_ctx / wavelen;
+    float ramp = (ratio - yarn.alpha) / (yarn.beta - yarn.alpha);
+    ramp = fminf(1.0f, fmaxf(0.0f, ramp));
+    const float inv_freq = (1.0f - ramp) * (base_inv / yarn.scale) + ramp * base_inv;
+    return (float) pos * inv_freq;
+}
+
+__device__ __forceinline__ uint32_t qsa_f32_to_ord(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) == 0u) u = 0u;
+    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+}
 
 __device__ __forceinline__ float d_silu(float x) {
     return x / (1.0f + __expf(-x));
@@ -637,7 +676,8 @@ __global__ void __launch_bounds__(128) k_gdn_rmsnorm_gate(
 
 __global__ void k_attn_prep_f16(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                                 float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
-                                const int32_t* d_pos, int ctx, float base, float eps, bool write_kv) {
+                                const int32_t* d_pos, int ctx, float base, float eps, bool write_kv,
+                                YarnParams yarn = {}) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     __shared__ float buf[256];
@@ -656,9 +696,12 @@ __global__ void k_attn_prep_f16(const float* qg, const float* kx, const float* v
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(pos, p, n_rot, base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -690,7 +733,8 @@ __global__ void k_qsa_v2_k_append(const float* k_raw, const float* pre_w, __half
 }
 
 __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
-                                    const int32_t* d_pos, int T, int n_rot, float rope_base, float eps) {
+                                    const int32_t* d_pos, int T, int n_rot, float rope_base, float eps,
+                                    YarnParams yarn = {}) {
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
     const int p0 = *d_pos;
@@ -711,22 +755,29 @@ __global__ void k_qsa_v2_k_pool_dyn(const __half* k_pre_cache, const float* k_no
     const int rope_pos = b * kQsaBlock;
     float out_v = buf[tid];
     if (tid < half_r) {
-        const float ang = (float) rope_pos / powf(rope_base, (float) (2 * tid) / (float) n_rot);
+        const float ang = (yarn.scale <= 1.0f)
+            ? ((float) rope_pos / powf(rope_base, (float) (2 * tid) / (float) n_rot))
+            : qsa_yarn_theta(rope_pos, tid, n_rot, rope_base, yarn);
         float s, c;
         __sincosf(ang, &s, &c);
+        if (yarn.scale > 1.0f) { s *= yarn.mscale; c *= yarn.mscale; }
         out_v = buf[tid] * c - buf[tid + half_r] * s;
     } else if (tid < n_rot) {
         const int j = tid - half_r;
-        const float ang = (float) rope_pos / powf(rope_base, (float) (2 * j) / (float) n_rot);
+        const float ang = (yarn.scale <= 1.0f)
+            ? ((float) rope_pos / powf(rope_base, (float) (2 * j) / (float) n_rot))
+            : qsa_yarn_theta(rope_pos, j, n_rot, rope_base, yarn);
         float s, c;
         __sincosf(ang, &s, &c);
+        if (yarn.scale > 1.0f) { s *= yarn.mscale; c *= yarn.mscale; }
         out_v = buf[j] * s + buf[tid] * c;
     }
     idx_pooled[(size_t) b * kQsaIdxDim + tid] = __float2half(out_v);
 }
 
 __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w, __half* idx_pooled,
-                                int blk0, int n_blks, int n_rot, float rope_base, float eps) {
+                                int blk0, int n_blks, int n_rot, float rope_base, float eps,
+                                YarnParams yarn = {}) {
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
     const int b = blk0 + blockIdx.x;
@@ -746,16 +797,20 @@ __global__ void k_qsa_v2_k_pool(const __half* k_pre_cache, const float* k_norm_w
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const float theta = (float) p0 * powf(rope_base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) p0 * powf(rope_base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(p0, p, n_rot, rope_base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     idx_pooled[(size_t) b * kQsaIdxDim + i] = __float2half(v);
 }
 
 __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float* q_out,
-                                const int32_t* d_pos, int n_rot, float rope_base, float eps) {
+                                const int32_t* d_pos, int n_rot, float rope_base, float eps,
+                                YarnParams yarn = {}) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     __shared__ float buf[kQsaIdxDim];
@@ -771,9 +826,12 @@ __global__ void k_qsa_v2_q_prep(const float* q_raw, const float* q_norm_w, float
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const float theta = (float) pos * powf(rope_base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(rope_base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(pos, p, n_rot, rope_base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     q_out[((size_t) t * kQsaIdxHeads + h) * kQsaIdxDim + i] = v;
@@ -809,82 +867,444 @@ __global__ void k_qsa_v2_score(const float* q_idx, const __half* idx_pooled, flo
     if (lane == 0) scores[(size_t) t * max_blks + b] = total;
 }
 
-__global__ void k_qsa_v2_select_topk(const float* scores, int32_t* top_blocks, int32_t* n_sel_out,
-                                     const int32_t* d_pos, int max_blks, int top_k) {
+// ---- Deterministic 4-Pass 8-Bit Radix Top-K (1 CTA/token; strictly ascending index output) ----
+__global__ void __launch_bounds__(256) k_qsa_v2_select_topk(
+    const float* __restrict__ scores, int32_t* __restrict__ top_blocks, int32_t* __restrict__ n_sel_out,
+    const int32_t* __restrict__ d_pos, int max_blks, int top_k) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int pos = pos0 + t;
     const int n_completed = pos / kQsaBlock;
     int32_t* dst = top_blocks + (size_t) t * top_k;
     if (n_completed <= top_k) {
-        for (int i = threadIdx.x; i < n_completed; i += blockDim.x) dst[i] = i;
-        if (threadIdx.x == 0) n_sel_out[t] = n_completed;
+        for (int i = tid; i < n_completed; i += 256) dst[i] = i;
+        if (tid == 0) n_sel_out[t] = n_completed;
         return;
     }
-    __shared__ float s_lo, s_hi;
-    __shared__ int s_cnt;
-    __shared__ float sh_min[8], sh_max[8];
+
     const float* sc = scores + (size_t) t * max_blks;
-    float lmin = 1e30f, lmax = -1e30f;
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        const float v = sc[i];
-        if (v < lmin) lmin = v;
-        if (v > lmax) lmax = v;
-    }
-    for (int o = 16; o > 0; o >>= 1) {
-        lmin = fminf(lmin, __shfl_xor_sync(0xffffffffu, lmin, o));
-        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
-    }
-    if ((threadIdx.x & 31) == 0) {
-        sh_min[threadIdx.x >> 5] = lmin;
-        sh_max[threadIdx.x >> 5] = lmax;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float mn = sh_min[0], mx = sh_max[0];
-        for (int w = 1; w < 8; ++w) {
-            mn = fminf(mn, sh_min[w]);
-            mx = fmaxf(mx, sh_max[w]);
-        }
-        s_lo = mn;
-        s_hi = mx;
-    }
-    __syncthreads();
-    for (int iter = 0; iter < 24; ++iter) {
-        const float mid = 0.5f * (s_lo + s_hi);
-        int lc = 0;
-        for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-            if (sc[i] > mid) ++lc;
-        }
-        if (threadIdx.x == 0) s_cnt = 0;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_bkt;
+    __shared__ int s_rem_next;
+    __shared__ int s_wgt[8], s_weq[8], s_wbase[8], s_wallow[8];
+    __shared__ int s_out_pos, s_eq_rem;
+
+    uint32_t prefix = 0u;
+    uint32_t mask = 0u;
+    int rem = top_k;
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        s_hist[tid] = 0u;
         __syncthreads();
-        atomicAdd(&s_cnt, lc);
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (s_cnt > top_k) s_lo = mid;
-            else s_hi = mid;
+        for (int i = tid; i < n_completed; i += 256) {
+            const uint32_t ord = qsa_f32_to_ord(sc[i]);
+            if ((ord & mask) == prefix) {
+                atomicAdd(&s_hist[(ord >> shift) & 0xFFu], 1u);
+            }
         }
         __syncthreads();
+        if (tid == 0) {
+            int acc = 0;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) s_hist[b];
+                if (acc + c >= rem) {
+                    chosen = (uint32_t) b;
+                    s_rem_next = rem - acc;
+                    break;
+                }
+                acc += c;
+            }
+            s_bkt = chosen;
+        }
+        __syncthreads();
+        prefix |= (s_bkt << shift);
+        mask |= (0xFFu << shift);
+        rem = s_rem_next;
     }
-    const float thresh = s_hi;
-    if (threadIdx.x == 0) s_cnt = 0;
+
+    const uint32_t thresh_ord = prefix;
+    if (tid == 0) {
+        s_out_pos = 0;
+        s_eq_rem = rem;
+        n_sel_out[t] = top_k;
+    }
     __syncthreads();
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        if (sc[i] > thresh) {
-            const int idx = atomicAdd(&s_cnt, 1);
-            if (idx < top_k) dst[idx] = i;
+
+    for (int base = 0; base < n_completed; base += 256) {
+        const int i = base + tid;
+        const bool valid = (i < n_completed);
+        const uint32_t ord = valid ? qsa_f32_to_ord(sc[i]) : 0u;
+        const bool is_gt = valid && (ord > thresh_ord);
+        const bool is_eq = valid && (ord == thresh_ord);
+        const uint32_t gt_mask = __ballot_sync(0xffffffffu, is_gt);
+        const uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) {
+            s_wgt[warp] = __popc(gt_mask);
+            s_weq[warp] = __popc(eq_mask);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int pos_cur = s_out_pos;
+            int eq_cur = s_eq_rem;
+            for (int w = 0; w < 8; ++w) {
+                const int allow = (s_weq[w] < eq_cur) ? s_weq[w] : eq_cur;
+                s_wbase[w] = pos_cur;
+                s_wallow[w] = allow;
+                pos_cur += s_wgt[w] + allow;
+                eq_cur -= allow;
+            }
+            s_out_pos = pos_cur;
+            s_eq_rem = eq_cur;
+        }
+        __syncthreads();
+        const int eq_rank = __popc(eq_mask & ((1u << lane) - 1u));
+        const bool keep = is_gt || (is_eq && eq_rank < s_wallow[warp]);
+        const uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            const int local_off = __popc(keep_mask & ((1u << lane) - 1u));
+            dst[s_wbase[warp] + local_off] = i;
+        }
+        __syncthreads();
+    }
+}
+
+// ---- 32-CTA Parallel Multi-CTA Radix Top-K for Long-Context Decode/Verify (up to 262K+ tokens) ----
+// Eliminates single-SM bottleneck on V100 when T <= 8 and n_completed >= 4096 while producing
+// 100% bit-for-bit identical strictly-ascending top_blocks[0..top_k-1] to k_qsa_v2_select_topk!
+struct QsaTopkMeta {
+    uint32_t b12;
+    uint32_t b10_mid;
+    uint32_t thresh_ord;
+    int rem;
+    int done;
+    int gt_part[kQsaTopkParts];
+    int out_off[kQsaTopkParts];
+    int eq_allow[kQsaTopkParts];
+};
+
+__global__ void __launch_bounds__(256) k_qsa_v2_topk_p1_hist12(
+    const float* __restrict__ scores, uint32_t* __restrict__ phist,
+    int32_t* __restrict__ top_blocks, int32_t* __restrict__ n_sel_out,
+    QsaTopkMeta* __restrict__ meta_arr, const int32_t* __restrict__ d_pos, int max_blks, int top_k) {
+    const int p = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int n_completed = (*d_pos + t) / kQsaBlock;
+    if (n_completed <= top_k) {
+        if (p == 0) {
+            int32_t* dst = top_blocks + (size_t) t * top_k;
+            for (int i = tid; i < n_completed; i += 256) dst[i] = i;
+            if (tid == 0) {
+                n_sel_out[t] = n_completed;
+                meta_arr[t].done = 2;
+            }
+        }
+        return;
+    }
+    __shared__ uint32_t s_hist[4096];
+    for (int b = tid; b < 4096; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+
+    const int chunk = (n_completed + kQsaTopkParts - 1) / kQsaTopkParts;
+    const int i0 = p * chunk;
+    const int i1 = min(n_completed, i0 + chunk);
+    const float* sc = scores + (size_t) t * max_blks;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        atomicAdd(&s_hist[qsa_f32_to_ord(sc[i]) >> 20], 1u);
+    }
+    __syncthreads();
+
+    uint32_t* dst_h = phist + ((size_t) t * kQsaTopkParts + p) * 4096;
+    for (int b = tid; b < 4096; b += 256) dst_h[b] = s_hist[b];
+}
+
+__global__ void __launch_bounds__(256) k_qsa_v2_topk_p2_resolve12(
+    const uint32_t* __restrict__ phist, QsaTopkMeta* __restrict__ meta_arr,
+    int32_t* __restrict__ n_sel_out, const int32_t* __restrict__ d_pos, int top_k) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int n_completed = (*d_pos + t) / kQsaBlock;
+    if (n_completed <= top_k) return;
+
+    __shared__ uint32_t s_tot[4096];
+    __shared__ uint32_t s_b12;
+    __shared__ int s_rem, s_exact;
+    __shared__ int s_gt[kQsaTopkParts];
+
+    const uint32_t* th = phist + (size_t) t * kQsaTopkParts * 4096;
+    for (int b = tid; b < 4096; b += 256) {
+        uint32_t sum = 0u;
+#pragma unroll
+        for (int p = 0; p < kQsaTopkParts; ++p) sum += th[(size_t) p * 4096 + b];
+        s_tot[b] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        uint32_t chosen = 0u;
+        int rem_next = top_k;
+        for (int b = 4095; b >= 0; --b) {
+            const int c = (int) s_tot[b];
+            if (acc + c >= top_k) {
+                chosen = (uint32_t) b;
+                rem_next = top_k - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_b12 = chosen;
+        s_rem = rem_next;
+        s_exact = ((int) s_tot[chosen] == rem_next) ? 1 : 0;
+        n_sel_out[t] = top_k;
+    }
+    if (tid < kQsaTopkParts) s_gt[tid] = 0;
+    __syncthreads();
+
+    const int b_star = (int) s_b12;
+    // 8 warps -> 4 partitions per warp, 32 lanes sum buckets (b_star + 1 .. 4095) in parallel!
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int p = warp; p < kQsaTopkParts; p += 8) {
+        const uint32_t* ph_p = th + (size_t) p * 4096;
+        int c = 0;
+        for (int b = b_star + 1 + lane; b < 4096; b += 32) c += (int) ph_p[b];
+        for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+        if (lane == 0) s_gt[p] = c;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        QsaTopkMeta& m = meta_arr[t];
+        m.b12 = s_b12;
+        m.b10_mid = 0u;
+        m.rem = s_rem;
+        if (s_exact) {
+            m.done = 1;
+            m.thresh_ord = (s_b12 << 20);
+            int off = 0;
+            for (int p = 0; p < kQsaTopkParts; ++p) {
+                const int eq_c = (int) th[(size_t) p * 4096 + b_star];
+                m.out_off[p] = off;
+                m.eq_allow[p] = n_completed;
+                off += s_gt[p] + eq_c;
+            }
+        } else {
+            m.done = 0;
+            for (int p = 0; p < kQsaTopkParts; ++p) m.gt_part[p] = s_gt[p];
+        }
+    }
+}
+
+template <int kStage> // 0: bits 19..10, 1: bits 9..0
+__global__ void __launch_bounds__(256) k_qsa_v2_topk_p3_hist10(
+    const float* __restrict__ scores, uint32_t* __restrict__ phist,
+    const QsaTopkMeta* __restrict__ meta_arr, const int32_t* __restrict__ d_pos, int max_blks) {
+    const int p = blockIdx.x;
+    const int t = blockIdx.y;
+    const QsaTopkMeta& m = meta_arr[t];
+    if (m.done != 0) return;
+
+    const int tid = threadIdx.x;
+    __shared__ uint32_t s_hist[1024];
+    for (int b = tid; b < 1024; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+
+    const int n_completed = (*d_pos + t) / kQsaBlock;
+    const int chunk = (n_completed + kQsaTopkParts - 1) / kQsaTopkParts;
+    const int i0 = p * chunk;
+    const int i1 = min(n_completed, i0 + chunk);
+    const float* sc = scores + (size_t) t * max_blks;
+    const uint32_t want_hi = (kStage == 0) ? m.b12 : ((m.b12 << 10) | m.b10_mid);
+
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const uint32_t ord = qsa_f32_to_ord(sc[i]);
+        if constexpr (kStage == 0) {
+            if ((ord >> 20) == want_hi) atomicAdd(&s_hist[(ord >> 10) & 0x3FFu], 1u);
+        } else {
+            if ((ord >> 10) == want_hi) atomicAdd(&s_hist[ord & 0x3FFu], 1u);
         }
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < n_completed; i += blockDim.x) {
-        if (s_cnt >= top_k) break;
-        if (sc[i] <= thresh && sc[i] >= s_lo) {
-            const int idx = atomicAdd(&s_cnt, 1);
-            if (idx < top_k) dst[idx] = i;
-        }
+
+    uint32_t* dst_h = phist + ((size_t) t * kQsaTopkParts + p) * 1024;
+    for (int b = tid; b < 1024; b += 256) dst_h[b] = s_hist[b];
+}
+
+template <int kStage> // 0: resolve bits 19..10, 1: resolve bits 9..0 (final)
+__global__ void __launch_bounds__(256) k_qsa_v2_topk_p4_resolve10(
+    const uint32_t* __restrict__ phist, QsaTopkMeta* __restrict__ meta_arr, const int32_t* __restrict__ d_pos) {
+    const int t = blockIdx.x;
+    QsaTopkMeta& m = meta_arr[t];
+    if (m.done != 0) return;
+
+    const int tid = threadIdx.x;
+    const int n_completed = (*d_pos + t) / kQsaBlock;
+    __shared__ uint32_t s_tot[1024];
+    __shared__ uint32_t s_b10;
+    __shared__ int s_rem_next, s_exact;
+    __shared__ int s_gt_add[kQsaTopkParts];
+
+    const uint32_t* th = phist + (size_t) t * kQsaTopkParts * 1024;
+    for (int b = tid; b < 1024; b += 256) {
+        uint32_t sum = 0u;
+#pragma unroll
+        for (int p = 0; p < kQsaTopkParts; ++p) sum += th[(size_t) p * 1024 + b];
+        s_tot[b] = sum;
     }
     __syncthreads();
-    if (threadIdx.x == 0) n_sel_out[t] = min(s_cnt, top_k);
+
+    if (tid == 0) {
+        const int rem_in = m.rem;
+        int acc = 0;
+        uint32_t chosen = 0u;
+        int rem_next = rem_in;
+        for (int b = 1023; b >= 0; --b) {
+            const int c = (int) s_tot[b];
+            if (acc + c >= rem_in) {
+                chosen = (uint32_t) b;
+                rem_next = rem_in - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_b10 = chosen;
+        s_rem_next = rem_next;
+        s_exact = ((int) s_tot[chosen] == rem_next) ? 1 : 0;
+    }
+    if (tid < kQsaTopkParts) s_gt_add[tid] = 0;
+    __syncthreads();
+
+    const int b_star = (int) s_b10;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int p = warp; p < kQsaTopkParts; p += 8) {
+        const uint32_t* ph_p = th + (size_t) p * 1024;
+        int c = 0;
+        for (int b = b_star + 1 + lane; b < 1024; b += 32) c += (int) ph_p[b];
+        for (int o = 16; o > 0; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+        if (lane == 0) s_gt_add[p] = c;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        if constexpr (kStage == 0) {
+            m.b10_mid = s_b10;
+            m.rem = s_rem_next;
+            for (int p = 0; p < kQsaTopkParts; ++p) m.gt_part[p] += s_gt_add[p];
+            if (s_exact) {
+                m.done = 1;
+                m.thresh_ord = (m.b12 << 20) | (s_b10 << 10);
+                int off = 0;
+                for (int p = 0; p < kQsaTopkParts; ++p) {
+                    const int eq_c = (int) th[(size_t) p * 1024 + b_star];
+                    m.out_off[p] = off;
+                    m.eq_allow[p] = n_completed;
+                    off += m.gt_part[p] + eq_c;
+                }
+            }
+        } else {
+            m.done = 1;
+            m.thresh_ord = (m.b12 << 20) | (m.b10_mid << 10) | s_b10;
+            int off = 0;
+            int eq_rem = s_rem_next;
+            for (int p = 0; p < kQsaTopkParts; ++p) {
+                const int gt_p = m.gt_part[p] + s_gt_add[p];
+                const int eq_c = (int) th[(size_t) p * 1024 + b_star];
+                const int allow = (eq_c < eq_rem) ? eq_c : eq_rem;
+                m.out_off[p] = off;
+                m.eq_allow[p] = allow;
+                off += gt_p + allow;
+                eq_rem -= allow;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_qsa_v2_topk_p5_gather(
+    const float* __restrict__ scores, int32_t* __restrict__ top_blocks,
+    const QsaTopkMeta* __restrict__ meta_arr, const int32_t* __restrict__ d_pos, int max_blks, int top_k) {
+    const int p = blockIdx.x;
+    const int t = blockIdx.y;
+    const QsaTopkMeta& m = meta_arr[t];
+    if (m.done == 2) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_completed = (*d_pos + t) / kQsaBlock;
+    const int chunk = (n_completed + kQsaTopkParts - 1) / kQsaTopkParts;
+    const int i0 = p * chunk;
+    const int i1 = min(n_completed, i0 + chunk);
+    if (i0 >= i1) return;
+
+    const float* sc = scores + (size_t) t * max_blks;
+    int32_t* dst = top_blocks + (size_t) t * top_k;
+    const uint32_t thresh_ord = m.thresh_ord;
+
+    __shared__ int s_wgt[8], s_weq[8], s_wbase[8], s_wallow[8];
+    __shared__ int s_out_pos, s_eq_rem;
+    if (tid == 0) {
+        s_out_pos = m.out_off[p];
+        s_eq_rem = m.eq_allow[p];
+    }
+    __syncthreads();
+
+    for (int base = i0; base < i1; base += 256) {
+        const int i = base + tid;
+        const bool valid = (i < i1);
+        const uint32_t ord = valid ? qsa_f32_to_ord(sc[i]) : 0u;
+        const bool is_gt = valid && (ord > thresh_ord);
+        const bool is_eq = valid && (ord == thresh_ord);
+        const uint32_t gt_mask = __ballot_sync(0xffffffffu, is_gt);
+        const uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) {
+            s_wgt[warp] = __popc(gt_mask);
+            s_weq[warp] = __popc(eq_mask);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int pos_cur = s_out_pos;
+            int eq_cur = s_eq_rem;
+            for (int w = 0; w < 8; ++w) {
+                const int allow = (s_weq[w] < eq_cur) ? s_weq[w] : eq_cur;
+                s_wbase[w] = pos_cur;
+                s_wallow[w] = allow;
+                pos_cur += s_wgt[w] + allow;
+                eq_cur -= allow;
+            }
+            s_out_pos = pos_cur;
+            s_eq_rem = eq_cur;
+        }
+        __syncthreads();
+        const int eq_rank = __popc(eq_mask & ((1u << lane) - 1u));
+        const bool keep = is_gt || (is_eq && eq_rank < s_wallow[warp]);
+        const uint32_t keep_mask = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            const int local_off = __popc(keep_mask & ((1u << lane) - 1u));
+            dst[s_wbase[warp] + local_off] = i;
+        }
+        __syncthreads();
+    }
+}
+
+inline void launch_qsa_v2_topk_multi_cta(
+    const float* scores, int32_t* top_blocks, int32_t* n_sel_out,
+    uint32_t* d_phist, QsaTopkMeta* d_meta,
+    const int32_t* d_pos, int T, int max_blks, int top_k, cudaStream_t st) {
+    const dim3 g32(kQsaTopkParts, T);
+    k_qsa_v2_topk_p1_hist12<<<g32, 256, 0, st>>>(scores, d_phist, top_blocks, n_sel_out, d_meta, d_pos, max_blks, top_k);
+    k_qsa_v2_topk_p2_resolve12<<<T, 256, 0, st>>>(d_phist, d_meta, n_sel_out, d_pos, top_k);
+    k_qsa_v2_topk_p3_hist10<0><<<g32, 256, 0, st>>>(scores, d_phist, d_meta, d_pos, max_blks);
+    k_qsa_v2_topk_p4_resolve10<0><<<T, 256, 0, st>>>(d_phist, d_meta, d_pos);
+    k_qsa_v2_topk_p3_hist10<1><<<g32, 256, 0, st>>>(scores, d_phist, d_meta, d_pos, max_blks);
+    k_qsa_v2_topk_p4_resolve10<1><<<T, 256, 0, st>>>(d_phist, d_meta, d_pos);
+    k_qsa_v2_topk_p5_gather<<<g32, 256, 0, st>>>(scores, top_blocks, d_meta, d_pos, max_blks, top_k);
 }
 
 // ---- Split-K Sparse QSA GQA Attention (FP16 KV cache, 8-way parallel on sm_70) ----
@@ -985,7 +1405,8 @@ __global__ void k_qsa_sparse_attn_merge_f16(const float* pacc, const float* pm, 
 __global__ void k_dfly2_prep_qkv_blk(const float* qg, const float* kx, const float* vx,
                                      const float* qw, const float* kw,
                                      float* q_out, float* gate_out, float* k_blk, float* v_blk,
-                                     int H, int HKV, int HD, int n_rot, int anchor, float base, float eps) {
+                                     int H, int HKV, int HD, int n_rot, int anchor, float base, float eps,
+                                     YarnParams yarn = {}) {
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int head = blockIdx.x, s = blockIdx.y;
@@ -1003,9 +1424,12 @@ __global__ void k_dfly2_prep_qkv_blk(const float* qg, const float* kx, const flo
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(pos, p, n_rot, base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (isq) {
@@ -1019,7 +1443,8 @@ __global__ void k_dfly2_prep_qkv_blk(const float* qg, const float* kx, const flo
 }
 
 __global__ void k_dfly2_norm_rope(const float* in, const float* w, float* out,
-                                  int n_heads, int HD, int n_rot, int pos0, float base, float eps) {
+                                  int n_heads, int HD, int n_rot, int pos0, float base, float eps,
+                                  YarnParams yarn = {}) {
     __shared__ float sh[32];
     __shared__ float buf[256];
     const int h = blockIdx.x, s = blockIdx.y;
@@ -1036,9 +1461,12 @@ __global__ void k_dfly2_norm_rope(const float* in, const float* w, float* out,
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = i < half ? i : i - half;
-        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(pos, p, n_rot, base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     out[((size_t) s * n_heads + h) * HD + i] = v;
@@ -1506,7 +1934,8 @@ static constexpr int kMlaKRopeQ8RowBytes = 2 * 34;           // 68 B (64 dims = 
 __global__ void k_mla_q_prep(const float* __restrict__ qg, const float* __restrict__ qw,
                              float* __restrict__ q_rope, __half* __restrict__ q_nope_f16,
                              float* __restrict__ gate, int H, int HKV, int HD, int n_rot,
-                             const int32_t* __restrict__ d_pos, int T, float base, float eps) {
+                             const int32_t* __restrict__ d_pos, int T, float base, float eps,
+                             YarnParams yarn = {}) {
     const int pos0 = *d_pos;
     __shared__ float sh[32];
     __shared__ float buf[256];
@@ -1527,9 +1956,12 @@ __global__ void k_mla_q_prep(const float* __restrict__ qg, const float* __restri
     const int half = n_rot / 2;
     if (i < n_rot) {
         const int p = (i < half) ? i : (i - half);
-        const float theta = (float) pos * powf(base, -2.0f * (float) p / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(base, -2.0f * (float) p / (float) n_rot))
+            : qsa_yarn_theta(pos, p, n_rot, base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         const float v = (i < half) ? (buf[i] * cs - buf[i + half] * sn) : (buf[i - half] * sn + buf[i] * cs);
         q_rope[((size_t) t * H + h) * n_rot + i] = v;
     } else {
@@ -1556,7 +1988,8 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
                                uint8_t* __restrict__ c_kv_cache, uint8_t* __restrict__ k_rope_cache,
                                float* __restrict__ k_inv_rms_cache,
                                const int32_t* __restrict__ d_pos, int T, int ctx, int HKV, int HD, int n_rot,
-                               float base, float eps, bool use_q8, bool krope_q8, int mla_rank) {
+                               float base, float eps, bool use_q8, bool krope_q8, int mla_rank,
+                               YarnParams yarn = {}) {
     const int pos0 = *d_pos;
     const int t = blockIdx.x;
     const int pos = pos0 + t;
@@ -1639,9 +2072,12 @@ __global__ void k_mla_kv_write(const float* __restrict__ c_raw, const float* __r
         // Apply effective k_norm[:64] (already +1.0 in GGUF!) + RoPE (half = 32 == warp size!)
         const float g0 = r0 * kw[lane];
         const float g1 = r1 * kw[lane + 32];
-        const float theta = (float) pos * powf(base, -2.0f * (float) lane / (float) n_rot);
+        const float theta = (yarn.scale <= 1.0f)
+            ? ((float) pos * powf(base, -2.0f * (float) lane / (float) n_rot))
+            : qsa_yarn_theta(pos, lane, n_rot, base, yarn);
         float sn, cs;
         sincosf(theta, &sn, &cs);
+        if (yarn.scale > 1.0f) { sn *= yarn.mscale; cs *= yarn.mscale; }
         const float kr0 = g0 * cs - g1 * sn;
         const float kr1 = g0 * sn + g1 * cs;
         if (!krope_q8) {

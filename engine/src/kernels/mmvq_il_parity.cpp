@@ -423,8 +423,10 @@ int check_tables() {
                                 opt89 ? "the 4070/4080 agreement" : "the shared table", want, type, nc, n_out);
                 }
             }
-    // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp; the Ampere table says 0 there
-    if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0) {
+    // Volta has its own tables (kIlRows_70 / kIlRows58_70 / kIl1Rows_70, measured on Tesla V100-PCIE-32GB):
+    // Q6_K at 2 cols, 2560 rows -> 1 row/warp; Q4_K at 5 cols, 2560 rows -> 1 row/warp (sm_80 says 0); T=1 Q5_K head -> 4 rows/warp
+    if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0 ||
+        native_mmvq_il_rows_for(70, 12, 5, 2560) != 1 || native_mmvq_il_rows_for(70, 13, 1, 248320) != 4) {
         ++bad;
         std::printf("FAIL table: the sm_70 table is not the V100's\n");
     }

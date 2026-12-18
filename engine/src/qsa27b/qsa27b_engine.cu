@@ -459,11 +459,14 @@ public:
     int gemm_t = 8;
     bool do_profile = false;
     bool adaptive_spec = true;
-    // Strata hy4_spec.hip.h-style online cost model (ms)
+    // Strata hy4_spec.hip.h-style online cost model (ms), isolated per drafter [0=DFly2, 1=MTP]
     double ema_bb_ms = 3.5;
-    double ema_slot_ms = 1.8;
-    double ema_ver_ms[kDfly2BlockLen + 1] = {0.0, 25.8, 31.8, 38.0, 46.0, 53.6, 60.4};
-     static constexpr int kMaxMmvqT = 8;
+    double ema_slot_ms[2] = {1.8, 1.8};
+    double ema_ver_ms[2][kDfly2BlockLen + 1] = {
+        {0.0, 25.8, 31.8, 38.0, 46.0, 53.6, 60.4},
+        {0.0, 25.8, 31.8, 38.0, 46.0, 53.6, 60.4},
+    };
+    static constexpr int kMaxMmvqT = 8;
     static constexpr int kMaxVerify = 8;
 
     const Model* m = nullptr;
@@ -471,12 +474,14 @@ public:
     int max_chunk = 512;
     int max_blks = 0;
     int pos = 0;
+    YarnParams yarn{};
+    float yarn_scale_override = 0.0f;
 
     cudaStream_t st = nullptr;
     cudaStream_t st_gdn = nullptr;
     cudaEvent_t ev_ver_done = nullptr;
     cudaEvent_t ev_gdn_done = nullptr;
-    bool gdn_async_pending = false;
+    mutable bool gdn_async_pending = false;
     cublasHandle_t blas = nullptr;
     strata::prefill::Gemm gemm;
 
@@ -534,6 +539,8 @@ public:
     float *attn_s_f32 = nullptr, *attn_o_f32 = nullptr;
     float *idx_q_raw = nullptr, *idx_k_raw = nullptr, *idx_q = nullptr, *idx_scores = nullptr;
     int32_t *top_blocks = nullptr, *n_sel = nullptr;
+    uint32_t* d_topk_phist = nullptr;
+    QsaTopkMeta* d_topk_meta = nullptr;
     float *ff_g = nullptr, *ff_u = nullptr, *ff_h = nullptr;
     float *logits = nullptr;
     int32_t* d_pick = nullptr;
@@ -561,6 +568,14 @@ public:
         ctx = max_ctx;
         max_chunk = chunk;
         max_blks = (ctx + kQsaBlock - 1) / kQsaBlock;
+        const float eff_yarn = (yarn_scale_override > 0.0f)
+            ? yarn_scale_override
+            : ((ctx > kQsaNativeMaxCtx) ? ((float) ctx / (float) kQsaNativeMaxCtx) : 1.0f);
+        yarn = make_yarn_params(eff_yarn, kQsaNativeMaxCtx);
+        if (yarn.scale > 1.0f) {
+            std::fprintf(stderr, "strata-qsa27b: static YaRN RoPE scaling active (scale=%.3f, orig_ctx=%d, mscale=%.4f)\n",
+                         yarn.scale, (int) yarn.orig_ctx, yarn.mscale);
+        }
 
         CK(cudaStreamCreate(&st));
         CK(cudaStreamCreateWithFlags(&st_gdn, cudaStreamNonBlocking));
@@ -699,6 +714,8 @@ public:
         idx_scores = (float*) dalloc((size_t) T * max_blks * 4);
         top_blocks = (int32_t*) dalloc((size_t) T * kQsaTopBlocks * sizeof(int32_t));
         n_sel = (int32_t*) dalloc((size_t) T * sizeof(int32_t));
+        d_topk_phist = (uint32_t*) dalloc((size_t) kMaxVerify * kQsaTopkParts * 4096 * sizeof(uint32_t));
+        d_topk_meta = (QsaTopkMeta*) dalloc((size_t) kMaxVerify * sizeof(QsaTopkMeta));
 
         ff_g = (float*) dalloc((size_t) T * FF * 4);
         ff_u = (float*) dalloc((size_t) T * FF * 4);
@@ -729,6 +746,8 @@ public:
     }
 
     ~Engine() {
+        if (st_gdn) cudaStreamSynchronize(st_gdn);
+        if (st) cudaStreamSynchronize(st);
         for (void* p : allocs) cudaFree(p);
         if (blas) cublasDestroy(blas);
         if (graph_dec) cudaGraphExecDestroy(graph_dec);
@@ -741,6 +760,7 @@ public:
     }
 
     void reset() {
+        wait_async_gdn();
         pos = 0;
         const int C = m->ssm_conv_channels, HV = m->ssm_v_heads, Sdim = m->ssm_state_size;
         for (int i = 0; i < m->n_gdn; ++i) {
@@ -863,7 +883,7 @@ public:
                 apply(L.wv, vx, T);
                 k_attn_prep_f16<<<dim3(H + HKV, T), kThreads, 0, st>>>(
                     qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[qi], vc[qi],
-                    H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+                    H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true, yarn);
             } else {
                 const int R = L.mla_rank;
                 const int nope_dim = HD - m->n_rot;
@@ -872,7 +892,7 @@ public:
                 apply(L.w_kr, mla_kr_raw, T);
                 k_mla_q_prep<<<dim3(H, T), kThreads, 0, st>>>(
                     qg, L.q_norm, mla_q_rope, mla_q_nope_f16, gate,
-                    H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps);
+                    H, HKV, HD, m->n_rot, d_pos, T, m->rope_base, m->eps, yarn);
                 k_f32_to_f16_flat<<<grid1((int64_t) T * R), kThreads, 0, st>>>(
                     mla_c_raw, mla_c_f16, (int64_t) T * R);
                 // Pre-quant u_raw = w_uk_raw_f16 @ c_raw for Exact KNorm inv_rms
@@ -888,7 +908,7 @@ public:
                 k_mla_kv_write<<<T, R, 0, st>>>(
                     mla_c_raw, mla_kr_raw, mla_u_f32, L.k_norm,
                     mla_c_kv[qi], mla_k_rope[qi], mla_k_inv_rms[qi],
-                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R);
+                    d_pos, T, ctx, HKV, HD, m->n_rot, m->rope_base, m->eps, mla_kv_q8, mla_krope_q8, R, yarn);
             }
 
             // QSA v2 Indexer
@@ -899,14 +919,14 @@ public:
                 // Fixed grid=2 for T<=6: 100% static for CUDA Graph capture!
                 k_qsa_v2_k_pool_dyn<<<2, kQsaIdxDim, 0, st>>>(
                     idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], d_pos, T,
-                    m->n_rot, m->rope_base, m->eps);
+                    m->n_rot, m->rope_base, m->eps, yarn);
             } else {
                 const int blk_start = p0 / kQsaBlock;
                 const int blk_end = (p0 + T) / kQsaBlock;
                 if (blk_end > blk_start) {
                     k_qsa_v2_k_pool<<<blk_end - blk_start, kQsaIdxDim, 0, st>>>(
                         idx_k_pre[qi], L.idx_k_norm, idx_pooled[qi], blk_start, blk_end - blk_start,
-                        m->n_rot, m->rope_base, m->eps);
+                        m->n_rot, m->rope_base, m->eps, yarn);
                 }
             }
 
@@ -916,11 +936,17 @@ public:
             } else {
                 f32mm(L.idx_q_proj, h, idx_q_raw, N, kQsaIdxHeads * kQsaIdxDim, T);
                 k_qsa_v2_q_prep<<<dim3(kQsaIdxHeads, T), kQsaIdxDim, 0, st>>>(
-                    idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps);
+                    idx_q_raw, L.idx_q_norm, idx_q, d_pos, m->n_rot, m->rope_base, m->eps, yarn);
                 k_qsa_v2_score<<<dim3(rows8(max_completed), T), kThreads, 0, st>>>(
                     idx_q, idx_pooled[qi], idx_scores, d_pos, max_blks);
-                k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
-                    idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
+                if (T <= kMaxVerify && max_completed >= 4096) {
+                    launch_qsa_v2_topk_multi_cta(
+                        idx_scores, top_blocks, n_sel, d_topk_phist, d_topk_meta,
+                        d_pos, T, max_blks, kQsaTopBlocks, st);
+                } else {
+                    k_qsa_v2_select_topk<<<T, kThreads, 0, st>>>(
+                        idx_scores, top_blocks, n_sel, d_pos, max_blks, kQsaTopBlocks);
+                }
             }
 
             // Snapshot top_blocks for DFly2 paired layers: L51 (qi=12), L55 (qi=13), L59 (qi=14)
@@ -1075,7 +1101,7 @@ public:
         // Residual x += y is fused into next layer k_add_rms (or done once after last layer)!
     }
 
-    void wait_async_gdn() {
+    void wait_async_gdn() const {
         if (gdn_async_pending) {
             CK(cudaStreamWaitEvent(st, ev_gdn_done, 0));
             gdn_async_pending = false;
@@ -1186,7 +1212,7 @@ public:
         apply(m->mtp.wv, vx, T_mtp);
         k_attn_prep_f16<<<dim3(H + HKV, T_mtp), kThreads, 0, st>>>(
             qg, kx, vx, m->mtp.q_norm, m->mtp.k_norm, q, gate, kc_mtp, vc_mtp,
-            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+            H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true, yarn);
     }
 
     size_t state_blob_bytes() const {
@@ -1197,6 +1223,7 @@ public:
     }
 
     void save_state_blob(uint8_t* dst, int cur_pos) const {
+        wait_async_gdn();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1214,6 +1241,7 @@ public:
     }
 
     void restore_state_blob(const uint8_t* src, int new_pos) {
+        wait_async_gdn();
         const size_t s_bytes = (size_t) m->ssm_state_size * m->ssm_v_heads * m->ssm_state_size * 2;
         const size_t c_bytes = (size_t) m->ssm_conv_channels * 3 * 4;
         const size_t idx_tail = (size_t) kQsaBlock * kQsaIdxDim * 2;
@@ -1462,8 +1490,8 @@ public:
                 const double surv_next = surv * (double) d_p;
                 const double E_cur = 1.0 + exp_acc;
                 const double E_nxt = 1.0 + exp_acc + surv_next;
-                const double cost_cur = ema_bb_ms + (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
-                const double cost_nxt = ema_bb_ms + (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+                const double cost_cur = ema_bb_ms + (double) (s - 1) * ema_slot_ms[0] + ema_ver_ms[0][s];
+                const double cost_nxt = ema_bb_ms + (double) s * ema_slot_ms[0] + ema_ver_ms[0][s + 1];
                 if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
                     break;
                 }
@@ -1505,8 +1533,8 @@ public:
         const double bb_cur = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
         const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         ema_bb_ms = 0.8 * ema_bb_ms + 0.2 * bb_cur;
-        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
-        if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((c_ms + h_ms) / (double) n_draft);
+        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[0][T_ver] = 0.8 * ema_ver_ms[0][T_ver] + 0.2 * ver_cur;
+        if (n_draft > 0) ema_slot_ms[0] = 0.8 * ema_slot_ms[0] + 0.2 * ((c_ms + h_ms) / (double) n_draft);
         ++prof_rounds;
         return next_anchor;
     }
@@ -1541,7 +1569,7 @@ public:
             apply(M.wv, vx, 1);
             k_attn_prep_f16<<<dim3(H + HKV, 1), kThreads, 0, st>>>(
                 qg, kx, vx, M.q_norm, M.k_norm, q, gate, kc_mtp, vc_mtp,
-                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true);
+                H, HKV, HD, m->n_rot, d_pos, ctx, m->rope_base, m->eps, true, yarn);
             k_mtp_dense_attn_part_f16<<<dim3(kQsaAttnSplits, H), HD, 0, st>>>(
                 q, kc_mtp, vc_mtp, pacc, pm, pl, d_pos, H, HKV, ctx, 1.0f / sqrtf((float) HD));
             k_qsa_sparse_attn_merge_f16<<<H, HD, 0, st>>>(pacc, pm, pl, gate, att);
@@ -1587,8 +1615,8 @@ public:
                 const double surv_next = surv * (double) d_p;
                 const double E_cur = 1.0 + exp_acc;
                 const double E_nxt = 1.0 + exp_acc + surv_next;
-                const double cost_cur = (double) (s - 1) * ema_slot_ms + ema_ver_ms[s];
-                const double cost_nxt = (double) s * ema_slot_ms + ema_ver_ms[s + 1];
+                const double cost_cur = (double) (s - 1) * ema_slot_ms[1] + ema_ver_ms[1][s];
+                const double cost_nxt = (double) s * ema_slot_ms[1] + ema_ver_ms[1][s + 1];
                 if (s > 1 && (cost_nxt / E_nxt) > (cost_cur / E_cur)) {
                     break;
                 }
@@ -1634,8 +1662,8 @@ public:
         prof_ver_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
         prof_com_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
         const double ver_cur = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
-        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[T_ver] = 0.8 * ema_ver_ms[T_ver] + 0.2 * ver_cur;
-        if (n_draft > 0) ema_slot_ms = 0.8 * ema_slot_ms + 0.2 * ((d_ms + h_ms) / (double) n_draft);
+        if (T_ver >= 1 && T_ver <= kDfly2BlockLen) ema_ver_ms[1][T_ver] = 0.8 * ema_ver_ms[1][T_ver] + 0.2 * ver_cur;
+        if (n_draft > 0) ema_slot_ms[1] = 0.8 * ema_slot_ms[1] + 0.2 * ((d_ms + h_ms) / (double) n_draft);
         ++prof_rounds;
         return next_anchor;
     }
@@ -1672,6 +1700,7 @@ int run(int argc, char** argv) {
     bool dfly2_q8 = false;
     bool mla_kv_q8 = false;
     bool mla_krope_q8 = true;
+    float yarn_scale = 0.0f;
 
     bool serve_mode = false;
     for (int i = 1; i < argc; ++i) {
@@ -1686,6 +1715,7 @@ int run(int argc, char** argv) {
         else if (a == "--mla-kv-q8") mla_kv_q8 = true;
         else if (a == "--mla-krope-q8") mla_krope_q8 = true;
         else if (a == "--mla-krope-fp16") mla_krope_q8 = false;
+        else if (a == "--yarn-scale") yarn_scale = std::stof(need());
         else if (a == "--mtp") use_mtp = true;
         else if (a == "--mtp-k") { use_mtp = true; max_drafts = std::clamp(std::stoi(need()), 1, kDfly2Gamma); }
         else if (a == "--tokens") tokens_str = need();
@@ -1725,6 +1755,7 @@ int run(int argc, char** argv) {
     if (fast_multi) K::native_mmvq_set_multi_exact(false);
     eng.gemm_t = std::min(gemm_t, Engine::kMaxMmvqT); eng.do_profile = do_profile; eng.mla_kv_q8 = mla_kv_q8; eng.mla_krope_q8 = mla_krope_q8;
     eng.use_hmma_verify = use_hmma; eng.max_drafts = max_drafts; eng.draft_thresh = draft_thresh; eng.adaptive_spec = adaptive_spec;
+    eng.yarn_scale_override = yarn_scale;
     if (!eng.init(model, ctx, chunk)) {
         std::fprintf(stderr, "strata-qsa27b: engine init failed\n");
         return 1;
@@ -1736,6 +1767,7 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata-qsa27b: dfly2 load failed: %s\n", err.c_str());
             return 1;
         }
+        dfly2.yarn = eng.yarn;
     }
 
     if (bench_pp > 0 || bench_tg > 0) {
