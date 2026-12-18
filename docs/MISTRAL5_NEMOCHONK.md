@@ -22,6 +22,14 @@ Architecture supported by the engine:
 - 2-GPU layer-split pipeline (`--gpus` / `--gpu2` / `--split-block`)
 - CUDA Graphs, pinned host RAM expert tier + AVX2 CPU MoE
 
+Vision memory:
+- The Pixtral image encoder uses a lifetime-aliased temporary GPU workspace that is cached and
+  reused across images (variable capacity; one allocation instead of per-image buffers). It is
+  released on vision eviction, after the `--vision-evict-sec` idle timeout, or on teardown.
+- `--vision-ondemand` keeps the ~3.08 GiB encoder weights in pinned host RAM and loads them into
+  GPU 0 on the first image. When VRAM is full it streams weights from pinned RAM and backs off
+  the slab-allocation retry (2 s up to 60 s) instead of retrying on every image.
+
 ## Build
 
 Requires Linux, one or two NVIDIA Tesla V100 (sm_70), a CUDA 12.x toolkit (sm_70 was dropped

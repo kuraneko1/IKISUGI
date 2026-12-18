@@ -5001,37 +5001,62 @@ __global__ void vis_rope_2d_kernel(float* __restrict__ q,
     k[off + 1u] = k0 * s + k1 * c;
 }
 
-// Bidirectional full self-attention for Pixtral Vision: Grid (n_heads, N), blockDim = head_dim (128).
+// Bidirectional full self-attention for Pixtral Vision.
+// Issue #104: one block processes Q queries of the same head (grid: query-group x, head y), loading
+// each K/V element once per block and reusing it across the Q queries. Per-query arithmetic order
+// (kj ascending, block_sum reduction order, softmax update) is unchanged -> bit-identical results.
+static constexpr uint32_t kVisAttnQueriesPerBlock = 8u;
+template <uint32_t Q>
 __global__ void vis_attn_fp32_kernel(float* __restrict__ out,
                                      const float* __restrict__ q,
                                      const float* __restrict__ k,
                                      const float* __restrict__ v,
                                      uint32_t N, uint32_t n_heads, uint32_t head_dim) {
-    const uint32_t h = blockIdx.x;
-    const uint32_t qi = blockIdx.y;
+    const uint32_t q_base = blockIdx.x * Q;
+    const uint32_t h = blockIdx.y;
     const uint32_t d = threadIdx.x;
-    if (qi >= N || h >= n_heads || d >= head_dim) return;
+    if (q_base >= N || h >= n_heads || d >= head_dim) return;
 
     const float scale = rsqrtf((float)head_dim);
     const uint64_t stride = (uint64_t)n_heads * head_dim;
-    const float qd = q[(uint64_t)qi * stride + (uint64_t)h * head_dim + d];
+    const uint64_t head_off = (uint64_t)h * head_dim + d;
 
     __shared__ float sh[8];
-    float m_run = -3.4e38f;
-    float l_run = 0.0f;
-    float acc = 0.0f;
+    float qd[Q];
+    float m_run[Q];
+    float l_run[Q];
+    float acc[Q];
+#pragma unroll
+    for (uint32_t i = 0; i < Q; ++i) {
+        const uint32_t qi = q_base + i;
+        qd[i] = (qi < N) ? q[(uint64_t)qi * stride + head_off] : 0.0f;
+        m_run[i] = -3.4e38f;
+        l_run[i] = 0.0f;
+        acc[i] = 0.0f;
+    }
 
     for (uint32_t kj = 0; kj < N; ++kj) {
-        const uint64_t koff = (uint64_t)kj * stride + (uint64_t)h * head_dim + d;
-        const float score = block_sum(qd * k[koff], sh) * scale;
-        const float m_new = fmaxf(m_run, score);
-        const float e_old = expf(m_run - m_new);
-        const float e_new = expf(score - m_new);
-        acc = acc * e_old + e_new * v[koff];
-        l_run = l_run * e_old + e_new;
-        m_run = m_new;
+        const uint64_t koff = (uint64_t)kj * stride + head_off;
+        const float kd = k[koff];
+        const float vd = v[koff];
+#pragma unroll
+        for (uint32_t i = 0; i < Q; ++i) {
+            const float score = block_sum(qd[i] * kd, sh) * scale;
+            const float m_new = fmaxf(m_run[i], score);
+            const float e_old = expf(m_run[i] - m_new);
+            const float e_new = expf(score - m_new);
+            acc[i] = acc[i] * e_old + e_new * vd;
+            l_run[i] = l_run[i] * e_old + e_new;
+            m_run[i] = m_new;
+        }
     }
-    out[(uint64_t)qi * stride + (uint64_t)h * head_dim + d] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < Q; ++i) {
+        const uint32_t qi = q_base + i;
+        if (qi < N) {
+            out[(uint64_t)qi * stride + head_off] = (l_run[i] > 0.0f) ? (acc[i] / l_run[i]) : 0.0f;
+        }
+    }
 }
 
 __global__ void swiglu_kernel(float* __restrict__ out,
