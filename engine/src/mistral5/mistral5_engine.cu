@@ -3973,6 +3973,8 @@ struct Mistral5Engine::Impl {
                 if (!gpu_alloc(d_argmax, (size_t)mtp_max_verify, err, true)) return false;
                 if (!gpu_alloc(d_argmax_best_v, (size_t)mtp_max_verify, err, true)) return false;
                 if (!gpu_alloc(d_argmax_conf_parts, 16, err)) return false;
+                if (!gpu_alloc(d_draft_sample, 1, err, true)) return false;
+                if (!gpu_alloc(d_rng_seed, 1, err, true)) return false;
                 if (mtp.loaded) {
                     if (!ws_alias) {
                         if (alias_layers) {
@@ -4007,11 +4009,9 @@ struct Mistral5Engine::Impl {
                         // 2-GPU chunk pipelining). 6 MiB still fits the 40 MiB stage-1 margin.
                         if (!gpu_alloc(d_mtp_emb, (size_t)T * E / 2, err)) return false;
                     }
-                    if (!gpu_alloc(d_draft_sample, 1, err, true)) return false;
                     if (!gpu_alloc(d_mtp_verify_res, 1, err, true)) return false;
                     if (!gpu_alloc(d_verify_draft_toks, (size_t)mtp_max_verify, err, true)) return false;
                     if (!gpu_alloc(d_draft_q_probs, (size_t)mtp_max_verify, err, true)) return false;
-                    if (!gpu_alloc(d_rng_seed, 1, err, true)) return false;
                     if (logits_alloc_V == cfg.vocab_size) {
                         if (!ws_alias) {
                             if (!gpu_alloc(d_draft_logits_save, (size_t)std::max(1, cfg.mtp_depth) * (size_t)cfg.vocab_size, err)) return false;
@@ -5766,6 +5766,17 @@ struct Mistral5Engine::Impl {
         return true;
     }
 
+    struct GpuSampleReq {
+        bool active = false;
+        float temp = 0.0f;
+        float min_p = 0.0f;
+        float top_p = 1.0f;
+        int top_k = 0;
+        uint64_t seed = 0;
+        int32_t tok = 0;
+        float prob = 0.0f;
+    };
+
     // Run forward pass for a chunk of T tokens (1 <= T <= max_batch_T) starting at current `pos`.
     bool forward_chunk(const int32_t* toks, int T, bool compute_logits, std::vector<float>* logits_out,
                        std::string& err,
@@ -5777,7 +5788,8 @@ struct Mistral5Engine::Impl {
                        const float* gpu_verify_draft_probs = nullptr,
                        bool gpu_verify_stochastic = false,
                        float gpu_verify_temp = 0.0f, float gpu_verify_min_p = 0.0f,
-                       uint64_t gpu_verify_seed = 0) {
+                       uint64_t gpu_verify_seed = 0,
+                       GpuSampleReq* gpu_sample = nullptr) {
         if (T <= 0 || T > max_batch_T) {
             err = "forward_chunk invalid T=" + std::to_string(T) + " (max_batch_T=" + std::to_string(max_batch_T) + ")";
             return false;
@@ -6929,6 +6941,34 @@ struct Mistral5Engine::Impl {
                                               (size_t)cfg.vocab_size * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 M5_CUDA_CHECK(cudaStreamSynchronize(stream));
             }
+            stage1_r_busy = false;
+        } else if (gpu_sample != nullptr && gpu_sample->active) {
+            NvtxScope _nv_lm("LM_Head_GPU_Sample");
+            const float* R_last = d_R + (size_t)(T - 1) * WR * E;
+            kernels::wr_read_rms_kernel<<<1u, wr_tpb, 0, stream>>>(
+                d_x, R_last, d_wr_readout, d_out_norm, 1u, (uint32_t)E, (uint32_t)WR, cfg.norm_eps);
+            if (opts.enable_gpu_verify && d_verify_state != nullptr) {
+                kernels::verify_inspect_and_hash_kernel<<<1, 256, 0, stream>>>(
+                    d_verify_state, d_x, (uint32_t)E, nullptr, 0u, nullptr, 0u);
+            }
+            if (!emit_target_lm_head_logits(d_x, 1, err)) return false;
+            const uint64_t s = gpu_sample->seed;
+            M5_CUDA_CHECK(cudaMemcpyAsync(d_rng_seed, &s, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            if (gpu_sample->top_p >= 1.0f && gpu_sample->top_k <= 0) {
+                kernels::sample_minp_f32_kernel<<<1u, 1024u, 0, stream>>>(
+                    d_draft_sample, nullptr, d_logits, d_rng_seed,
+                    gpu_sample->temp, gpu_sample->min_p, (uint32_t)cfg.vocab_size);
+            } else {
+                kernels::sample_general_f32_kernel<<<1u, 1024u, 0, stream>>>(
+                    d_draft_sample, d_logits, d_rng_seed,
+                    gpu_sample->temp, gpu_sample->min_p, gpu_sample->top_p,
+                    gpu_sample->top_k, (uint32_t)cfg.vocab_size);
+            }
+            M5_CUDA_CHECK(cudaMemcpyAsync(h_draft_sample_pin, d_draft_sample,
+                                          sizeof(kernels::MtpDraftSample), cudaMemcpyDeviceToHost, stream));
+            M5_CUDA_CHECK(cudaStreamSynchronize(stream));
+            gpu_sample->tok = h_draft_sample_pin->tok;
+            gpu_sample->prob = h_draft_sample_pin->prob;
             stage1_r_busy = false;
         } else if (n_stages == 2 && p2p_ok && ev_stage1_done != nullptr) {
             M5_CUDA_CHECK(cudaEventRecord(ev_stage1_done, stages[1].stream));
@@ -8179,6 +8219,7 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
     Mistral5Engine& engine = *this;
     std::mt19937_64 rng(params.seed);
     const int32_t eos = impl->tokenizer.eos_id();
+    const bool gpu_sampling = (impl->opts.gpu_sampling && params.temperature > 0.0f);
     const bool use_mtp = (params.use_mtp && impl->mtp.loaded && params.max_tokens > 1 &&
                           impl->mtp_pos == impl->pos - 1);
     const bool mtp_stochastic = (params.temperature > 0.0f);
@@ -8212,6 +8253,36 @@ bool Mistral5Engine::run_decode_loop(std::vector<float>& logits,
                     auto t1 = std::chrono::steady_clock::now();
                     impl->add_decode_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1);
                     next_tok = out_tok;
+                }
+            }
+            return true;
+        }
+        if (gpu_sampling) {
+            // Opt-in GPU sampling path (Issue #149): token LM logits stay on-device; only the
+            // 8-byte sampled result crosses PCIe instead of V*4 bytes of full logits.
+            int32_t next_tok = sample_logits(logits, params, rng);
+            for (int step = 0; step < params.max_tokens; ++step) {
+                if (impl->stop_requested.load(std::memory_order_relaxed)) break;
+                if (params.stop_on_eos && next_tok == eos) break;
+                if (on_token) on_token(next_tok, impl->tokenizer.decode_token(next_tok));
+                if (step + 1 < params.max_tokens) {
+                    NvtxScope _nv_dc("Decode_T1_GPUSample");
+                    Impl::GpuSampleReq req;
+                    req.active = true;
+                    req.temp = params.temperature;
+                    req.min_p = params.min_p;
+                    req.top_p = params.top_p;
+                    req.top_k = params.top_k;
+                    req.seed = rng();
+                    auto t0 = std::chrono::steady_clock::now();
+                    if (!impl->forward_chunk(&next_tok, 1, false, nullptr, err,
+                                             nullptr, 0, nullptr, false, false, nullptr, false,
+                                             nullptr, nullptr, nullptr, nullptr, false, 0.0f, 0.0f, 0ull, &req)) {
+                        return false;
+                    }
+                    auto t1 = std::chrono::steady_clock::now();
+                    impl->add_decode_stats(std::chrono::duration<double, std::milli>(t1 - t0).count(), 1);
+                    next_tok = req.tok;
                 }
             }
             return true;

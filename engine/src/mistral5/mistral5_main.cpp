@@ -45,6 +45,7 @@ static void print_usage(const char* prog) {
         "  --logits-chunk <V>      Tile greedy LM head + argmax in chunks of <V> vocab rows (#32)\n"
         "  --gpipe-chunk <N>       Opt-in 2-GPU P2P GPipe prefill chunk (64..2048 multiple of 64; default 2048) (#111)\n"
         "  --split-lm-draft-partial Opt-in 2-GPU draft partial max/sum-exp merge, drops logits P2P copy (#140)\n"
+        "  --gpu-sampling          Opt-in GPU temp/min_p/top_p/top_k sampling for non-MTP stochastic decode (#149)\n"
         "  --dr-double <m>         d_R double buffer mode: on|off|auto (default: on for 2-GPU P2P) (#141)\n"
         "  --no-moe-m64            Disable M64 (MG=8) MoE tier at T>=1024 for A/B (default: enabled) (#166)\n"
         "  --decode-mqa-s <S>      Opt-in decode Q8 MQA mh_splitkv S override (default: 32 T=1, 16 else) (#189)\n"
@@ -234,6 +235,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--split-lm-draft-partial") opts.split_lm_draft_partial = true;
+        else if (a == "--gpu-sampling") opts.gpu_sampling = true;
         else if (a == "--dr-double") {
             std::string v = need("--dr-double");
             if (v == "on" || v == "1") opts.dr_double_mode = 1;

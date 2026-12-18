@@ -6071,6 +6071,259 @@ __global__ void sample_minp_f32_kernel(MtpDraftSample* __restrict__ out_sample,
     }
 }
 
+__device__ __forceinline__ uint32_t logit_ordered_key(float f) {
+    const uint32_t b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Single-CTA general GPU sampler (Issue #149 opt-in): temp > 0 with min_p, top_p and top_k.
+// Matches build_sampling_dist() semantically: min_p prefilter, top_k truncation, then top_p
+// nucleus over the descending-sorted remaining candidates, weights exp((logit - max) / temp).
+// Cutoff thresholds are selected with 8-bit radix passes over ordered float keys, so only the
+// 8-byte sampled token result crosses PCIe instead of V*4 bytes of logits.
+__global__ void sample_general_f32_kernel(MtpDraftSample* __restrict__ out_sample,
+                                          const float* __restrict__ logits,
+                                          const uint64_t* __restrict__ d_seed,
+                                          float temp, float min_p, float top_p, int top_k,
+                                          uint32_t V) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+
+    __shared__ float sh_w[32];
+    __shared__ uint32_t sh_wi[32];
+    __shared__ float sh_t[1024];
+    __shared__ uint32_t sh_hist_c[2048];
+    __shared__ float sh_hist_w[2048];
+    __shared__ float sh_max, sh_tot, sh_rem;
+    __shared__ uint32_t sh_argmax, sh_cut_k, sh_cut_p, sh_win_tid;
+    __shared__ uint32_t sh_prefix;
+    __shared__ int sh_use_k, sh_use_p;
+
+    // 1. max + argmax (smaller-index tie-breaking, matching the CPU path)
+    float bv = -3.402823466e+38f;
+    uint32_t bi = 0u;
+    for (uint32_t i = tid; i < V; i += blockDim.x) {
+        const float v = __ldg(logits + i);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const uint32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { sh_w[warp] = bv; sh_wi[warp] = bi; }
+    __syncthreads();
+    if (tid == 0u) {
+        float mv = sh_w[0]; uint32_t mi = sh_wi[0];
+        for (uint32_t w = 1; w < nwarps; ++w) {
+            if (sh_w[w] > mv || (sh_w[w] == mv && sh_wi[w] < mi)) { mv = sh_w[w]; mi = sh_wi[w]; }
+        }
+        sh_max = mv; sh_argmax = mi;
+        sh_use_k = 0; sh_use_p = 0;
+        sh_cut_k = 0u; sh_cut_p = 0u;
+        sh_prefix = 0u;
+    }
+    __syncthreads();
+    const float max_v = sh_max;
+    const float inv_t = 1.0f / temp;
+    const bool use_minp = (min_p > 0.0f && min_p < 1.0f);
+    const float thresh = use_minp ? (max_v + temp * logf(min_p)) : -3.402823466e+38f;
+    auto eligible = [&](float v) -> bool { return (!use_minp) || (v >= thresh); };
+
+    // 2. eligible count + total weight
+    uint32_t c_cell = 0u;
+    float w_cell = 0.0f;
+    for (uint32_t i = tid; i < V; i += blockDim.x) {
+        const float v = __ldg(logits + i);
+        if (eligible(v)) { ++c_cell; w_cell += __expf((v - max_v) * inv_t); }
+    }
+    for (int off = 16; off > 0; off >>= 1) c_cell += __shfl_down_sync(0xffffffffu, c_cell, off);
+    for (int off = 16; off > 0; off >>= 1) w_cell += __shfl_down_sync(0xffffffffu, w_cell, off);
+    if (lane == 0u) { sh_wi[warp] = c_cell; sh_w[warp] = w_cell; }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t ec = 0u;
+        float es = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) { ec += sh_wi[w]; es += sh_w[w]; }
+        sh_tot = es;
+        sh_use_k = (top_k > 0 && (uint32_t)top_k < ec) ? 1 : 0;
+        sh_use_p = (top_p > 0.0f && top_p < 1.0f) ? 1 : 0;
+    }
+    __syncthreads();
+
+    // 3. top_k cutoff key (k-th largest eligible logit) via 11-11-10 bit radix passes on ordered keys.
+    if (sh_use_k) {
+        uint32_t prefix = 0u;
+        uint32_t rank = (uint32_t)top_k;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+            const int bits = (pass == 2) ? 10 : 11;
+            const uint32_t nbin = 1u << bits;
+            for (uint32_t b = tid; b < 2048u; b += blockDim.x) sh_hist_c[b] = 0u;
+            __syncthreads();
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                const float v = __ldg(logits + i);
+                if (!eligible(v)) continue;
+                const uint32_t key = logit_ordered_key(v);
+                if (pass > 0 && ((key >> (shift + bits)) != (prefix >> (shift + bits)))) continue;
+                const uint32_t bin = (key >> shift) & (nbin - 1u);
+                atomicAdd(&sh_hist_c[bin], 1u);
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t acc = 0u;
+                uint32_t chosen = 0u;
+                for (int b = (int)nbin - 1; b >= 0; --b) {
+                    const uint32_t c = sh_hist_c[b];
+                    if (acc + c >= rank) { chosen = (uint32_t)b; rank -= acc; break; }
+                    acc += c;
+                }
+                prefix |= (chosen << shift);
+                sh_prefix = prefix;
+                sh_wi[0] = rank;
+            }
+            __syncthreads();
+            prefix = sh_prefix;
+            rank = sh_wi[0];
+        }
+        if (tid == 0u) sh_cut_k = prefix;
+        __syncthreads();
+    }
+    const bool use_k = (sh_use_k != 0);
+    const uint32_t cut_k = sh_cut_k;
+
+    // Recompute total weight over the top_k-truncated set when top_p also applies.
+    if (use_k && sh_use_p) {
+        float s = 0.0f;
+        for (uint32_t i = tid; i < V; i += blockDim.x) {
+            const float v = __ldg(logits + i);
+            if (!eligible(v)) continue;
+            if (logit_ordered_key(v) < cut_k) continue;
+            s += __expf((v - max_v) * inv_t);
+        }
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0u) sh_w[warp] = s;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            for (uint32_t w = 0; w < nwarps; ++w) tot += sh_w[w];
+            sh_tot = tot;
+        }
+        __syncthreads();
+    }
+
+    // 4. top_p cutoff key via 11-11-10 bit radix weight-histogram passes (descending cumulative weights).
+    if (sh_use_p) {
+        const float target = top_p * sh_tot;
+        float greater = 0.0f;
+        uint32_t prefix = 0u;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+            const int bits = (pass == 2) ? 10 : 11;
+            const uint32_t nbin = 1u << bits;
+            for (uint32_t b = tid; b < 2048u; b += blockDim.x) sh_hist_w[b] = 0.0f;
+            __syncthreads();
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                const float v = __ldg(logits + i);
+                if (!eligible(v)) continue;
+                const uint32_t key = logit_ordered_key(v);
+                if (use_k && key < cut_k) continue;
+                if (pass > 0 && ((key >> (shift + bits)) != (prefix >> (shift + bits)))) continue;
+                const uint32_t bin = (key >> shift) & (nbin - 1u);
+                atomicAdd(&sh_hist_w[bin], __expf((v - max_v) * inv_t));
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                float acc = greater;
+                uint32_t chosen = 0u;
+                bool found = false;
+                for (int b = (int)nbin - 1; b >= 0; --b) {
+                    const float nv = acc + sh_hist_w[b];
+                    if (nv >= target) { chosen = (uint32_t)b; greater = acc; found = true; break; }
+                    acc = nv;
+                }
+                if (!found) { chosen = 0u; greater = acc; }
+                prefix |= (chosen << shift);
+                sh_prefix = prefix;
+                sh_w[0] = greater;
+            }
+            __syncthreads();
+            prefix = sh_prefix;
+            greater = sh_w[0];
+        }
+        if (tid == 0u) sh_cut_p = prefix;
+        __syncthreads();
+    }
+    const bool use_p = (sh_use_p != 0);
+    const uint32_t cut_p = sh_cut_p;
+
+    // 5. Inverse-CDF sampling over the final included set (weights renormalized).
+    float t_sum = 0.0f;
+    for (uint32_t i = tid; i < V; i += blockDim.x) {
+        const float v = __ldg(logits + i);
+        if (!eligible(v)) continue;
+        const uint32_t key = logit_ordered_key(v);
+        if (use_k && key < cut_k) continue;
+        if (use_p && key < cut_p) continue;
+        t_sum += __expf((v - max_v) * inv_t);
+    }
+    sh_t[tid] = t_sum;
+    float w_sum = t_sum;
+    for (int off = 16; off > 0; off >>= 1) w_sum += __shfl_down_sync(0xffffffffu, w_sum, off);
+    if (lane == 0u) sh_w[warp] = w_sum;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) tot += sh_w[w];
+        sh_tot = tot;
+        const float u = splitmix64_f01(*d_seed);
+        const float target = u * tot;
+        float acc = 0.0f;
+        uint32_t win_w = nwarps - 1u;
+        for (uint32_t w = 0; w < nwarps; ++w) {
+            if (acc + sh_w[w] >= target) { win_w = w; break; }
+            acc += sh_w[w];
+        }
+        uint32_t win_t = win_w * 32u + 31u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+            const uint32_t idx = win_w * 32u + l;
+            if (acc + sh_t[idx] >= target) { win_t = idx; break; }
+            acc += sh_t[idx];
+        }
+        sh_win_tid = win_t;
+        sh_rem = target - acc;
+    }
+    __syncthreads();
+    if (tid == sh_win_tid) {
+        const float tot = sh_tot;
+        if (tot <= 0.0f) {
+            out_sample->tok = (int32_t)sh_argmax;
+            out_sample->prob = 1.0f;
+        } else {
+            float acc = 0.0f;
+            const float rem = sh_rem;
+            int32_t chosen = (int32_t)sh_argmax;
+            float chosen_w = 0.0f;
+            for (uint32_t i = tid; i < V; i += blockDim.x) {
+                const float v = __ldg(logits + i);
+                if (!eligible(v)) continue;
+                const uint32_t key = logit_ordered_key(v);
+                if (use_k && key < cut_k) continue;
+                if (use_p && key < cut_p) continue;
+                const float w = __expf((v - max_v) * inv_t);
+                chosen = (int32_t)i;
+                chosen_w = w;
+                acc += w;
+                if (acc >= rem) break;
+            }
+            out_sample->tok = chosen;
+            out_sample->prob = (chosen_w > 0.0f) ? (chosen_w / tot) : 0.0f;
+        }
+    }
+}
+
 // GPU-resident Greedy MTP Verify + d_mtp_h[n_accept] -> d_mtp_h[0] shift (+ optional 32B FNV-1a verify state hash).
 // Grid: 1 CTA of 256 threads. Runs inside Verify CUDA Graph!
 __global__ void mtp_verify_greedy_gpu_kernel(MtpVerifyResult* __restrict__ out_res,
