@@ -70,3 +70,22 @@ this file is the detailed procedure. Read both before writing code.
   checking first: GitHub creates a cross-reference on the other side and notifies
   its subscribers, and deleting the link does not remove that event. Reference by
   repository name + number as plain text instead.
+
+## Serving: upstream terminal/serve compliance (mandatory)
+
+All model families serve through the upstream Strata serving stack.
+No standalone HTTP servers in engine code.
+
+- The engine binary implements the upstream stdin/stdout token protocol
+  (`--serve` resident process; boundary is
+  `Engine.generate(prompt_ids, ...) -> token ids`) so that
+  `terminal/serve/server.py` (`StrataEngine`) can launch it.
+- OpenAI / Anthropic APIs, the WebUI, JSON `/metrics`
+  (live / series / requests), and Prometheus `/metrics` all come from
+  the common Python server. An engine must not ship its own HTTP
+  server, its own `/metrics`, or a stub metrics payload.
+- A family is not "implemented" until it runs through
+  `terminal/serve` with WebUI metrics populated from real values
+  (tok/s, prefill rate, ctx, VRAM, expert hit rate, MTP accept rate).
+- Existing standalone servers (e.g. mistral5) are migration debt:
+  port them to the protocol and delete the standalone path.

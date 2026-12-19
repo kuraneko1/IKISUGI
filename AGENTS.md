@@ -128,3 +128,4 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+- Serving is upstream-compliant only: engines implement the stdin/stdout token protocol for `terminal/serve`; no standalone HTTP servers or stub `/metrics` in engine code. See docs/MODEL_ADDITION.md.
