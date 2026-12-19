@@ -24,7 +24,7 @@ One model family = one directory = one dedicated binary; kernels never branch on
 
 | Family | Binary | Status | Measured (2026-12-18) |
 | --- | --- | --- | --- |
-| Mistral 5 Nano / Flash (NemoChonk 95B-A7B / 422B-A24B) | `strata-mistral5` | Implemented, standalone (not in `strata launch`) | 2x V100-class, 9,746-token prompt: **prefill 4,499 tok/s, decode 103.4 tok/s** (MTP, bit-exact) |
+| Mistral 5 Nano / Flash (NemoChonk 95B-A7B / 422B-A24B) | `strata-mistral5` | Nano implemented + measured; Flash shares the code path, untested (weights not yet downloaded). Standalone (not in `strata launch`) | 2x V100-class, 9,746-token prompt: **prefill 4,499 tok/s, decode 103.4 tok/s** (MTP, bit-exact) |
 | Qwen3.8-27B QSA v2 | `strata-qsa27b` | Implemented | Single V100 32GB: decode up to 67.6 tok/s (MTP Q8), 1M ctx resident |
 | Qwen3.8-Flash-Next / Qwen3.6-35B-A3B | upstream Strata paths | Inherited from upstream | See [docs/MODELS.md](docs/MODELS.md) |
 | Inkling-2 / GigaChat4 | `engine/src/inkling2`, `engine/src/gigachat4` | Experimental | See per-model docs |
@@ -34,7 +34,7 @@ Details: [docs/MISTRAL5_NEMOCHONK.md](docs/MISTRAL5_NEMOCHONK.md) ·
 
 ## Quick start (Mistral 5 / NemoChonk)
 
-Requirements: Linux, 1-2x Tesla V100 (sm_70) 32GB, CUDA 12.x toolkit.
+Requirements: Linux, 2x Tesla V100 (sm_70) 32GB for the measured setup (single-GPU via RAM arena is unmeasured), CUDA 12.x toolkit.
 
 ```sh
 # Build
@@ -84,7 +84,7 @@ flowchart LR
   Approximate variants are flag-gated and recorded separately.
 - Native-precision weights stay unconverted (e.g. MXFP4 routed experts);
   conversion tables are documented per model.
-- Expert tiering across VRAM / pinned RAM / SSD for models that do not fit in VRAM.
+- Expert tiering across VRAM / pinned RAM today; SSD tier and frequency-based placement are planned, not implemented.
 - Benchmarks follow [docs/BENCHMARK_PROTOCOL.md](docs/BENCHMARK_PROTOCOL.md)
   (matched prompt, token counts, MTP settings, expert hit rate).
 

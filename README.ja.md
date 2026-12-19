@@ -25,7 +25,7 @@
 
 | ファミリー | バイナリ | 状態 | 実測（2026-12-18） |
 | --- | --- | --- | --- |
-| Mistral 5 Nano / Flash（NemoChonk 95B-A7B / 422B-A24B） | `strata-mistral5` | 実装済み・standalone（`strata launch`未統合） | V100級2枚、9,746トークン：**prefill 4,499 tok/s、decode 103.4 tok/s**（MTP、bit-exact） |
+| Mistral 5 Nano / Flash（NemoChonk 95B-A7B / 422B-A24B） | `strata-mistral5` | Nano実装・実測済み。Flashは同一コード経路だが未検証（重み未取得）。standalone（`strata launch`未統合） | V100級2枚、9,746トークン：**prefill 4,499 tok/s、decode 103.4 tok/s**（MTP、bit-exact） |
 | Qwen3.8-27B QSA v2 | `strata-qsa27b` | 実装済み | V100 32GB単体：decode最大67.6 tok/s（MTP Q8）、1M ctx常駐 |
 | Qwen3.8-Flash-Next / Qwen3.6-35B-A3B | 上流Strata経路 | 上流から継承 | [docs/MODELS.md](docs/MODELS.md) 参照 |
 | Inkling-2 / GigaChat4 | `engine/src/inkling2`、`engine/src/gigachat4` | 実験的 | モデル別ドキュメント参照 |
@@ -35,7 +35,7 @@
 
 ## クイックスタート（Mistral 5 / NemoChonk）
 
-要件：Linux、Tesla V100（sm_70）32GB ×1〜2枚、CUDA 12.x。
+要件：Linux、Tesla V100（sm_70）32GB ×2（実測構成。単体＋RAMアリーナは未実測）、CUDA 12.x。
 
 ```sh
 # ビルド
@@ -85,7 +85,7 @@ flowchart LR
   近似変種はフラグ必須で別枠記録。
 - ネイティブ精度の重みは無変換（例：MXFP4 routed experts）。
   変換表はモデル別に明記。
-- VRAMに載らないモデル向けにexpertをVRAM／pinned RAM／SSDへ階層配置。
+- expertは現状VRAM／pinned RAMの2階層。SSD階層と頻度分布による配置は未実装（計画）。
 - ベンチは [docs/BENCHMARK_PROTOCOL.md](docs/BENCHMARK_PROTOCOL.md) 準拠
   （プロンプト・トークン数・MTP設定・expert hit率を揃える）。
 
