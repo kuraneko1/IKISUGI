@@ -3,7 +3,7 @@
 Version 0.2.17, engine 0.1.63. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Mistral 5 (NemoChonk Nano/Flash) is implemented as a
 standalone Linux/CUDA engine (`strata-mistral5`, see [docs/MISTRAL5_NEMOCHONK.md](docs/MISTRAL5_NEMOCHONK.md))
-and is not yet wired into `strata launch`, the desktop app, or the Terminal model list. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
+and is not yet wired into `strata launch`, the desktop app, or the Terminal model list. Hy4.1-flash is a scaffold only (`engine/src/hy4flash/`, see [docs/HY41_FLASH.md](docs/HY41_FLASH.md)): family registration and porting plan, no binary, not runnable. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
 For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a

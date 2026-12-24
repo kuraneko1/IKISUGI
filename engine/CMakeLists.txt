@@ -417,6 +417,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(inkling2_profile_rules_test PRIVATE include)
   add_test(NAME inkling2_profile_rules_test COMMAND inkling2_profile_rules_test)
 
+  # hy4flash family scaffold: architecture verification rule (header-only, no GPU)
+  add_executable(hy4flash_arch_test tests/program/hy4flash_arch_test.cpp)
+  target_include_directories(hy4flash_arch_test PRIVATE include)
+  add_test(NAME hy4flash_arch_test COMMAND hy4flash_arch_test)
+
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
